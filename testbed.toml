@@ -40,3 +40,10 @@ command = "export PATH=\"$HOME/.bun/bin:$PATH\" && bun scripts/publish-agents.ts
 
 [deploy.backup]
 exclude = ["agent.log"]
+
+# The release a person's machine runs, packed as an artifact (bmo-testbed's docs/artifacts.md): the hub's binary, the
+# agents' build the publish step lays out, that step's script with the sources it imports, and the hub's unit, with
+# Bun to run the script.
+[artifact]
+keep = ["agents", "scripts", "src", "jake-hub.service", "package.json", "tsconfig.json"]
+runtimes = ["bun"]

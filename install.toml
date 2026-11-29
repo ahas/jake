@@ -7,18 +7,22 @@ install = 1
 restart = "systemctl --user restart jake-hub.service"
 
 [[needs]]
+build = true
 program = "cargo"
 what = "Builds the hub and cross-compiles the agent builds every release carries; the Rust toolchain from https://rustup.rs."
 
 [[needs]]
+build = true
 check = "test -x \"$HOME/.bun/bin/bun\""
 what = "Runs the agent build and the publish step, both of which name it at ~/.bun/bin/bun; the Bun runtime from https://bun.sh."
 
 [[needs]]
+build = true
 check = "cargo-zigbuild --version >/dev/null"
 what = "Links the agent builds for Windows and Linux; cargo-zigbuild, installed with cargo install --locked cargo-zigbuild."
 
 [[needs]]
+build = true
 program = "zig"
 what = "The linker and C compiler cargo-zigbuild uses for both agent targets; Zig from https://ziglang.org/download/."
 
