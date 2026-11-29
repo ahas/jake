@@ -545,7 +545,11 @@ processes and its network stay as they were.
 - **Windows first:** an NSIS installer that installs for the current user alone and needs no
   administrator rights. It is unsigned until an Authenticode certificate exists, which is the owner's
   decision, so Windows SmartScreen warns on first run until then.
-- **Linux second:** an AppImage and a deb package.
+- **Linux second:** an AppImage and a deb package. On Linux the app is named BMO Desktop, from the app's Linux
+  configuration, so its deb package is `bmo-desktop` and never `bmo`, the name of the server package a person installs
+  BMO itself with (bmo-testbed's docs/artifacts.md, 「The package」); the deb conflicts with and replaces the
+  desktop app's earlier packages named `bmo`, those below `1.1.0`, so installing it takes their place and leaves the
+  server package, `1.1.0` and above, alone. The all-in-one's own package, `bmo-all-in-one`, names neither.
 - **The NSIS installer and the deb register the `bmo` scheme,** from the deep-link plugin's
   `plugins.deep-link.desktop.schemes` in the app's Tauri configuration, which the all-in-one's configuration
   removes, the deb through its desktop entry's template, `bundle.linux.deb.desktopTemplate`, which the AppImage

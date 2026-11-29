@@ -4,12 +4,20 @@
   "identifier": "io.ahas.bmo.all-in-one",
   "mainBinaryName": "bmo-all-in-one",
   "bundle": {
-    "shortDescription": "BMO installed and run on this computer, with its console"
+    "shortDescription": "BMO installed and run on this computer, with its console",
+    "linux": {
+      "deb": {
+        "conflicts": [],
+        "replaces": []
+      }
+    }
   },
   "plugins": {
     "deep-link": null,
     "updater": {
-      "endpoints": ["https://github.com/ahas/jake/releases/latest/download/all-in-one-latest.json"]
+      "endpoints": [
+        "https://github.com/ahas/jake/releases/latest/download/all-in-one-latest.json"
+      ]
     }
   }
 }
