@@ -454,8 +454,10 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   leave is. The agent is already stopped, so its hello displaces no live connection: it dials the hub
   with the configured secret and name, says hello, and once welcomed sends a leave frame of its own.
   Under a revoked name the hub answers that hello with a leave and has recorded the departure itself,
-  so the uninstaller sends nothing and says the hub already holds the agent as left. A hub that
-  cannot be reached does not stop the uninstall; it says the hub was not told and carries on. The
+  so the uninstaller sends nothing and says the hub already holds the agent as left. The notice
+  is bounded at five seconds in all, dial and answer together, so a hub that cannot be reached or
+  never answers, as a closed loopback port on some WSL machines never does, does not stop the
+  uninstall; it says the hub was not told and carries on. The
   executable's leave-notice flag does this step alone.
 - It then removes every registration. On Linux it removes the unit file and has the user manager
   forget it; run inside WSL, it also removes, through Windows interop, the Windows task that keeps

@@ -32,7 +32,7 @@ tokio-tungstenite = { version = "0.29", default-features = false, features = ["c
 
 [dev-dependencies]
 # The library's tests run it the way the desktop app does, on a runtime of many threads.
-tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

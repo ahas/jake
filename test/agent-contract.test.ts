@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { StandInPort } from "./stand-in-port";
-import { AGENT_COMMAND, ensureAgentBuilt, StandInHub, startAgentProcess, until, type AgentProcess, type HubConnection, type WireFrame } from "./agent-process";
+import { AGENT_COMMAND, ensureAgentBuilt, StandInHub, startAgentProcess, UnservedHub, until, type AgentProcess, type HubConnection, type WireFrame } from "./agent-process";
 
 const SECRET = "contract-secret";
 const CHUNK = 256 * 1024;
@@ -17,7 +17,7 @@ function tempDir(): string {
   return dir;
 }
 
-const hubs: StandInHub[] = [];
+const hubs: Array<StandInHub | UnservedHub> = [];
 const agents: AgentProcess[] = [];
 const standInPorts: StandInPort[] = [];
 
@@ -30,6 +30,12 @@ afterAll(async () => {
   for (const port of standInPorts) port.stop();
   for (const dir of scratch) rmSync(dir, { recursive: true, force: true });
 });
+
+function unservedHub(): UnservedHub {
+  const hub = new UnservedHub();
+  hubs.push(hub);
+  return hub;
+}
 
 function standInHub(): StandInHub {
   const hub = new StandInHub(SECRET);
@@ -163,16 +169,12 @@ describe("a hub over TLS", () => {
 });
 
 describe("a dial that does not open", () => {
-  test("a refused secret is logged as rejected, and a hub that does not answer as dial-failed", async () => {
+  test("a refused secret is logged as rejected, and a hub that does not serve it as dial-failed", async () => {
     const hub = standInHub();
     const refused = agent(hub.url, {}, tempDir(), "wrong-secret");
     await until("the rejected event", () => refused.log().some((line) => line.event === "rejected" && line.status === 401));
 
-    // A port this machine just handed out and took back, so nothing answers on it whatever the machine runs.
-    const closed = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-    const port = closed.port;
-    closed.stop(true);
-    const nowhere = agent(`ws://127.0.0.1:${port}`);
+    const nowhere = agent(unservedHub().url);
     await until("the dial-failed event", () => nowhere.log().some((line) => line.event === "dial-failed"));
     expect(nowhere.log().some((line) => line.event === "rejected")).toBe(false);
   });
@@ -652,7 +654,7 @@ async function uninstallAt(at: ReturnType<typeof installedAgent>, args: string[]
 
 describe("the agent's uninstall command", () => {
   test("named for another agent than the install's own, it refuses naming the one found and touches nothing", async () => {
-    const at = installedAgent("ws://127.0.0.1:1", "u64");
+    const at = installedAgent(unservedHub().url, "u64");
     const { code, stderr } = await uninstallAt(at, ["--name", "u63", "--yes"]);
     expect(code).toBe(1);
     expect(stderr).toContain(`the jake install in ${at.data} is u64's, not u63's, so nothing is removed`);
@@ -662,7 +664,7 @@ describe("the agent's uninstall command", () => {
   });
 
   test("named for no agent, it says which it is about to remove and goes on only once that is confirmed", async () => {
-    const at = installedAgent("ws://127.0.0.1:1", "u64");
+    const at = installedAgent(unservedHub().url, "u64");
     const declined = await uninstallAt(at, [], "n\n");
     expect(declined.code).toBe(1);
     expect(declined.stdout).toContain(`Remove the jake agent u64, installed in ${at.data}? [y/N]`);
@@ -694,7 +696,7 @@ describe("the agent's uninstall command", () => {
   });
 
   test("with --remove-config, it leaves nothing behind", async () => {
-    const at = installedAgent("ws://127.0.0.1:1", "u63");
+    const at = installedAgent(unservedHub().url, "u63");
     const { code, stdout } = await uninstallAt(at, ["--yes", "--remove-config"]);
     expect(code).toBe(0);
     expect(stdout).toContain("Removed u63. Nothing is left behind.");

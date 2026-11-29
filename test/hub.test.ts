@@ -25,7 +25,7 @@ import {
 } from "./hub-process";
 import { StandInPort } from "./stand-in-port";
 import { HubClient, type UploadContent } from "../src/console/client";
-import { AGENT_COMMAND, agentLaunchOf, ensureAgentBuilt, ensureLaunchBuilt, startAgentProcess, type AgentProcess } from "./agent-process";
+import { AGENT_COMMAND, agentLaunchOf, ensureAgentBuilt, ensureLaunchBuilt, startAgentProcess, UnservedHub, type AgentProcess } from "./agent-process";
 
 const V = PROTOCOL_VERSION;
 const SECRET = "s3cr3t";
@@ -37,6 +37,7 @@ const running: HubProcess[] = [];
 const agents: FakeAgent[] = [];
 const readers: SseReader[] = [];
 const realAgents: AgentProcess[] = [];
+const unservedHubs: UnservedHub[] = [];
 const dirs: string[] = [];
 const callers: StreamCaller[] = [];
 const clients: Bun.Subprocess[] = [];
@@ -56,6 +57,7 @@ afterEach(async () => {
   for (const port of ports.splice(0)) port.stop();
   for (const agent of agents.splice(0)) agent.close();
   await Promise.all(realAgents.splice(0).map((agent) => agent.stop()));
+  for (const unserved of unservedHubs.splice(0)) unserved.stop();
   await Promise.all(running.splice(0).map((hub) => hub.stop()));
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -368,15 +370,14 @@ describe("agent authentication", () => {
     expect(hub.stderr).toEqual(["jake hub: refused an agent connection from 127.0.0.1 (a wrong credential)"]);
   });
 
-  test("the agent tells this hub's refusal of its secret apart from a hub that does not answer", async () => {
+  test("the agent tells this hub's refusal of its secret apart from a hub that does not serve it", async () => {
     const hub = await launch();
     const refused = startRealAgent(`ws://127.0.0.1:${hub.agentPort}`, "wrong-secret");
     await until(() => refused.log().some((line) => line.event === "rejected" && line.status === 401));
 
-    const vacant = Bun.serve({ port: 0, fetch: () => new Response() });
-    const deadPort = vacant.port;
-    vacant.stop(true);
-    const unreachable = startRealAgent(`ws://127.0.0.1:${deadPort}`, SECRET);
+    const unserved = new UnservedHub();
+    unservedHubs.push(unserved);
+    const unreachable = startRealAgent(unserved.url, SECRET);
     await until(() => unreachable.log().some((line) => line.event === "dial-failed"));
     expect(unreachable.log().some((line) => line.event === "rejected")).toBe(false);
   });

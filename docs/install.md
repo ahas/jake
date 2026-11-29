@@ -370,7 +370,8 @@ folder:
 `--yes` removes without asking, for a removal run unattended; give `--name` with it.
 
 Telling the hub is what makes it list this agent as departed rather than disconnected. If the hub
-cannot be reached at that moment, the uninstall still completes and says the hub was not told.
+cannot be reached at that moment, or has not answered within five seconds, the uninstall still
+completes and says the hub was not told.
 
 The config file (`agent.env`) and the log are kept by default, so a reinstall reuses the URL and
 secret. To leave nothing behind, pass `--remove-config`.

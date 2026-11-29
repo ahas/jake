@@ -33,6 +33,9 @@ type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 const MISSED_HEARTBEAT_LIMIT: u32 = 3;
 /// How long a dial may take before it counts as failed.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the uninstaller's leave notice may take in all, dial and answer together; a hub silent past it is
+/// given up as not told, so a removal never waits on a hub that does not answer.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many frames may wait for the socket; a producer past it waits, so memory stays bounded.
 const OUTBOUND_FRAMES: usize = 16;
 /// How long a closing socket may take to carry its close frame.
@@ -280,6 +283,12 @@ impl Agent {
 
   /// Tell the hub this agent is uninstalled, so it is forgotten rather than counted as disconnected.
   pub async fn announce_leave(&self) -> Result<LeaveNotice, String> {
+    timeout(LEAVE_TIMEOUT, self.send_leave_notice())
+      .await
+      .map_err(|_| format!("the hub did not answer within {LEAVE_TIMEOUT:?}"))?
+  }
+
+  async fn send_leave_notice(&self) -> Result<LeaveNotice, String> {
     let socket = self.dial().await.map_err(|error| match error {
       DialError::Refused(status) => format!("the hub refused the shared secret (HTTP {status})"),
       DialError::Failed(error) => format!("the hub could not be reached: {error}"),
@@ -636,6 +645,20 @@ mod tests {
       "wss://hub.example/a?x=1&machine=m1"
     );
     assert!(machine_query("not a url", "m1").is_err());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_leave_notice_to_a_hub_that_never_answers_is_given_up_at_its_bound() {
+    // A port that takes the connection and never answers the upgrade, as a closed loopback port on some
+    // WSL machines hangs instead of refusing.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_url = format!("ws://{}", silent.local_addr().unwrap());
+    let log = Log::open(std::env::temp_dir().join("jake-leave-notice-test.log"));
+    let agent = Agent::new(AgentConfig::new(hub_url, "s".into(), "box".into()), "test".into(), log);
+    let started = Instant::now();
+    let notice = agent.announce_leave().await;
+    assert_eq!(notice, Err(format!("the hub did not answer within {LEAVE_TIMEOUT:?}")));
+    assert_eq!(started.elapsed(), LEAVE_TIMEOUT);
   }
 
   #[test]

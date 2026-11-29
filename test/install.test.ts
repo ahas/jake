@@ -1,12 +1,12 @@
 // The installers: the Linux one's answers to its three questions, and both unattended updates.
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { publishAgents } from "../scripts/publish-agents";
-import { AGENT_COMMAND, ensureAgentBuilt } from "./agent-process";
+import { AGENT_COMMAND, ensureAgentBuilt, UnservedHub } from "./agent-process";
 
 const SCRIPT = join(import.meta.dir, "..", "scripts", "install.sh");
 const WINDOWS_SCRIPT = join(import.meta.dir, "..", "scripts", "install.ps1");
@@ -20,7 +20,13 @@ function folder(files: Record<string, string>): string {
   return dir;
 }
 
+const unservedHubs: UnservedHub[] = [];
+
+// The uninstall cases run the built agent, and a build after a change takes far longer than one case may.
+beforeAll(ensureAgentBuilt, 600_000);
+
 afterEach(() => {
+  for (const hub of unservedHubs.splice(0)) hub.stop();
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
 
@@ -512,20 +518,20 @@ describe("install.sh on WSL", () => {
 
   test("the uninstall, run through its script, stops and removes the task", async () => {
     const at = wslMachine(true);
-    ensureAgentBuilt();
     copyFileSync(AGENT_COMMAND[0], at.bin);
-    writeFileSync(join(at.bin, "..", "agent.env"), "JAKE_HUB_URL=ws://127.0.0.1:1\nJAKE_SECRET=s\nJAKE_AGENT_NAME=n2\n");
+    const hub = new UnservedHub();
+    unservedHubs.push(hub);
+    writeFileSync(join(at.bin, "..", "agent.env"), `JAKE_HUB_URL=${hub.url}\nJAKE_SECRET=s\nJAKE_AGENT_NAME=n2\n`);
     copyFileSync(join(import.meta.dir, "..", "scripts", "uninstall.sh"), join(at.folder, "uninstall.sh"));
     const { code, output } = await runOnWsl(at, [join(at.folder, "uninstall.sh"), "--name", "n2", "--yes"]);
     expect(output).toContain("removing the Windows task that keeps Ubuntu-24.04 running");
     expect(code).toBe(0);
     expect(readFileSync(at.tasks, "utf8")).toBe("stopped JakeWsl-Ubuntu-24.04\nunregistered JakeWsl-Ubuntu-24.04\n");
     expect(existsSync(at.bin)).toBe(false);
-  }, 60_000);
+  }, 30_000);
 
   test("the uninstall script, named for another agent, refuses and removes nothing", async () => {
     const at = wslMachine(true);
-    ensureAgentBuilt();
     copyFileSync(AGENT_COMMAND[0], at.bin);
     copyFileSync(join(import.meta.dir, "..", "scripts", "uninstall.sh"), join(at.folder, "uninstall.sh"));
     const { code, output } = await runOnWsl(at, [join(at.folder, "uninstall.sh"), "--name", "u63", "--yes"]);

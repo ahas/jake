@@ -96,6 +96,23 @@ export class HubConnection {
   }
 }
 
+/**
+ * A hub address that answers every request at once with a plain 404 and never upgrades it: a hub the agent
+ * reaches and is not served by. A test dials this rather than a closed loopback port, which on some WSL
+ * machines hangs until the dial's own bound instead of being refused.
+ */
+export class UnservedHub {
+  private readonly server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("not a hub", { status: 404 }) });
+
+  get url(): string {
+    return `ws://127.0.0.1:${this.server.port}`;
+  }
+
+  stop(): void {
+    this.server.stop(true);
+  }
+}
+
 /** A stand-in hub: it checks the Bearer secret at the upgrade and hands each socket to the test. */
 export class StandInHub {
   readonly connections: HubConnection[] = [];
