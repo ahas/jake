@@ -88,6 +88,9 @@ fi
 if [ "$UPDATE" -eq 1 ]; then WAIT_SECONDS=30; else WAIT_SECONDS=15; fi
 WAIT_SECONDS="${JAKE_INSTALL_WAIT_SECONDS:-$WAIT_SECONDS}"
 
+# How long a dial to a stream port on this machine's loopback is given to connect or be refused.
+PROBE_SECONDS=3
+
 # --- host checks ---------------------------------------------------------------------------------
 
 os="$(uname -s)"
@@ -442,8 +445,10 @@ fi
 ports="$(env_value "$ENV_FILE" JAKE_STREAM_PORTS)"
 ports="${ports:-22}"
 if [ "$ports" != "none" ]; then
+  # A dial that neither connects nor is refused within PROBE_SECONDS counts as nothing answering: on some
+  # WSL machines a closed loopback port hangs a connect for minutes instead of refusing it.
   for port in ${ports//,/ }; do
-    if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    if ! timeout "$PROBE_SECONDS" bash -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' probe "$port" 2>/dev/null; then
       warn "nothing answers on port $port here, so a stream to it will fail. For ssh, install and start an sshd (on Debian or Ubuntu: sudo apt install openssh-server && sudo systemctl enable --now ssh)."
     fi
   done

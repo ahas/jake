@@ -224,7 +224,10 @@ default, at its loopback alone (docs/architecture.md, 「Carrying a byte stream 
   public key main-host logs in with, added to this account's `~/.ssh/authorized_keys` if it is not
   there yet.
 
-The install warns when nothing answers on a listed port, because a stream to it would fail. The SSH
+The install warns when nothing answers on a listed port, because a stream to it would fail. It dials
+each listed port on the loopback and gives the dial three seconds to connect or be refused; a dial
+still waiting then counts as nothing answering, since on some WSL machines a closed loopback port
+hangs a connect instead of refusing it. The SSH
 server itself needs administrator rights to install, so it is a step taken by hand, once.
 
 ### Linux and WSL

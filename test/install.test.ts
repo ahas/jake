@@ -101,7 +101,9 @@ describe("install.sh prompts", () => {
 // The real mv, which a stand-in falls through to.
 const MV = Bun.which("mv") ?? "/bin/mv";
 
-// An installed agent's machine in a temporary home: the previous binary and its config in place, a
+// An installed agent's machine in a temporary home: the previous binary and its config in place, naming
+// `streamPorts` as the ports a stream may reach (none unless a test probes them, since a closed loopback
+// port hangs a dial on some machines), a
 // build folder holding the new binary beside a copy of the installer, and a stand-in service manager
 // that records every call and, on each start, logs the agent reaching the hub where the binary in place
 // says it does. Where `failMove` names a file, moving that file fails, as a swap or a rollback may.
@@ -109,13 +111,14 @@ function machine(
   previous: string,
   next: string,
   failMove?: string,
+  streamPorts = "none",
 ): { home: string; folder: string; bin: string; stubs: string } {
   const home = mkdtempSync(join(tmpdir(), "jake-update-"));
   homes.push(home);
   const data = join(home, ".local", "share", "jake");
   mkdirSync(data, { recursive: true });
   writeFileSync(join(data, "jake"), previous);
-  writeFileSync(join(data, "agent.env"), "JAKE_HUB_URL=wss://example.test\nJAKE_SECRET=s\nJAKE_AGENT_NAME=n2\n");
+  writeFileSync(join(data, "agent.env"), `JAKE_HUB_URL=wss://example.test\nJAKE_SECRET=s\nJAKE_AGENT_NAME=n2\nJAKE_STREAM_PORTS=${streamPorts}\n`);
   const folder = join(home, "build");
   mkdirSync(folder);
   copyFileSync(SCRIPT, join(folder, "install.sh"));
@@ -203,6 +206,22 @@ describe("install.sh --update", () => {
     expect(output).toContain("the update did not take, and the previous build could not be put back");
     expect(readFileSync(at.bin, "utf8")).toBe("new is silent");
     expect(unitRunning(at)).toBe(true);
+  });
+
+  test("a stream port whose dial hangs counts as nothing answering once its bound runs out", async () => {
+    const at = machine("old reaches", "new reaches", undefined, "2222");
+    // A stand-in timeout that answers a loopback dial as one that ran out of time, and records its bound.
+    const realTimeout = Bun.which("timeout") ?? "/usr/bin/timeout";
+    const timeout = [
+      "#!/bin/sh",
+      `case " $* " in *dev/tcp*) echo "$1 $6" >> "${join(at.home, "dials")}"; exit 124 ;; esac`,
+      `exec ${realTimeout} "$@"`,
+    ].join("\n");
+    writeFileSync(join(at.stubs, "timeout"), timeout, { mode: 0o755 });
+    const { code, output } = await update(at);
+    expect(code).toBe(0);
+    expect(output).toContain("nothing answers on port 2222 here");
+    expect(readFileSync(join(at.home, "dials"), "utf8")).toBe("3 2222\n");
   });
 });
 
