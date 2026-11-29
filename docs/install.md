@@ -167,7 +167,10 @@ into both binaries.
   windowless hold mode from **this account's logon** instead, and says that and why Windows refused.
 - The task is registered through Windows interop, which a WSL shell has. An unattended update runs
   inside the agent's systemd service, which has no interop, so an update leaves the task as it is;
-  running the install again from a WSL shell registers it afresh.
+  running the install again from a WSL shell registers it afresh. The install finds Windows PowerShell
+  on the PATH, else at its standard Windows path as `wslpath` maps it; `JAKE_WINDOWS_POWERSHELL` names
+  it outright, or is `none` to say there is no interop, which is how the tests keep every install they
+  run away from the Windows of the machine they run on.
 - **WSL is Linux only when systemd is running as its init.** Where it is not, the install cannot
   register a user service and stops with a clear message rather than leaving an agent that never comes
   back. Enabling systemd in WSL is a host step 하스 takes himself: set `[boot] systemd=true` in

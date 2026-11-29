@@ -159,6 +159,7 @@ async function update(at: ReturnType<typeof machine>): Promise<{ code: number; o
       HOME: at.home,
       XDG_CONFIG_HOME: join(at.home, ".config"),
       JAKE_WSL: "0",
+      JAKE_WINDOWS_POWERSHELL: "none",
       JAKE_INSTALL_WAIT_SECONDS: "0",
       JAKE_WINDOWS_USERS: join(at.home, "windows", "users"),
     },
@@ -409,8 +410,12 @@ function Unregister-ScheduledTask { param($TaskName, $Confirm) Add-Content -Lite
 `;
 
 // A WSL machine: the installed machine above with the Windows executable in its build folder, and the
-// stand-ins for interop where `interop` is set.
-function wslMachine(interop: boolean): ReturnType<typeof machine> & { localAppData: string; tasks: string } {
+// stand-ins for interop where `interop` is set. Its Windows PowerShell is named outright, the stand-in or
+// none, and its wslpath is a stand-in that fails where there is no interop, so the installer never reaches
+// the Windows of a WSL machine the suite runs on.
+function wslMachine(
+  interop: boolean,
+): ReturnType<typeof machine> & { localAppData: string; tasks: string; powershell: string } {
   const at = machine("old reaches", "new reaches");
   writeFileSync(join(at.folder, "jake.exe"), "the windows build");
   const localAppData = join(at.home, "windows", "local");
@@ -429,8 +434,10 @@ function wslMachine(interop: boolean): ReturnType<typeof machine> & { localAppDa
     ].join("\n");
     writeFileSync(join(at.stubs, "powershell.exe"), powershell, { mode: 0o755 });
     writeFileSync(join(at.stubs, "wslpath"), "#!/bin/sh\nprintf '%s\\n' \"$2\" | tr '\\\\' /\n", { mode: 0o755 });
+    return { ...at, localAppData, tasks, powershell: join(at.stubs, "powershell.exe") };
   }
-  return { ...at, localAppData, tasks };
+  writeFileSync(join(at.stubs, "wslpath"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  return { ...at, localAppData, tasks, powershell: "none" };
 }
 
 async function runOnWsl(
@@ -445,6 +452,7 @@ async function runOnWsl(
       HOME: at.home,
       XDG_CONFIG_HOME: join(at.home, ".config"),
       JAKE_WSL: "1",
+      JAKE_WINDOWS_POWERSHELL: at.powershell,
       JAKE_INSTALL_WAIT_SECONDS: "0",
       WSL_DISTRO_NAME: "Ubuntu-24.04",
       LOCALAPPDATA: at.localAppData,

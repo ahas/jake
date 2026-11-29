@@ -242,8 +242,15 @@ ps_quote() { # value → a PowerShell single-quoted literal
   printf "'%s'" "${1//\'/\'\'}"
 }
 
+# Windows PowerShell is found through interop: on the PATH, else where wslpath puts its Windows path.
+# JAKE_WINDOWS_POWERSHELL, where set, names it outright, or is none for a shell with no interop, as a test
+# standing in for either side does, so that no test reaches the Windows of the machine it runs on.
 windows_powershell() { # → the path of Windows PowerShell reached through interop, or nothing
   local path
+  case "${JAKE_WINDOWS_POWERSHELL-}" in
+    none) return 0 ;;
+    ?*) printf '%s' "$JAKE_WINDOWS_POWERSHELL"; return 0 ;;
+  esac
   if path="$(command -v powershell.exe 2>/dev/null)"; then printf '%s' "$path"; return 0; fi
   path="$(wslpath -u 'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' 2>/dev/null)" || return 0
   if [ -x "$path" ]; then printf '%s' "$path"; fi
