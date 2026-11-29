@@ -262,7 +262,15 @@ run_powershell() { # powershell script → the last line the script printed, in 
 # The Windows accounts' folders as this distribution mounts them; JAKE_WINDOWS_USERS points elsewhere.
 WINDOWS_USERS="${JAKE_WINDOWS_USERS:-/mnt/c/Users}"
 
-in_wsl() { [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null; }
+# Whether this is a WSL shell: JAKE_WSL, where set to 1 or 0, says so outright, as a test standing in for either
+# machine does on any machine; otherwise the distribution's name or the kernel says.
+in_wsl() {
+  case "${JAKE_WSL:-}" in
+    1) return 0 ;;
+    0) return 1 ;;
+  esac
+  [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null
+}
 
 # Each other jake found: where it is, its name, and the Windows folder its uninstaller stands in, or
 # nothing where this install cannot reach it.

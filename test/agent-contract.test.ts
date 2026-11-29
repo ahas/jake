@@ -168,7 +168,11 @@ describe("a dial that does not open", () => {
     const refused = agent(hub.url, {}, tempDir(), "wrong-secret");
     await until("the rejected event", () => refused.log().some((line) => line.event === "rejected" && line.status === 401));
 
-    const nowhere = agent("ws://127.0.0.1:9");
+    // A port this machine just handed out and took back, so nothing answers on it whatever the machine runs.
+    const closed = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const port = closed.port;
+    closed.stop(true);
+    const nowhere = agent(`ws://127.0.0.1:${port}`);
     await until("the dial-failed event", () => nowhere.log().some((line) => line.event === "dial-failed"));
     expect(nowhere.log().some((line) => line.event === "rejected")).toBe(false);
   });
