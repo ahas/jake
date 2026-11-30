@@ -141,7 +141,7 @@ pub fn verdict(facts: &Facts) -> Verdict {
   }
   if let Some(name) = &facts.jake {
     verdict.warnings.push(format!(
-      "이 컴퓨터에는 이미 jake 에이전트({name})가 설치되어 BMO 서버의 기기로 연결되어 있습니다. All-in-One은 jake를 설치하지 않으므로 그대로 두고, 이 컴퓨터에 BMO를 따로 설치합니다."
+      "이 컴퓨터에는 이미 Jake 에이전트({name})가 설치되어 BMO 서버의 기기로 연결되어 있습니다. All-in-One은 Jake를 설치하지 않으므로 그대로 두고, 이 컴퓨터에 BMO를 따로 설치합니다."
     ));
   }
   let gib = |kib: u64| kib / (1024 * 1024);

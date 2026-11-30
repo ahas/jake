@@ -248,7 +248,7 @@ The declaration says the rest:
   is the build of the commit the hub runs. A publish that fails fails the deployment, which rolls back.
 - A rollback flips the deploy tree back to the previous release and restarts the hub, which then runs
   that release's binary.
-- A jake job's close waits on this deployment: it reads the records under the deploy root and ends
+- A Jake job's close waits on this deployment: it reads the records under the deploy root and ends
   `live` once a deployment of its commit does.
 
 ## 9. The agent downloads

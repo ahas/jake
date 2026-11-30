@@ -1,6 +1,6 @@
-# Installing the jake agent
+# Installing the Jake agent
 
-- jake is a **bmo agent proxy**: the proxy through which BMO manages one of 하스's own machines. It
+- Jake is a **bmo agent proxy**: the proxy through which BMO manages one of 하스's own machines. It
   opens a tunnel outward to the hub on main-host, and once attached the hub side runs shell commands
   and moves files on that machine.
 - It installs on either kind of host — a Windows box, where it runs PowerShell and WSL commands, or a
@@ -51,7 +51,7 @@ The install needs three values, and nothing more:
 - **Shared secret** — the secret the hub also holds. It is not shown while typed.
 - **Agent name** — this agent's name, which is how the hub and the console tell this machine from
   the others. The hub holds one connection per name and one agent per machine: give every machine its
-  own name, and every machine one install (「One jake per machine」).
+  own name, and every machine one install (「One Jake per machine」).
 
 Run interactively, the script asks for the three; the secret and the name have no default and must
 be given. On a re-run the values already in `agent.env` are offered instead, and an empty answer
@@ -61,18 +61,18 @@ published script names one):
 - Linux/WSL: `curl -fsSL <download address>/install.sh | bash -s -- --hub-url wss://<hub name> --secret '<shared secret>' --agent-name '<this agent name>'`
 - Windows: run `install.ps1` with `-HubUrl wss://<hub name> -Secret '<shared secret>' -AgentName '<this agent name>'`.
 
-Both also take `--replace` (Linux/WSL) or `-Replace` (Windows), which replaces another jake already on
-this machine rather than refusing (「One jake per machine」).
+Both also take `--replace` (Linux/WSL) or `-Replace` (Windows), which replaces another Jake already on
+this machine rather than refusing (「One Jake per machine」).
 
 The shared secret is written only to that machine's config file (`agent.env`). It is in neither the
 repository nor the executable.
 
-## One jake per machine
+## One Jake per machine
 
-One physical PC carries one jake agent, whatever its names and its sides: a Windows install and an
+One physical PC carries one Jake agent, whatever its names and its sides: a Windows install and an
 install inside one of its WSL distributions are two agents of one machine, and the hub attaches only the
 first (docs/architecture.md, 「Many agents, one hub」). So before it installs, the install looks for another
-jake serving this machine, and refuses to add a second one.
+Jake serving this machine, and refuses to add a second one.
 
 - **What it looks at,** before anything is stopped or written, with as few programs started across
   the WSL boundary as it can — each such start costs Windows dearly: from WSL, at most the one read of
@@ -92,12 +92,12 @@ jake serving this machine, and refuses to add a second one.
     installed, reads this machine's fingerprint (on WSL through interop, once, keeping it in the data
     directory, where the agent's service then reads it with no interop of its own) and asks the hub
     whether an attached agent holds it. The hub names its holder; a holder of another name than the
-    one being installed is another jake on this machine. A hub that cannot be reached, or does not
+    one being installed is another Jake on this machine. A hub that cannot be reached, or does not
     answer the question, leaves the local look alone to decide.
 
   An install in the same place as this one, `~/.local/share/jake` in this distribution or the install
   folder on Windows, is this install run again, not a second one, and is replaced as always.
-- **What it says.** Another jake found, the install stops before changing anything and names it, where
+- **What it says.** Another Jake found, the install stops before changing anything and names it, where
   it is and under what name, with the two ways on:
   - **Join it:** do nothing more here. This machine is that install's node; the BMO administrator binds
     the account that wanted this install to that node as a shared node.
@@ -162,7 +162,7 @@ into both binaries.
 - Where Windows lets this account register it so, the task runs **whether or not the account is logged
   on, with no password stored** (the S4U logon type): it holds the distribution from boot, before
   anyone logs on, and the install says so. Where Windows refuses that, as it may for an account
-  without administrator rights, the install places the Windows jake executable under
+  without administrator rights, the install places the Windows Jake executable under
   `%LOCALAPPDATA%\Programs\jake-wsl\JakeWsl-<distribution>` and registers the task to run it in its
   windowless hold mode from **this account's logon** instead, and says that and why Windows refused.
 - The task is registered through Windows interop, which a WSL shell has. An unattended update runs
@@ -201,11 +201,11 @@ into both binaries.
 - All three anchors belong to **this user account**. They register without administrator rights, and
   so they fire when **this account logs on**, and repeat only while it stays logged on, not at boot
   itself.
-- If both programs die together while nobody is logged on, or the anchors are wiped as well, jake
+- If both programs die together while nobody is logged on, or the anchors are wiped as well, Jake
   comes back at **this account's next logon**. On a machine without auto-logon, boot and logon are
-  different events; while the machine sits powered on with nobody logged in, jake stays down for that
+  different events; while the machine sits powered on with nobody logged in, Jake stays down for that
   stretch.
-- **With auto-logon on**, boot is logon, so jake comes back on its own after a reset or reboot with no
+- **With auto-logon on**, boot is logon, so Jake comes back on its own after a reset or reboot with no
   one touching it. On a machine that resets often, auto-logon makes recovery certain.
 - Starting at boot before logon needs an administrator account, and the install stays without
   administrator rights, so it is not used — the boot-time recovery a Linux host gets from systemd is
@@ -283,8 +283,8 @@ The install starts the agent, watches briefly whether it reaches the hub, and re
 
 - **connected to the hub** — attached. Done.
 - **the hub rejected the agent** — the hub answered but refused the shared secret or the agent name.
-- **another jake holds this machine** — the hub refused the agent because an agent of another name on
-  this machine is attached (「One jake per machine」).
+- **another Jake holds this machine** — the hub refused the agent because an agent of another name on
+  this machine is attached (「One Jake per machine」).
 - **could not reach the hub** — no answer came from the address: the URL is wrong, or the hub or the
   path to it is down.
 

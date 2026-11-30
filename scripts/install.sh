@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the jake agent (a bmo agent proxy) for the current user on Linux or WSL.
+# Install the Jake agent (a bmo agent proxy) for the current user on Linux or WSL.
 
 set -euo pipefail
 
@@ -24,7 +24,7 @@ die()  { printf '\033[31mjake install failed: %s\033[0m\n' "$1" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-Install the jake agent for the current user (Linux/WSL).
+Install the Jake agent for the current user (Linux/WSL).
 
   curl -fsSL $BASE/install.sh | bash
   curl -fsSL $BASE/install.sh | bash -s -- --secret '<secret>' --agent-name '<name>'
@@ -37,7 +37,7 @@ Options:
   --stream-ports <list> the local ports a byte stream from the hub may reach, comma-separated, or
                         none (default: 22, this machine's sshd)
   --ssh-key <key>       a public key to add to ~/.ssh/authorized_keys, so ssh over the hub logs in
-  --replace             where another jake already serves this machine, run its own uninstaller
+  --replace             where another Jake already serves this machine, run its own uninstaller
                         first rather than refuse
   --non-interactive     never prompt; the secret and name must be passed or already in agent.env
   --update              an unattended update: never prompt, and put the previous binary back where the
@@ -138,7 +138,7 @@ place_from_payload() { # relative-name dest  — from the build folder if presen
   fi
 }
 
-echo "jake agent installer"
+echo "Jake agent installer"
 
 # --- resolve config values, offering an existing agent.env's value as the default ----------------
 
@@ -263,8 +263,8 @@ run_powershell() { # powershell script → the last line the script printed, in 
     | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1
 }
 
-# --- one jake per machine (docs/install.md, 「One jake per machine」) --------------------------------
-# One PC carries one jake agent whatever its names: a Windows install and an install in one of its WSL
+# --- one Jake per machine (docs/install.md, 「One Jake per machine」) --------------------------------
+# One PC carries one Jake agent whatever its names: a Windows install and an install in one of its WSL
 # distributions are two agents of one machine. Before anything is stopped or written, the install looks
 # for another and refuses to add a second, unless --replace has the other's own uninstaller run first.
 # An update refreshes the install already here, so it looks at none of this.
@@ -282,7 +282,7 @@ in_wsl() {
   [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/sys/kernel/osrelease 2>/dev/null
 }
 
-# Each other jake found: where it is, its name, and the Windows folder its uninstaller stands in, or
+# Each other Jake found: where it is, its name, and the Windows folder its uninstaller stands in, or
 # nothing where this install cannot reach it.
 other_where=()
 other_name=()
@@ -301,7 +301,7 @@ find_other_installs() {
     done
     for settings in "$WINDOWS_USERS"/*/AppData/Roaming/io.ahas.jake.desktop/settings.json; do
       [ -f "$settings" ] && grep -q '"consoleUrl"' "$settings" 2>/dev/null || continue
-      warn "the BMO desktop app is set up on Windows ($settings); it keeps its own agent off beside an installed jake it sees, and the hub names it below where its agent is attached"
+      warn "the BMO desktop app is set up on Windows ($settings); it keeps its own agent off beside an installed Jake it sees, and the hub names it below where its agent is attached"
     done
   fi
   # The hub's answer: the new binary reads this machine's fingerprint (keeping it, on WSL, where the
@@ -311,7 +311,7 @@ find_other_installs() {
   holder="$(printf '%s\n' "$check" | sed -n 's/^held-by=//p' | head -n 1)"
   case "$(printf '%s\n' "$check" | sed -n 's/^hub=//p' | head -n 1)" in
     answered) : ;;
-    unanswered\ *) warn "the hub could not say whether another jake holds this machine: $(printf '%s\n' "$check" | sed -n 's/^hub=unanswered //p' | head -n 1)" ;;
+    unanswered\ *) warn "the hub could not say whether another Jake holds this machine: $(printf '%s\n' "$check" | sed -n 's/^hub=unanswered //p' | head -n 1)" ;;
   esac
   # This install, attached under the name it had before, is the one being replaced in place.
   own_name="$(env_value "$ENV_FILE" JAKE_AGENT_NAME)"
@@ -334,7 +334,7 @@ uninstall_windows() { # folder name
 settle_other_installs() {
   local i
   [ "$UPDATE" -eq 0 ] || return 0
-  step "looking for another jake on this machine"
+  step "looking for another Jake on this machine"
   find_other_installs
   if [ "${#other_name[@]}" -eq 0 ]; then
     ok "none found"
@@ -344,7 +344,7 @@ settle_other_installs() {
     warn "${other_where[$i]}: ${other_name[$i]}"
   done
   if [ "$REPLACE" -eq 0 ]; then
-    die "another jake already serves this machine as ${other_name[0]}, and one machine carries one jake. Either join it: install nothing here, since this machine is ${other_name[0]}'s node, and ask the BMO administrator to bind your account to ${other_name[0]} as a shared node. Or replace it: run this install again with --replace, which runs its own uninstaller first."
+    die "another Jake already serves this machine as ${other_name[0]}, and one machine carries one Jake. Either join it: install nothing here, since this machine is ${other_name[0]}'s node, and ask the BMO administrator to bind your account to ${other_name[0]} as a shared node. Or replace it: run this install again with --replace, which runs its own uninstaller first."
   fi
   for i in "${!other_name[@]}"; do
     if [ -z "${other_dir[$i]}" ]; then
@@ -422,7 +422,7 @@ tmp_env="$(mktemp)"
 if [ -f "$ENV_FILE" ]; then
   cp "$ENV_FILE" "$tmp_env"
 else
-  printf '# jake agent configuration, written by the installer. The three required keys below are set;\n' > "$tmp_env"
+  printf '# Jake agent configuration, written by the installer. The three required keys below are set;\n' > "$tmp_env"
   printf '# every other key falls back to its built-in default. See agent.env.example for the full list.\n' >> "$tmp_env"
 fi
 set_env_key "$tmp_env" JAKE_HUB_URL "$HUB_URL"
@@ -489,7 +489,7 @@ wait_for_hub() { # mark
       log_tail="$(tail -c +"$((mark + 1))" "$log_file" 2>/dev/null || true)"
       case "$log_tail" in
         *'"event":"welcomed"'*) reached=1; return 0 ;;
-        *'machine held by another agent'*) failure="another jake holds this machine (see docs/install.md, One jake per machine)"; return 0 ;;
+        *'machine held by another agent'*) failure="another Jake holds this machine (see docs/install.md, One Jake per machine)"; return 0 ;;
         *'"event":"rejected"'*) failure="the hub rejected the agent (the shared secret or the agent name is wrong)"; return 0 ;;
         *'"event":"dial-failed"'*) failure="the agent could not reach the hub (check the hub URL and that the hub is running)" ;;
       esac
@@ -537,7 +537,7 @@ fi
 # the agent among them, stop with it. So the install registers a per-user scheduled task on the Windows
 # side that holds a windowless session open: from boot, whether or not the user is logged on and with
 # no password stored (S4U), where Windows lets this account register that, and otherwise from logon
-# through the Windows jake executable's windowless hold. It needs Windows interop, which a WSL shell
+# through the Windows Jake executable's windowless hold. It needs Windows interop, which a WSL shell
 # has and the systemd service an unattended update runs in does not; without it the task is left as
 # it is.
 

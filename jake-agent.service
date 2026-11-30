@@ -1,5 +1,5 @@
 [Unit]
-Description=jake agent — the bmo agent proxy on one of 하스's own machines
+Description=Jake agent — the bmo agent proxy on one of 하스's own machines
 After=network-online.target
 Wants=network-online.target
 # The agent reads its hub URL, shared secret, and name from the config file beside its binary; without

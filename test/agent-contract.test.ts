@@ -657,7 +657,7 @@ describe("the agent's uninstall command", () => {
     const at = installedAgent(unservedHub().url, "u64");
     const { code, stderr } = await uninstallAt(at, ["--name", "u63", "--yes"]);
     expect(code).toBe(1);
-    expect(stderr).toContain(`the jake install in ${at.data} is u64's, not u63's, so nothing is removed`);
+    expect(stderr).toContain(`the Jake install in ${at.data} is u64's, not u63's, so nothing is removed`);
     expect(existsSync(join(at.data, "jake"))).toBe(true);
     expect(existsSync(at.unit)).toBe(true);
     expect(existsSync(at.calls)).toBe(false);
@@ -667,7 +667,7 @@ describe("the agent's uninstall command", () => {
     const at = installedAgent(unservedHub().url, "u64");
     const declined = await uninstallAt(at, [], "n\n");
     expect(declined.code).toBe(1);
-    expect(declined.stdout).toContain(`Remove the jake agent u64, installed in ${at.data}? [y/N]`);
+    expect(declined.stdout).toContain(`Remove the Jake agent u64, installed in ${at.data}? [y/N]`);
     expect(declined.stderr).toContain("u64 was not removed");
     const unanswered = await uninstallAt(at, []);
     expect(unanswered.code).toBe(1);

@@ -240,36 +240,36 @@ impl AgentState {
         None,
       ),
       Self::HeldOff(name) => (
-        "설치된 jake를 사용합니다".into(),
+        "설치된 Jake를 사용합니다".into(),
         vec![
-          format!("이 PC에 같은 기기 이름({name})의 jake 에이전트가 설치되어 있어 내장 에이전트는 켜지 않았습니다."),
-          "내장 에이전트로 전환하면 설치된 jake를 중지하고 제거합니다. 설정 파일(agent.env)과 로그는 남습니다."
+          format!("이 PC에 같은 기기 이름({name})의 Jake 에이전트가 설치되어 있어 내장 에이전트는 켜지 않았습니다."),
+          "내장 에이전트로 전환하면 설치된 Jake를 중지하고 제거합니다. 설정 파일(agent.env)과 로그는 남습니다."
             .into(),
         ],
         Tone::Good,
         Some(Action::LookAgain),
       ),
       Self::MachineHeld(holder) => (
-        "다른 jake가 이 PC를 사용합니다".into(),
+        "다른 Jake가 이 PC를 사용합니다".into(),
         vec![
-          format!("이 PC에는 이미 다른 이름({holder})의 jake 에이전트가 있어 내장 에이전트는 켜지 않았습니다."),
+          format!("이 PC에는 이미 다른 이름({holder})의 Jake 에이전트가 있어 내장 에이전트는 켜지 않았습니다."),
           format!(
-            "그 jake를 계속 사용하면 이 PC는 {holder} 기기로 BMO에 연결됩니다. 이 계정에서 쓰려면 BMO 관리자가 공유 기기로 지정합니다."
+            "그 Jake를 계속 사용하면 이 PC는 {holder} 기기로 BMO에 연결됩니다. 이 계정에서 쓰려면 BMO 관리자가 공유 기기로 지정합니다."
           ),
-          "내장 에이전트로 전환하면 그 jake를 중지하고 제거합니다. 설정 파일(agent.env)과 로그는 남습니다.".into(),
+          "내장 에이전트로 전환하면 그 Jake를 중지하고 제거합니다. 설정 파일(agent.env)과 로그는 남습니다.".into(),
         ],
         Tone::Idle,
         Some(Action::LookAgain),
       ),
       Self::Switching => (
         "내장 에이전트로 전환하는 중".into(),
-        line("설치된 jake를 중지하고 제거하는 중입니다."),
+        line("설치된 Jake를 중지하고 제거하는 중입니다."),
         Tone::Working,
         None,
       ),
       Self::SwitchFailed { name, reason } => (
         "내장 에이전트로 전환하지 못했습니다".into(),
-        vec![format!("설치된 jake 에이전트({name})를 계속 사용합니다."), reason.clone()],
+        vec![format!("설치된 Jake 에이전트({name})를 계속 사용합니다."), reason.clone()],
         Tone::Attention,
         Some(Action::LookAgain),
       ),

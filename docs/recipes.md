@@ -1,4 +1,4 @@
-# jake shell recipes
+# Jake shell recipes
 
 The shell is what the agent runs (docs/architecture.md, "What crosses the tunnel"). Most of what BMO
 needs from the machine is a command sent through `jake exec` from main-host; these are the commands

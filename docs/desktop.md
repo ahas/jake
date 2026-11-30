@@ -1,6 +1,6 @@
 # The desktop app
 
-The desktop app is BMO's web console in a window of its own that carries a jake agent inside it. It is
+The desktop app is BMO's web console in a window of its own that carries a Jake agent inside it. It is
 the second way a person's machine is joined to the hub, beside the one-line install (docs/install.md),
 which stays as it is. This document is the canonical statement of the app, the remote controller; the
 `desktop` crate built without features answers to it. The same crate built with its `all-in-one` feature is
@@ -237,13 +237,13 @@ account's joining once, and the app accepts no other.
   stops the agent and offers pairing again, since the hub has removed this machine.
 - **The state is shown** in the tray icon's tooltip and on the local page: starting, pairing, pairing
   failed, no credential store, connecting, attached, refused by the hub, hub unreachable, restarting
-  after a fault, paused while the PC is locked, using the installed agent, another jake serving this
+  after a fault, paused while the PC is locked, using the installed agent, another Jake serving this
   machine, switching to the built-in agent, given up to another agent of its name, and removed by the
   hub.
 - **With no server named** the tooltip and the local page read as connecting to a BMO server, and the
   local page asks for its address (「The server」).
 - **A state that waits on the person shows the local page in the main window,** in place of the
-  console: a pairing that failed, no credential store, the installed agent in use, another jake
+  console: a pairing that failed, no credential store, the installed agent in use, another Jake
   serving this machine, the name given up to another agent, and the machine removed by the hub. Each stops the app's course until the person asks
   it to go on, and the local page is where that ask is made, beside the way back to the console. A
   state that needs nothing of the person leaves the console where it is.
@@ -251,22 +251,22 @@ account's joining once, and the app accepts no other.
 ## One agent per name
 
 A person's machine is served by one agent at a time: the desktop app's built-in agent or an installed
-jake agent, never both attached at once, whatever names they carry. The hub keeps one connection per
+Jake agent, never both attached at once, whatever names they carry. The hub keeps one connection per
 name and one agent per machine, refusing a second install of a held name or of a held machine
 (docs/architecture.md, 「Many agents, one hub」); the app keeps out of the way of an installed agent
 before the hub has to.
 
 - **It does not start beside an installed agent.** Before the built-in agent starts, the app looks for a
-  jake agent installed on the machine, running or not: the running one first — on Windows by the agent's
+  Jake agent installed on the machine, running or not: the running one first — on Windows by the agent's
   or the guard's single-instance lock in its data directory, held by a live process; on Linux by the
   main process of the `jake-agent` user unit — whose executable's own folder holds the `agent.env` that
   names it; and otherwise the default install, an executable with its `agent.env` in the install folder
   (`%LOCALAPPDATA%\Programs\jake` on Windows), or on Linux in the data directory (`~/.local/share/jake`)
   with the `jake-agent` user unit registered.
   - Where that name is the built-in agent's, the built-in agent stays off and the local page says the
-    installed jake agent serves this machine, with 다시 확인 at the start of the row and 콘솔 열기 and 내장
+    installed Jake agent serves this machine, with 다시 확인 at the start of the row and 콘솔 열기 and 내장
     에이전트로 전환 at its end.
-  - Where it is another name, the built-in agent stays off as well and the local page says another jake
+  - Where it is another name, the built-in agent stays off as well and the local page says another Jake
     already serves this machine under that name, with the two ways on: keep using that install, so this
     machine works as that install's node, which the BMO administrator declares shared with this
     account; or replace it with 내장 에이전트로 전환.
@@ -284,7 +284,7 @@ before the hub has to.
   agent's connection as superseded by a new one, or refuses its hello because another instance holds
   the name, the built-in agent stops instead of redialling, and the local page says another agent of its
   name holds it. When the hub refuses its hello because an agent of another name holds the machine, it
-  stops the same way, and the local page says that jake already serves this machine under the name the
+  stops the same way, and the local page says that Jake already serves this machine under the name the
   reason gives, with the same two ways on as for an installed agent of another name. An installed agent
   the first look cannot see, one inside a WSL distribution of the same machine, therefore keeps the name
   or the machine, or wins it after a single replacement, and the two never loop.
@@ -417,7 +417,7 @@ processes and its network stay as they were.
 - **What no process of the person's can do:** see or drive the lock screen, or unlock the session.
   The lock screen and the secure attention sequence belong to the system.
 - **The remote desktop.** BMO's remote desktop reaches only the machine its own service runs on,
-  through that machine's RDP server, and does not reach a machine through jake, locked or not. A
+  through that machine's RDP server, and does not reach a machine through Jake, locked or not. A
   remote desktop that shows and drives a locked Windows session needs either a helper running as a
   system service, which captures the secure desktop and injects input from the system account, or
   Windows's own Remote Desktop host, whose logon takes the session over. Both need administrator

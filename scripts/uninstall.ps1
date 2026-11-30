@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Remove the jake agent for the current user, non-elevated, through its own jake.exe uninstall.
+  Remove the Jake agent for the current user, non-elevated, through its own jake.exe uninstall.
 
 .DESCRIPTION
   Runs `jake.exe uninstall` in the install folder, which does the whole removal (docs/install.md,
@@ -9,7 +9,7 @@
   are kept unless -RemoveConfig is given.
 
 .PARAMETER InstallDir
-  Where jake was installed. Defaults to %LOCALAPPDATA%\Programs\jake.
+  Where Jake was installed. Defaults to %LOCALAPPDATA%\Programs\jake.
 
 .PARAMETER Name
   The agent to remove; where the install in InstallDir is another agent's, nothing is removed.
@@ -31,7 +31,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $Exe = Join-Path $InstallDir 'jake.exe'
-if (-not (Test-Path -LiteralPath $Exe)) { throw "no jake is installed in $InstallDir" }
+if (-not (Test-Path -LiteralPath $Exe)) { throw "no Jake is installed in $InstallDir" }
 
 $arguments = @('uninstall')
 if ($Name) { $arguments += @('--name', $Name) }

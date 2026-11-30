@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Install the jake agent (a bmo agent proxy) for the current user, non-elevated.
+  Install the Jake agent (a bmo agent proxy) for the current user, non-elevated.
 
 .DESCRIPTION
   Two ways in, one script. The one-liner `powershell -c "irm <base>/install.ps1 | iex"` downloads the
@@ -10,7 +10,7 @@
   the three per-user autostart anchors for both run modes (the agent and its guard), starts the pair,
   and then reports whether the agent reached the hub. No administrator rights are needed.
 
-  jake is one executable run two ways: the agent carries the tunnel and runs PowerShell and WSL
+  Jake is one executable run two ways: the agent carries the tunnel and runs PowerShell and WSL
   commands and moves files, and the guard is a small supervisor that watches the agent and brings it
   back. Both run from the same jake.exe, the guard with a flag. Nothing else is installed.
 
@@ -46,8 +46,8 @@
   HubUrl falls back to the default.
 
 .PARAMETER Replace
-  Where another jake already serves this machine, a WSL install of it among them, run that install's own
-  uninstaller first rather than refuse (INSTALL.md, One jake per machine).
+  Where another Jake already serves this machine, a WSL install of it among them, run that install's own
+  uninstaller first rather than refuse (INSTALL.md, One Jake per machine).
 
 .PARAMETER Update
   An unattended update: never prompt, and put the previous executable back where the new one does not
@@ -150,7 +150,7 @@ function Resolve-Value($current, $key, $prompt, [switch]$secret, $fallback) {
   throw "$key is required."
 }
 
-Write-Host "jake agent installer" -ForegroundColor White
+Write-Host "Jake agent installer" -ForegroundColor White
 
 if ($StreamPorts -and $StreamPorts -notmatch '^(none|[0-9]{1,5}(,[0-9]{1,5})*)$') {
   throw "-StreamPorts takes port numbers separated by commas, or none (got $StreamPorts)"
@@ -193,7 +193,7 @@ $Incoming = Join-Path $InstallDir $IncomingBinary
 # a table so the functions below change the one the script reads, whatever scope the script runs in.
 $Pair = @{ Down = $false }
 
-# Stop every jake process and wait for each to exit: a killed process holds its executable, and its
+# Stop every Jake process and wait for each to exit: a killed process holds its executable, and its
 # task's instance refuses a new start, until it has exited, which Stop-Process does not wait for.
 function Stop-Pair {
   $Pair.Down = $true
@@ -276,7 +276,7 @@ function Wait-ForHub($logMark) {
     if ($i -gt 0) { Start-Sleep -Seconds 1 }
     $tail = Read-LogSince $logMark
     if ($tail -match '"event":"welcomed"') { return @{ Reached = $true; Failure = $null } }
-    if ($tail -match 'machine held by another agent') { return @{ Reached = $false; Failure = "another jake holds this machine (see INSTALL.md, One jake per machine)" } }
+    if ($tail -match 'machine held by another agent') { return @{ Reached = $false; Failure = "another Jake holds this machine (see INSTALL.md, One Jake per machine)" } }
     if ($tail -match '"event":"rejected"') { return @{ Reached = $false; Failure = "the hub rejected the agent (the shared secret or the agent name is wrong)" } }
     if ($tail -match '"event":"dial-failed"') { $failure = "the agent could not reach the hub (check the hub URL and that the hub is running)" }
     if ($null -eq $startedAt -and $tail -match '"event":"agent-starting"') { $startedAt = $i }
@@ -287,13 +287,13 @@ function Wait-ForHub($logMark) {
   return @{ Reached = $false; Failure = $failure }
 }
 
-# --- one jake per machine (INSTALL.md, One jake per machine) --------------------------------------
-# One PC carries one jake agent whatever its names: this Windows install and an install in one of its WSL
+# --- one Jake per machine (INSTALL.md, One Jake per machine) --------------------------------------
+# One PC carries one Jake agent whatever its names: this Windows install and an install in one of its WSL
 # distributions are two agents of one machine. Before anything is stopped or written, the install looks for
 # another and refuses to add a second, unless -Replace has the other's own uninstaller run first. An update
 # refreshes the install already here, so it looks at none of this.
 
-# The one look into WSL: the default distribution's name, the agent its jake install names where its unit is
+# The one look into WSL: the default distribution's name, the agent its Jake install names where its unit is
 # registered, and the TCP ports listening there, all from one wsl.exe call, since every start of a WSL program
 # costs Windows dearly. The script goes over as base64, so no quoting stands between PowerShell and the shell.
 # Refuse before anything is written: a downloaded payload is removed, and the install ends with why.
@@ -345,7 +345,7 @@ function Read-HubHolder {
     foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process') }
   }
   $unanswered = $check | Where-Object { $_.StartsWith('hub=unanswered ') } | Select-Object -First 1
-  if ($unanswered) { Write-Warn2 "the hub could not say whether another jake holds this machine: $($unanswered.Substring(15))" }
+  if ($unanswered) { Write-Warn2 "the hub could not say whether another Jake holds this machine: $($unanswered.Substring(15))" }
   $held = $check | Where-Object { $_.StartsWith('held-by=') } | Select-Object -First 1
   if ($held) { return $held.Substring(8) }
   return $null
@@ -353,7 +353,7 @@ function Read-HubHolder {
 
 $WslSide = $null
 if (-not $Update) {
-  Write-Step "looking for another jake on this machine"
+  Write-Step "looking for another Jake on this machine"
   $WslSide = Read-WslSide
   $others = @()
   if ($WslSide.Agent) {
@@ -361,7 +361,7 @@ if (-not $Update) {
   }
   $desktopSettings = if ($env:APPDATA) { Join-Path $env:APPDATA 'io.ahas.jake.desktop\settings.json' } else { $null }
   if ($desktopSettings -and (Test-Path -LiteralPath $desktopSettings) -and ((Get-Content -Raw -LiteralPath $desktopSettings) -match '"consoleUrl"')) {
-    Write-Warn2 "the BMO desktop app is set up here ($desktopSettings); it keeps its own agent off beside an installed jake it sees, and the hub names it below where its agent is attached"
+    Write-Warn2 "the BMO desktop app is set up here ($desktopSettings); it keeps its own agent off beside an installed Jake it sees, and the hub names it below where its agent is attached"
   }
   $holder = Read-HubHolder
   # This install, attached under the name it had before, is the one being replaced in place.
@@ -375,7 +375,7 @@ if (-not $Update) {
     foreach ($other in $others) { Write-Warn2 "$($other.Where): $($other.Name)" }
     $first = $others[0].Name
     if (-not $Replace) {
-      Stop-Install "another jake already serves this machine as $first, and one machine carries one jake. Either join it: install nothing here, since this machine is $first's node, and ask the BMO administrator to bind your account to $first as a shared node. Or replace it: run this install again with -Replace, which runs its own uninstaller first."
+      Stop-Install "another Jake already serves this machine as $first, and one machine carries one Jake. Either join it: install nothing here, since this machine is $first's node, and ask the BMO administrator to bind your account to $first as a shared node. Or replace it: run this install again with -Replace, which runs its own uninstaller first."
     }
     foreach ($other in $others) {
       if (-not $other.Distribution) {
@@ -450,7 +450,7 @@ try {
     $lines = [System.Collections.Generic.List[string]](Get-Content -LiteralPath $envPath)
   } else {
     $lines = [System.Collections.Generic.List[string]]@(
-      '# jake agent configuration, written by the installer. The three required keys below are set;',
+      '# Jake agent configuration, written by the installer. The three required keys below are set;',
       '# every other key falls back to its built-in default. See agent.env.example for the full list.')
   }
   function Set-EnvKey([System.Collections.Generic.List[string]]$lines, $key, $value) {

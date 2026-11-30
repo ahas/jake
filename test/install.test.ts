@@ -548,7 +548,7 @@ function windowsInstall(at: ReturnType<typeof wslMachine>, name: string, refuse 
   const dir = join(at.home, "windows", "users", "person", "AppData", "Local", "Programs", "jake");
   mkdirSync(dir, { recursive: true });
   const removed = join(at.home, "windows", "removed");
-  const exe = ["#!/bin/sh", `echo "$*" > '${removed}'`, refuse ? "echo \"jake: the jake install is u64's, not u63's, so nothing is removed\" >&2; exit 1" : "exit 0"];
+  const exe = ["#!/bin/sh", `echo "$*" > '${removed}'`, refuse ? "echo \"jake: the Jake install is u64's, not u63's, so nothing is removed\" >&2; exit 1" : "exit 0"];
   writeFileSync(join(dir, "jake.exe"), exe.join("\n"), { mode: 0o755 });
   writeFileSync(join(dir, "agent.env"), `JAKE_HUB_URL=wss://example.test\nJAKE_SECRET=s\nJAKE_AGENT_NAME=${name}\n`);
   return { dir, removed };
@@ -560,14 +560,14 @@ function unitStopped(at: ReturnType<typeof machine>): boolean {
   return existsSync(calls) && readFileSync(calls, "utf8").includes("stop");
 }
 
-describe("install.sh: one jake per machine", () => {
+describe("install.sh: one Jake per machine", () => {
   test("beside a Windows install of the same PC, refuses naming it and the two ways on, and changes nothing", async () => {
     const at = wslMachine(false);
     windowsInstall(at, "u63");
     const { code, output } = await install(at);
     expect(code).not.toBe(0);
     expect(output).toContain("a Windows install in");
-    expect(output).toContain("another jake already serves this machine as u63");
+    expect(output).toContain("another Jake already serves this machine as u63");
     expect(output).toContain("bind your account to u63 as a shared node");
     expect(output).toContain("--replace");
     expect(readFileSync(at.bin, "utf8")).toBe("old reaches");
@@ -590,7 +590,7 @@ describe("install.sh: one jake per machine", () => {
     windowsInstall(at, "u63", true);
     const { code, output } = await runOnWsl(at, [join(at.folder, "install.sh"), "--non-interactive", "--replace"]);
     expect(code).not.toBe(0);
-    expect(output).toContain("could not be removed: jake: the jake install is u64's, not u63's, so nothing is removed");
+    expect(output).toContain("could not be removed: jake: the Jake install is u64's, not u63's, so nothing is removed");
     expect(readFileSync(at.bin, "utf8")).toBe("old reaches");
     expect(unitStopped(at)).toBe(false);
   });
@@ -604,7 +604,7 @@ describe("install.sh: one jake per machine", () => {
     const refused = await install(at);
     expect(refused.code).not.toBe(0);
     expect(refused.output).toContain("an agent the hub says holds this machine: jake-other");
-    expect(refused.output).toContain("another jake already serves this machine as jake-other");
+    expect(refused.output).toContain("another Jake already serves this machine as jake-other");
 
     const replacing = await runOnWsl(at, [join(at.folder, "install.sh"), "--non-interactive", "--replace"]);
     expect(replacing.code).not.toBe(0);
@@ -644,7 +644,7 @@ describe("install.sh: one jake per machine", () => {
   });
 });
 
-describe("install.ps1: one jake per machine", () => {
+describe("install.ps1: one Jake per machine", () => {
   test("beside a WSL install of the same PC, refuses naming it, and changes nothing", async () => {
     const at = windowsMachine("old reaches", "new reaches");
     const run = `${WINDOWS_STAND_INS}
@@ -670,7 +670,7 @@ catch { "OUTCOME: $_" }
     const output = await new Response(proc.stdout).text();
     await proc.exited;
     expect(output).toContain("a WSL install in Ubuntu-24.04: jake-wsl");
-    expect(output).toContain("OUTCOME: another jake already serves this machine as jake-wsl");
+    expect(output).toContain("OUTCOME: another Jake already serves this machine as jake-wsl");
     expect(output).toContain("-Replace");
     expect(output).toContain("RUNNING: JakeAgent JakeGuard");
     expect(readFileSync(join(at.install, "jake.exe"), "utf8")).toBe("old reaches");

@@ -1545,7 +1545,7 @@ describe("status page", () => {
     expect(page.status).toBe(200);
     expect(page.headers.get("content-type")).toContain("text/html");
     const html = await page.text();
-    expect(html).toContain("jake console");
+    expect(html).toContain("Jake console");
     // The embedded token lets the page make its own read calls over loopback.
     expect(html).toContain(CONTROL);
 

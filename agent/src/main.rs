@@ -19,7 +19,7 @@ const LEAVE_FLAG: &str = "--leave";
 /// The argument that has the executable print the build it is, and exit.
 const VERSION_FLAG: &str = "--version";
 /// The argument that has the executable read this machine's fingerprint, ask the hub which agent holds it, print
-/// both, and exit; the install runs it before it puts an agent on the machine (docs/install.md, 「One jake per
+/// both, and exit; the install runs it before it puts an agent on the machine (docs/install.md, 「One Jake per
 /// machine」).
 const MACHINE_CHECK_FLAG: &str = "--machine-check";
 
@@ -329,7 +329,7 @@ impl Console {
   fn dialog(text: &str, style: u32) -> i32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (text, caption) = (wide(text), wide("jake uninstall"));
+    let (text, caption) = (wide(text), wide("Jake uninstall"));
     // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call, and no owner window is named.
     unsafe {
       MessageBoxW(
@@ -396,7 +396,7 @@ fn run_uninstall(options: &uninstall::Options) -> ExitCode {
   let mut console = Console { asked: false };
   #[cfg(not(windows))]
   let mut console = Console;
-  println!("jake agent uninstaller");
+  println!("Jake agent uninstaller");
   let outcome = runtime.block_on(uninstall::uninstall(
     Platform::HOST,
     &install_dir,

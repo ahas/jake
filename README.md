@@ -1,8 +1,8 @@
 **English** | [한국어](README.ko.md) | [日本語](README.ja.md) | [简体中文](README.zh-CN.md)
 
-# jake
+# Jake
 
-jake is a **bmo agent proxy**: the proxy through which BMO manages its owner's own remote machines. It
+Jake is a **bmo agent proxy**: the proxy through which BMO manages its owner's own remote machines. It
 runs on one of the owner's machines — a Windows box or a Linux/WSL box — and dials outward to a hub on
 main-host, so BMO can reach a machine BMO's own network cannot connect into. Over that one tunnel
 BMO runs shell commands and moves files, in both directions. The hub holds the agents of any number

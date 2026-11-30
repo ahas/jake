@@ -118,7 +118,7 @@ async fn run() -> Result<(), String> {
   Ok(())
 }
 
-/// The jake hub; given a verb, a client of the running hub instead.
+/// The Jake hub; given a verb, a client of the running hub instead.
 #[derive(Parser)]
 #[command(name = "jake-hub", version = VERSION)]
 struct Cli {

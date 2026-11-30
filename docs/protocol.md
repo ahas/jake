@@ -1,4 +1,4 @@
-# jake tunnel protocol
+# Jake tunnel protocol
 
 This is the canonical statement of the frames that cross the tunnel. The wire-protocol module
 answers to it.
@@ -147,7 +147,7 @@ agent stops listening; the hub asks again on the agent's next connection.
 
 Departure:
 
-- **leave** — hub to agent: uninstall jake from the machine and depart. It carries nothing beyond the
+- **leave** — hub to agent: uninstall Jake from the machine and depart. It carries nothing beyond the
   envelope. On receiving it the agent stops whatever keeps it running — the guard on a Windows host,
   the service unit on a Linux host — removes its autostart registrations, deletes its executable,
   config, log, and data (on Windows through its own uninstaller, started detached), and exits; it sends no reply, and the hub reads the departure from the

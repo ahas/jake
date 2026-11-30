@@ -93,19 +93,19 @@ pub enum Verdict {
 pub fn verdict(dir: &str, installed: Option<&str>, options: &Options) -> Verdict {
   let Some(installed) = installed else {
     return Verdict::Refuse(format!(
-      "no jake agent is installed in {dir}: no {CONFIG_FILE} there names one, so nothing is removed"
+      "no Jake agent is installed in {dir}: no {CONFIG_FILE} there names one, so nothing is removed"
     ));
   };
   match &options.name {
     Some(wanted) if wanted != installed => Verdict::Refuse(format!(
-      "the jake install in {dir} is {installed}'s, not {wanted}'s, so nothing is removed. Run the uninstall \
+      "the Jake install in {dir} is {installed}'s, not {wanted}'s, so nothing is removed. Run the uninstall \
        with {NAME_FLAG} {installed} if {installed} is the one to remove."
     )),
     Some(_) => Verdict::Remove(installed.to_owned()),
     None if options.yes => Verdict::Remove(installed.to_owned()),
     None => Verdict::Ask {
       name: installed.to_owned(),
-      question: format!("Remove the jake agent {installed}, installed in {dir}?"),
+      question: format!("Remove the Jake agent {installed}, installed in {dir}?"),
     },
   }
 }
@@ -418,7 +418,7 @@ mod tests {
       verdict("/h/.local/share/jake", Some("u64"), &Options::default()),
       Verdict::Ask {
         name: "u64".to_owned(),
-        question: "Remove the jake agent u64, installed in /h/.local/share/jake?".to_owned()
+        question: "Remove the Jake agent u64, installed in /h/.local/share/jake?".to_owned()
       }
     );
     let yes = Options {
@@ -435,7 +435,7 @@ mod tests {
       ..Options::default()
     };
     assert!(
-      matches!(verdict("/tmp/build", None, &yes), Verdict::Refuse(reason) if reason.contains("no jake agent"))
+      matches!(verdict("/tmp/build", None, &yes), Verdict::Refuse(reason) if reason.contains("no Jake agent"))
     );
   }
 

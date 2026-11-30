@@ -78,7 +78,7 @@ impl Installed {
     // An executable that refuses its arguments was built before the uninstall command.
     if output.status.code() == Some(2) {
       return Err(format!(
-        "the jake installed in {} is older than its uninstall command: update it, or remove it with the uninstall \
+        "the Jake installed in {} is older than its uninstall command: update it, or remove it with the uninstall \
          script beside it",
         self.dir.display()
       ));

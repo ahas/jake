@@ -1,6 +1,6 @@
-# jake architecture
+# Jake architecture
 
-jake is a **bmo agent proxy**: the proxy through which BMO manages 하스's own remote machines. 하스
+Jake is a **bmo agent proxy**: the proxy through which BMO manages 하스's own remote machines. 하스
 installs it on one of his machines — a Windows box or a Linux/WSL box — and 비모 drives it from
 main-host. This document is the canonical statement of how the pieces fit; the code answers to it.
 
@@ -79,7 +79,7 @@ main-host. This document is the canonical statement of how the pieces fit; the c
   the agent address with an agent credential and the query `machine=<fingerprint>` is answered, in place
   of an upgrade, 200 with `{"heldBy": <the attached holder's name, or null>}` and, where one holds it,
   the header `X-Jake-Machine-Held-By` naming it. The agent's `--machine-check` asks it
-  (docs/install.md, 「One jake per machine」).
+  (docs/install.md, 「One Jake per machine」).
 - Everything that belongs to a connection lives and dies with it: its liveness probe, its commands,
   its transfers and its streams. An agent that drops, is declared dead, or is superseded ends only what was
   running on it; the other agents' work carries on.
@@ -175,7 +175,7 @@ main-host. This document is the canonical statement of how the pieces fit; the c
   file stands, the distribution's own machine id stands in for that start and nothing is kept, so a
   later start that reaches interop still keeps the host's. The agent's systemd service may have no
   interop, so the install, run from a WSL shell that has it, keeps the file first (docs/install.md,
-  「One jake per machine」).
+  「One Jake per machine」).
 - The installed agent sends its fingerprint in every hello of its run; the uninstaller's leave notice
   sends none, so a leave is never refused for the machine. The desktop app's built-in agent reads the
   same way, keeping its file, `agent-machine`, beside its instance in the app's config directory.
@@ -503,7 +503,7 @@ after a fault, and returns at sign-in only where the person turned that on (docs
 - Two caps guard the hub against a runaway command: a ceiling on total output and a wall-clock ceiling
   on how long it may run. Reaching either stops the command and states the reason as a final line of
   the command's output, so a recursive listing of a whole drive cannot flood the hub. A cap or a
-  timeout stop is jake's own doing, so it is not reported as a caller's cancel. Both ceilings are
+  timeout stop is Jake's own doing, so it is not reported as a caller's cancel. Both ceilings are
   configuration, not constants.
 
 ## Moving files
@@ -579,7 +579,7 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   reading its own end, and the pressure travels back to whoever is writing, as it would over one TCP
   connection. A command or a transfer on the same connection is never held up behind a stream.
 - On the agent's machine a stream is a plain local TCP connection, so the program at the port sees a
-  client from `localhost`. sshd authenticates that client as it would any other; jake adds no
+  client from `localhost`. sshd authenticates that client as it would any other; Jake adds no
   credential of its own beyond the hub's, and grants nothing the SSH login does not.
 - On main-host the caller is the hub executable run with the connect argument and the agent's name,
   with the port defaulting to SSH's. It reads the control port and token from the hub's own

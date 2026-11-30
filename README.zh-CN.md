@@ -1,8 +1,8 @@
 [English](README.md) | [한국어](README.ko.md) | [日本語](README.ja.md) | **简体中文**
 
-# jake
+# Jake
 
-jake 是一个 **bmo agent proxy**:BMO 管理其所有者远程机器时所经由的代理。它运行在所有者的某台机器上(Windows
+Jake 是一个 **bmo agent proxy**:BMO 管理其所有者远程机器时所经由的代理。它运行在所有者的某台机器上(Windows
 机器或 Linux/WSL 机器),主动向外连接到 main-host 上的 hub,这样 BMO 就能触达那些从它自己的网络无法向内连接的
 机器。BMO 通过这一条隧道执行 shell 命令,并双向传输文件。hub 可以同时持有任意数量机器的代理,每个代理以自己的
 代理名称区分,每条命令都会指明要发往哪台机器。

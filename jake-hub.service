@@ -1,5 +1,5 @@
 [Unit]
-Description=jake hub — the main-host side of the remote-control tunnel
+Description=Jake hub — the main-host side of the remote-control tunnel
 After=network-online.target
 Wants=network-online.target
 # Without its config file the hub has neither the shared secret it authenticates the agent with nor
