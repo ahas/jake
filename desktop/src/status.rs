@@ -34,8 +34,6 @@ pub enum AgentState {
   Restarting(Duration),
   /// The session is locked and control is not kept while it is, so the agent waits for the unlock.
   Paused,
-  /// An installed agent of this name is on the machine, so the built-in one stays off.
-  HeldOff(String),
   /// A jake of the other name given serves this machine, found installed here or named by the hub's refusal, so the
   /// built-in one stays off.
   MachineHeld(String),
@@ -164,7 +162,6 @@ impl AgentState {
       self,
       Self::NoStore(_)
         | Self::PairingFailed(_)
-        | Self::HeldOff(_)
         | Self::MachineHeld(_)
         | Self::SwitchFailed { .. }
         | Self::Yielded(_)
@@ -174,7 +171,7 @@ impl AgentState {
 
   /// Whether the page offers to switch from the installed agent to the built-in one.
   pub fn offers_switch(&self) -> bool {
-    matches!(self, Self::HeldOff(_) | Self::MachineHeld(_) | Self::SwitchFailed { .. })
+    matches!(self, Self::MachineHeld(_) | Self::SwitchFailed { .. })
   }
 
   fn words(&self) -> (String, Vec<String>, Tone, Option<Action>) {
@@ -239,24 +236,17 @@ impl AgentState {
         Tone::Idle,
         None,
       ),
-      Self::HeldOff(name) => (
-        "설치된 Jake를 사용합니다".into(),
-        vec![
-          format!("이 PC에 같은 기기 이름({name})의 Jake 에이전트가 설치되어 있어 내장 에이전트는 켜지 않았습니다."),
-          "내장 에이전트로 전환하면 설치된 Jake를 중지하고 제거합니다. 설정 파일(agent.env)과 로그는 남습니다."
-            .into(),
-        ],
-        Tone::Good,
-        Some(Action::LookAgain),
-      ),
       Self::MachineHeld(holder) => (
         "다른 Jake가 이 PC를 사용합니다".into(),
         vec![
-          format!("이 PC에는 이미 다른 이름({holder})의 Jake 에이전트가 있어 내장 에이전트는 켜지 않았습니다."),
+          format!(
+            "이 PC에는 이미 다른 이름({holder})의 Jake 에이전트가 있어 내장 에이전트는 켜지 않았습니다."
+          ),
           format!(
             "그 Jake를 계속 사용하면 이 PC는 {holder} 기기로 BMO에 연결됩니다. 이 계정에서 쓰려면 BMO 관리자가 공유 기기로 지정합니다."
           ),
-          "내장 에이전트로 전환하면 그 Jake를 중지하고 제거합니다. 설정 파일(agent.env)과 로그는 남습니다.".into(),
+          "내장 에이전트로 전환하면 그 Jake를 중지하고 제거합니다. 설정 파일(agent.env)과 로그는 남습니다."
+            .into(),
         ],
         Tone::Idle,
         Some(Action::LookAgain),
@@ -325,7 +315,6 @@ mod tests {
     let waiting = [
       AgentState::NoStore("none".to_owned()),
       AgentState::PairingFailed(PairingFailure::Gone),
-      AgentState::HeldOff("agent-a".to_owned()),
       AgentState::MachineHeld("jake-wsl".to_owned()),
       AgentState::SwitchFailed {
         name: "agent-a".to_owned(),
@@ -353,13 +342,12 @@ mod tests {
 
   #[test]
   fn an_installed_agent_in_use_offers_the_switch_and_nothing_else_does() {
-    let held = AgentState::HeldOff("agent-a".to_owned());
     let machine = AgentState::MachineHeld("jake-wsl".to_owned());
     let failed = AgentState::SwitchFailed {
       name: "agent-a".to_owned(),
       reason: "the uninstaller ended with 1".to_owned(),
     };
-    for state in [&held, &machine, &failed] {
+    for state in [&machine, &failed] {
       let view = Status {
         console: ConsoleState::Shown,
         agent: state.clone(),

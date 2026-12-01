@@ -256,30 +256,23 @@ name and one agent per machine, refusing a second install of a held name or of a
 (docs/architecture.md, 「Many agents, one hub」); the app keeps out of the way of an installed agent
 before the hub has to.
 
-- **It does not start beside an installed agent.** Before the built-in agent starts, the app looks for a
-  Jake agent installed on the machine, running or not: the running one first — on Windows by the agent's
-  or the guard's single-instance lock in its data directory, held by a live process; on Linux by the
-  main process of the `jake-agent` user unit — whose executable's own folder holds the `agent.env` that
-  names it; and otherwise the default install, an executable with its `agent.env` in the install folder
-  (`%LOCALAPPDATA%\Programs\jake` on Windows), or on Linux in the data directory (`~/.local/share/jake`)
-  with the `jake-agent` user unit registered.
-  - Where that name is the built-in agent's, the built-in agent stays off and the local page says the
-    installed Jake agent serves this machine, with 다시 확인 at the start of the row and 콘솔 열기 and 내장
-    에이전트로 전환 at its end.
-  - Where it is another name, the built-in agent stays off as well and the local page says another Jake
-    already serves this machine under that name, with the two ways on: keep using that install, so this
-    machine works as that install's node, which the BMO administrator declares shared with this
-    account; or replace it with 내장 에이전트로 전환.
-- **Switching stops the installed agent through its own uninstaller.** 내장 에이전트로 전환 runs the
-  installed executable's uninstall command — `jake uninstall` on Linux, `jake.exe uninstall` on
-  Windows — naming the agent the app found there and with `--yes`, which stops and unregisters the
-  installed agent, tells the hub it left, and removes its executable while keeping its `agent.env` and
-  its log (docs/install.md, 「Uninstall」); the app deletes nothing itself. The name makes the
-  uninstaller refuse where the folder by then holds another agent's install. Once the uninstaller has
-  ended, the app looks again and starts the built-in agent; an executable that is missing, or an
-  uninstaller that refuses or fails, leaves the installed agent serving, and the local page says why.
-  An install the app cannot see from where it runs, one inside a WSL distribution of the same PC, is
-  not uninstalled from the app: the page says to run its own uninstaller in that distribution.
+- **The built-in agent always serves the machine.** Before it starts, the app looks for a Jake agent
+  installed on the machine, running or not: the running one first — on Windows by the agent's or the guard's
+  single-instance lock in its data directory, held by a live process; on Linux by the main process of the
+  `jake-agent` user unit — whose executable's own folder holds the `agent.env` that names it; and otherwise the
+  default install, an executable with its `agent.env` in the install folder (`%LOCALAPPDATA%\Programs\jake` on
+  Windows), or on Linux in the data directory (`~/.local/share/jake`) with the `jake-agent` user unit registered.
+  An installed agent it finds, under whatever name, is stopped through its own uninstaller at once, and the
+  built-in agent starts; nobody is asked.
+- **The uninstaller is the installed agent's own.** The app runs the installed executable's uninstall command —
+  `jake uninstall` on Linux, `jake.exe uninstall` on Windows — naming the agent it found there and with `--yes`,
+  which stops and unregisters the installed agent, tells the hub it left, and removes its executable while
+  keeping its `agent.env` and its log (docs/install.md, 「Uninstall」); the app deletes nothing itself. The name
+  makes the uninstaller refuse where the folder by then holds another agent's install. An executable that is
+  missing, or an uninstaller that refuses or fails, leaves the installed agent serving, and the local page says
+  why, with 내장 에이전트로 전환 to try again. An install the app cannot see from where it runs, one inside a WSL
+  distribution of the same PC, is not uninstalled from the app: the page says to run its own uninstaller in that
+  distribution.
 - **It yields to any agent that holds its name or its machine.** When the hub closes the built-in
   agent's connection as superseded by a new one, or refuses its hello because another instance holds
   the name, the built-in agent stops instead of redialling, and the local page says another agent of its

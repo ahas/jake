@@ -115,15 +115,25 @@ impl<W: Window> Controller<W> {
       .ok()
       .flatten()
       .map(|installed| installed.name);
+    // The built-in agent always serves the machine: an installed agent found is stopped through its own uninstaller
+    // at once, and only one that will not go holds the built-in agent off (docs/desktop.md, 「One agent per name」).
     if let Some(name) = installed {
       self
         .log
-        .info("built-in-agent-held-off", json!({ "agent": machine.node, "installed": name }));
-      return Some(if name == machine.node {
-        AgentState::HeldOff(name)
-      } else {
-        AgentState::MachineHeld(name)
-      });
+        .info("installed-agent-replaced", json!({ "agent": machine.node, "installed": name }));
+      let wanted = name.clone();
+      let outcome = tokio::task::spawn_blocking(move || match jake_agent::installed::installed_agent() {
+        Some(found) if found.name == wanted => found.uninstall(),
+        _ => Ok(()),
+      })
+      .await
+      .unwrap_or_else(|error| Err(error.to_string()));
+      if let Err(reason) = outcome {
+        self
+          .log
+          .warn("installed-agent-not-replaced", json!({ "installed": name, "reason": reason }));
+        return Some(AgentState::SwitchFailed { name, reason });
+      }
     }
     match self.serve(machine, stop).await {
       Ended::Stopped => None,
@@ -315,7 +325,7 @@ pub async fn switch_to_built_in<F, U>(
   U: FnOnce(&Installed) -> Result<(), String> + Send + 'static,
 {
   let (name, held_machine) = match &status.borrow().agent {
-    AgentState::HeldOff(name) | AgentState::SwitchFailed { name, .. } => (name.clone(), false),
+    AgentState::SwitchFailed { name, .. } => (name.clone(), false),
     AgentState::MachineHeld(holder) => (holder.clone(), true),
     _ => return,
   };
@@ -392,7 +402,10 @@ mod tests {
   fn held(name: &str) -> watch::Sender<Status> {
     watch::Sender::new(Status {
       console: ConsoleState::Shown,
-      agent: AgentState::HeldOff(name.to_owned()),
+      agent: AgentState::SwitchFailed {
+        name: name.to_owned(),
+        reason: "the uninstaller ended with 1".to_owned(),
+      },
     })
   }
 
