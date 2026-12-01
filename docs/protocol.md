@@ -51,8 +51,10 @@ Command execution (streaming):
 - **exec** — hub to agent: run a command. It carries a caller-chosen id that every frame the run
   emits will echo, the shell to run it through, the command text, an optional working directory, an
   environment overlay, and, for WSL, an optional distribution. The named shell is meant to be one of
-  those the hello list advertised; on a Windows host these are PowerShell and WSL, on a Linux or WSL
-  host a Linux shell. A name the host has no shell for is run in the host's own shell, not refused.
+  those the hello list advertised; on a Windows host these are PowerShell and WSL, on a Linux host a
+  Linux shell, and on a Linux host under WSL that reaches Windows' PowerShell a Linux shell and PowerShell,
+  the Windows one under it, its environment overlay crossing by `WSLENV`. A name the host has no shell for
+  is run in the host's own shell, not refused.
   The command text reaches the shell as written, with no other shell expanding it first, so a caller
   writes it as it would at that shell's own prompt. The command text is bounded by the same size cap
   as a byte payload, so an embedded-content command cannot slip past the cap that guards every chunk.

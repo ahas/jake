@@ -162,7 +162,13 @@ impl Agent {
   }
 
   fn capabilities(&self) -> Vec<String> {
-    let shells = Platform::HOST.shells().iter().map(|shell| format!("exec:{shell}"));
+    let windows = crate::exec::wsl_powershell().map(|_| "powershell");
+    let shells = Platform::HOST
+      .shells()
+      .iter()
+      .copied()
+      .chain(windows)
+      .map(|shell| format!("exec:{shell}"));
     let ports = self.config.stream_ports.iter().map(|port| format!("stream:{port}"));
     let listens = self.config.listen_ports.iter().map(|port| format!("listen:{port}"));
     shells.chain(["transfer".to_owned()]).chain(ports).chain(listens).collect()

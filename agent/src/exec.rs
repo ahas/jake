@@ -118,16 +118,65 @@ pub fn wsl_invocation(request: &ExecRequest) -> Invocation {
   args.extend(["--exec", "bash", "-lc"].map(str::to_owned));
   args.push(request.command.clone());
 
-  let mut env = request.env.clone();
-  let shared: Vec<String> = request
-    .env
+  let env = crossing(&request.env, "/u");
+  Invocation {
+    file: "wsl.exe".into(),
+    args,
+    cwd: None,
+    env,
+  }
+}
+
+/// Windows' PowerShell where a WSL distribution's interop stands it by default.
+pub const WSL_POWERSHELL: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
+
+/// Windows' PowerShell as this host reaches it: on a Linux host under WSL, the one interop reaches, found on the
+/// path or where WSL stands it; none on any other host.
+pub fn wsl_powershell() -> Option<String> {
+  if Platform::HOST != Platform::Linux {
+    return None;
+  }
+  let version = std::fs::read_to_string("/proc/version").ok()?;
+  if !version.to_lowercase().contains("microsoft") {
+    return None;
+  }
+  let on_path = std::env::var_os("PATH").and_then(|path| {
+    std::env::split_paths(&path)
+      .map(|dir| dir.join("powershell.exe"))
+      .find(|file| file.is_file())
+  });
+  on_path
+    .map(|file| file.to_string_lossy().into_owned())
+    .or_else(|| std::path::Path::new(WSL_POWERSHELL).is_file().then(|| WSL_POWERSHELL.to_owned()))
+}
+
+/// Windows' PowerShell reached from WSL through interop, run as on a Windows host; the overlay crosses by
+/// `WSLENV`, as a Windows process sees only the variables it names, and a working directory, a Windows path, is
+/// entered by the script, since the Linux side cannot start in it.
+pub fn wsl_powershell_invocation(request: &ExecRequest, powershell: &str) -> Invocation {
+  let mut asked = request.clone();
+  if let Some(cwd) = request.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+    asked.command = format!("Set-Location -LiteralPath '{}'\n{}", cwd.replace('\'', "''"), request.command);
+  }
+  let mut invocation = powershell_invocation(&asked);
+  invocation.file = powershell.to_owned();
+  invocation.cwd = None;
+  invocation.env = crossing(&request.env, "");
+  invocation
+}
+
+// The overlay with `WSLENV` naming every variable of it, each with the flag given, before what the overlay's own
+// `WSLENV` named.
+fn crossing(overlay: &[(String, String)], flag: &str) -> Vec<(String, String)> {
+  let mut env: Vec<(String, String)> = overlay.to_vec();
+  let shared: Vec<String> = overlay
     .iter()
     .filter(|(key, _)| key != "WSLENV")
-    .map(|(key, _)| format!("{key}/u"))
+    .map(|(key, _)| format!("{key}{flag}"))
     .collect();
   if !shared.is_empty() {
     let declared = shared.join(":");
-    let given = request.env.iter().find(|(key, _)| key == "WSLENV").map(|(_, value)| value.as_str());
+    let given = overlay.iter().find(|(key, _)| key == "WSLENV").map(|(_, value)| value.as_str());
     env.retain(|(key, _)| key != "WSLENV");
     env.push((
       "WSLENV".into(),
@@ -137,12 +186,7 @@ pub fn wsl_invocation(request: &ExecRequest) -> Invocation {
       },
     ));
   }
-  Invocation {
-    file: "wsl.exe".into(),
-    args,
-    cwd: None,
-    env,
-  }
+  env
 }
 
 /// The host's own shell: the command in a login shell, so its environment matches an interactive prompt.
@@ -155,14 +199,15 @@ pub fn linux_invocation(request: &ExecRequest) -> Invocation {
   }
 }
 
-/// The invocation for the shell a request names, on this platform. A name the host has no shell for
-/// runs in the host's own: callers that name no shell send the console's default, PowerShell, to
-/// Linux hosts too.
-pub fn invocation(platform: Platform, request: &ExecRequest) -> Invocation {
-  match (platform, request.shell.as_str()) {
-    (Platform::Windows, "wsl") => wsl_invocation(request),
-    (Platform::Windows, _) => powershell_invocation(request),
-    (Platform::Linux, _) => linux_invocation(request),
+/// The invocation for the shell a request names, on this platform, `windows` being Windows' PowerShell where a
+/// Linux host under WSL reaches it. A name the host has no shell for runs in the host's own: callers that name no
+/// shell send the console's default, PowerShell, to Linux hosts too.
+pub fn invocation(platform: Platform, windows: Option<&str>, request: &ExecRequest) -> Invocation {
+  match (platform, request.shell.as_str(), windows) {
+    (Platform::Windows, "wsl", _) => wsl_invocation(request),
+    (Platform::Windows, _, _) => powershell_invocation(request),
+    (Platform::Linux, "powershell", Some(powershell)) => wsl_powershell_invocation(request, powershell),
+    (Platform::Linux, _, _) => linux_invocation(request),
   }
 }
 
@@ -215,7 +260,7 @@ pub fn start(
   out: mpsc::Sender<Frame>,
   log: Log,
 ) -> Result<RunHandle, String> {
-  let invocation = invocation(Platform::HOST, &request);
+  let invocation = invocation(Platform::HOST, wsl_powershell().as_deref(), &request);
   let child = spawn(&invocation).map_err(|error| format!("{}: {error}", invocation.file))?;
   let pid = child.id();
   let (cancel, canceled) = oneshot::channel();
@@ -488,7 +533,7 @@ mod tests {
     let mut asked = request("powershell", "Write-Output \"it's\"\n'two'; 3");
     asked.cwd = Some("C:\\work".into());
     asked.env = vec![("A".into(), "1".into())];
-    let built = invocation(Platform::Windows, &asked);
+    let built = invocation(Platform::Windows, None, &asked);
     assert_eq!(built.file, "powershell.exe");
     assert_eq!(
       built.args[..7],
@@ -509,7 +554,7 @@ mod tests {
   #[test]
   fn wsl_enters_through_its_launcher_into_a_login_shell_and_shares_the_overlay() {
     let mut asked = request("wsl", "echo $A");
-    let bare = invocation(Platform::Windows, &asked);
+    let bare = invocation(Platform::Windows, None, &asked);
     assert_eq!(
       (bare.file.as_str(), bare.args.join(" ")),
       ("wsl.exe", "--exec bash -lc echo $A".to_owned())
@@ -519,7 +564,7 @@ mod tests {
     asked.distro = Some("Ubuntu".into());
     asked.cwd = Some("/srv".into());
     asked.env = vec![("A".into(), "1".into()), ("WSLENV".into(), "PATH/l".into())];
-    let built = invocation(Platform::Windows, &asked);
+    let built = invocation(Platform::Windows, None, &asked);
     assert_eq!(built.args[..4], ["--distribution", "Ubuntu", "--cd", "/srv"]);
     assert_eq!(built.cwd, None);
     assert_eq!(
@@ -539,7 +584,7 @@ mod tests {
       let mut asked = request("wsl", command);
       asked.distro = Some("Ubuntu".into());
       asked.cwd = Some("~".into());
-      let built = invocation(Platform::Windows, &asked);
+      let built = invocation(Platform::Windows, None, &asked);
       assert_eq!(built.args[4..], ["--exec", "bash", "-lc", command], "{command}");
     }
   }
@@ -549,12 +594,35 @@ mod tests {
     let mut asked = request("linux", "make");
     asked.cwd = Some("/srv".into());
     asked.distro = Some("ignored".into());
-    let built = invocation(Platform::Linux, &asked);
+    let built = invocation(Platform::Linux, None, &asked);
     assert_eq!(
       (built.file.as_str(), built.args.as_slice()),
       ("bash", ["-lc".to_owned(), "make".to_owned()].as_slice())
     );
     assert_eq!(built.cwd.as_deref(), Some("/srv"));
+  }
+
+  #[test]
+  fn a_linux_host_under_wsl_runs_powershell_through_windows_with_the_overlay_crossing() {
+    let mut asked = request("powershell", "Write-Output $env:A");
+    asked.cwd = Some("C:\\Users\\o'k".into());
+    asked.env = vec![("A".into(), "1".into()), ("WSLENV".into(), "PATH/l".into())];
+    let built = invocation(Platform::Linux, Some("/mnt/c/ps/powershell.exe"), &asked);
+    assert_eq!(built.file, "/mnt/c/ps/powershell.exe");
+    assert_eq!(
+      built.args.last(),
+      Some(&encode_powershell_script(&format!(
+        "{POWERSHELL_UTF8_PRELUDE}\nSet-Location -LiteralPath 'C:\\Users\\o''k'\nWrite-Output $env:A"
+      )))
+    );
+    assert_eq!(built.cwd, None);
+    assert_eq!(
+      built.env,
+      [("A".to_owned(), "1".to_owned()), ("WSLENV".to_owned(), "A:PATH/l".to_owned())]
+    );
+
+    let plain = invocation(Platform::Linux, None, &asked);
+    assert_eq!(plain.file, "bash", "a Linux host that reaches no Windows runs its own shell");
   }
 
   #[test]

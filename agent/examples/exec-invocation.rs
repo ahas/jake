@@ -22,7 +22,7 @@ fn main() {
   let frame =
     decode_frame(raw.trim(), MAX_PAYLOAD_BYTES).unwrap_or_else(|error| fail(&format!("{error:?}")));
   let request = ExecRequest::from_frame(frame).unwrap_or_else(|| fail("not an exec frame"));
-  let launch = invocation(platform, &request);
+  let launch = invocation(platform, None, &request);
   let printed = serde_json::json!({
     "file": launch.file,
     "args": launch.args,
