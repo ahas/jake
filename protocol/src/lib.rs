@@ -29,6 +29,14 @@ pub const MACHINE_HELD_REASON: &str = "machine held by another agent";
 /// a WebSocket client reads it from the answer it did not upgrade on.
 pub const MACHINE_HELD_BY_HEADER: &str = "x-jake-machine-held-by";
 
+/// The prefix the version of the desktop app's built-in agent carries in its hello, `desktop-<version>`.
+pub const BUILT_IN_VERSION_PREFIX: &str = "desktop-";
+
+/// Whether an agent of this version is a desktop app's built-in one.
+pub fn is_built_in(agent_version: &str) -> bool {
+  agent_version.starts_with(BUILT_IN_VERSION_PREFIX)
+}
+
 /// The reason the hub refuses a hello with where the agent `holder` holds its machine.
 pub fn machine_held_reason(holder: &str) -> String {
   format!("{MACHINE_HELD_REASON}: {holder}")

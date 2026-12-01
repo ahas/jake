@@ -27,23 +27,26 @@ pub enum Switch {
   StartAtSignIn,
   StartInTray,
   KeepAwake,
+  /// Leave the machine to a Jake agent installed on it, the built-in agent off while one is found.
+  UseInstalledAgent,
 }
 
 impl Switch {
   /// Every switch, in the order the screen shows them.
-  pub const ALL: [Self; 5] = [
+  pub const ALL: [Self; 6] = [
     Self::KeepControlWhileLocked,
     Self::CloseToTray,
     Self::StartAtSignIn,
     Self::StartInTray,
     Self::KeepAwake,
+    Self::UseInstalledAgent,
   ];
 
   /// The value a switch the file does not name runs on.
   pub fn default_on(self) -> bool {
     match self {
       Self::KeepControlWhileLocked | Self::CloseToTray => true,
-      Self::StartAtSignIn | Self::StartInTray | Self::KeepAwake => false,
+      Self::StartAtSignIn | Self::StartInTray | Self::KeepAwake | Self::UseInstalledAgent => false,
     }
   }
 
@@ -52,7 +55,7 @@ impl Switch {
   pub fn offered(self) -> bool {
     match self {
       Self::KeepControlWhileLocked | Self::KeepAwake => cfg!(windows),
-      Self::CloseToTray | Self::StartAtSignIn | Self::StartInTray => true,
+      Self::CloseToTray | Self::StartAtSignIn | Self::StartInTray | Self::UseInstalledAgent => true,
     }
   }
 
@@ -444,7 +447,7 @@ mod tests {
     let settings = file.settings();
     assert_eq!(settings.console, None);
     let on: Vec<bool> = Switch::ALL.iter().map(|switch| settings.switches.on(*switch)).collect();
-    assert_eq!(on, [true, true, false, false, false]);
+    assert_eq!(on, [true, true, false, false, false, false]);
     assert_eq!(settings.switches.stated(Switch::StartAtSignIn), None);
     assert_eq!(settings.channel, Channel::Stable);
   }

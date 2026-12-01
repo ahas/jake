@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use jake_agent::installed::Installed;
 use jake_agent::{Agent, AgentConfig, Ended, Link, Log, WhenSuperseded};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
@@ -11,6 +10,7 @@ use url::Url;
 use crate::link::Invited;
 use crate::pairing::{Console, Machine, PairingError};
 use crate::pause::serve_unpaused;
+use crate::settings::{Switch, Switches};
 use crate::status::{AgentState, ConsoleState, PairingFailure, Status};
 use crate::supervisor::supervise;
 use crate::vault::{NoStore, Vault};
@@ -37,6 +37,8 @@ pub struct Controller<W: Window> {
   pub paused: watch::Receiver<bool>,
   /// The page's asks to try again: pair again, or look again.
   pub retries: mpsc::Receiver<()>,
+  /// The app's settings, whose use of an installed Jake agent decides whether the built-in one serves.
+  pub switches: watch::Receiver<Switches>,
   /// How much work the built-in agent carries for the hub, 0 while none runs.
   pub carrying: watch::Sender<usize>,
   /// The app's own instance, which the built-in agent's hello names (docs/desktop.md, 「Pairing」).
@@ -101,9 +103,14 @@ impl<W: Window> Controller<W> {
           std::future::pending::<()>().await;
         }
       };
+      let mut switches = self.switches.clone();
+      let using_installed = switches.borrow_and_update().on(Switch::UseInstalledAgent);
+      let turned =
+        until(&mut switches, |switches| switches.on(Switch::UseInstalledAgent) != using_installed);
       tokio::select! {
         retry = self.retries.recv() => if retry.is_none() { return },
         () = again => {}
+        () = turned => {}
         () = quitting(&mut quit) => return,
       }
     }
@@ -127,34 +134,47 @@ impl<W: Window> Controller<W> {
       .flatten()
   }
 
-  /// The machine's agent served until `stop`, or the state it was held off in; none once stopped.
+  /// The machine's agent served until `stop`, or the state it was held off in; none once stopped. While the settings
+  /// leave the machine to an installed Jake agent and one is found, the built-in agent stays off; otherwise it serves
+  /// beside whatever is installed, and a turn of that setting to the installed agent stops it and looks again
+  /// (docs/desktop.md, 「One agent per name」).
   async fn held_or_serve(&self, machine: &Machine, stop: watch::Receiver<bool>) -> Option<AgentState> {
-    let installed = tokio::task::spawn_blocking(jake_agent::installed::installed_agent)
-      .await
-      .ok()
-      .flatten()
-      .map(|installed| installed.name);
-    // The built-in agent always serves the machine: an installed agent found is stopped through its own uninstaller
-    // at once, and only one that will not go holds the built-in agent off (docs/desktop.md, 「One agent per name」).
-    if let Some(name) = installed {
-      self
-        .log
-        .info("installed-agent-replaced", json!({ "agent": machine.node, "installed": name }));
-      let wanted = name.clone();
-      let outcome = tokio::task::spawn_blocking(move || match jake_agent::installed::installed_agent() {
-        Some(found) if found.name == wanted => found.uninstall(),
-        _ => Ok(()),
-      })
-      .await
-      .unwrap_or_else(|error| Err(error.to_string()));
-      if let Err(reason) = outcome {
-        self
-          .log
-          .warn("installed-agent-not-replaced", json!({ "installed": name, "reason": reason }));
-        return Some(AgentState::SwitchFailed { name, reason });
+    loop {
+      if self.switches.borrow().on(Switch::UseInstalledAgent) {
+        let installed = tokio::task::spawn_blocking(jake_agent::installed::installed_agent)
+          .await
+          .ok()
+          .flatten()
+          .map(|installed| installed.name);
+        if let Some(name) = installed {
+          self
+            .log
+            .info("built-in-agent-held-off", json!({ "agent": machine.node, "installed": name }));
+          return Some(AgentState::HeldOff(name));
+        }
+      }
+      let (inner, stopped) = watch::channel(false);
+      let (mut outer, mut switches) = (stop.clone(), self.switches.clone());
+      let serving = self.serve(machine, stopped);
+      tokio::pin!(serving);
+      tokio::select! {
+        ended = &mut serving => return self.ended(machine, ended).await,
+        () = until(&mut outer, |stop| *stop) => {
+          inner.send_replace(true);
+          let ended = serving.await;
+          return self.ended(machine, ended).await;
+        }
+        () = until(&mut switches, |switches| switches.on(Switch::UseInstalledAgent)) => {
+          inner.send_replace(true);
+          let _ = serving.await;
+        }
       }
     }
-    match self.serve(machine, stop).await {
+  }
+
+  /// The state a served agent's end leaves the course in; none once it was stopped.
+  async fn ended(&self, machine: &Machine, ended: Ended) -> Option<AgentState> {
+    match ended {
       Ended::Stopped => None,
       Ended::Left => {
         self.log.warn("machine-removed", json!({ "agent": machine.node }));
@@ -328,52 +348,37 @@ impl<W: Window> Controller<W> {
   }
 }
 
-/// Switch from the installed agent the course is held off for to the built-in one: the installed agent of that
-/// name, found by `find`, is stopped through its own uninstaller, `uninstall`, and the course looks again, which then
-/// starts the built-in agent. An uninstaller that fails leaves the installed agent serving, and the page says why; so
-/// does a jake holding the machine that `find` does not see here, one inside a WSL distribution. Asked in any other
-/// state, it does nothing.
-pub async fn switch_to_built_in<F, U>(
+/// Leave the machine to the built-in agent from the state an installed agent held it off in: `turn_off` turns the
+/// settings' use of the installed agent off, the installed agent left as it is, and the course looks again, which
+/// starts the built-in agent beside it. A setting that cannot be written leaves the state, and the page says why.
+/// Asked in any other state, it does nothing.
+pub fn use_built_in(
   status: &watch::Sender<Status>,
   retries: &mpsc::Sender<()>,
   log: &Log,
-  find: F,
-  uninstall: U,
-) where
-  F: FnOnce() -> Option<Installed> + Send + 'static,
-  U: FnOnce(&Installed) -> Result<(), String> + Send + 'static,
-{
-  let (name, held_machine) = match &status.borrow().agent {
-    AgentState::SwitchFailed { name, .. } => (name.clone(), false),
-    AgentState::MachineHeld(holder) => (holder.clone(), true),
+  turn_off: impl FnOnce() -> Result<(), String>,
+) {
+  let name = match &status.borrow().agent {
+    AgentState::HeldOff(name) | AgentState::SwitchFailed { name, .. } => name.clone(),
     _ => return,
   };
-  status.send_modify(|status| status.agent = AgentState::Switching);
-  let wanted = name.clone();
-  let outcome = tokio::task::spawn_blocking(move || match find() {
-    Some(installed) if installed.name == wanted => uninstall(&installed),
-    _ if held_machine => Err(unseen_holder(&wanted)),
-    _ => Ok(()),
-  })
-  .await
-  .unwrap_or_else(|error| Err(error.to_string()));
-  match outcome {
+  match turn_off() {
     Ok(()) => {
-      log.info("installed-agent-uninstalled", json!({ "agent": name }));
+      log.info("built-in-agent-chosen", json!({ "installed": name }));
       let _ = retries.try_send(());
     }
     Err(reason) => {
-      log.warn("installed-agent-not-uninstalled", json!({ "agent": name, "reason": reason }));
+      log.warn("built-in-agent-not-chosen", json!({ "installed": name, "reason": reason }));
       status.send_modify(|status| status.agent = AgentState::SwitchFailed { name, reason });
     }
   }
 }
 
-/// Why a jake holding the machine cannot be stopped from the app: it is installed where the app does not see it.
-fn unseen_holder(holder: &str) -> String {
-  format!(
-    "이 PC에서 Jake 설치({holder})를 찾지 못했습니다. WSL 배포판 안에 설치되어 있다면 그 배포판에서 ~/.local/share/jake/jake uninstall을 실행한 뒤 다시 확인해 주세요."
-  )
+/// Resolves once the watch holds what `holds` says; a watch whose sender is gone never changes again.
+async fn until<T>(watch: &mut watch::Receiver<T>, holds: impl FnMut(&T) -> bool) {
+  if watch.wait_for(holds).await.is_err() {
+    std::future::pending::<()>().await;
+  }
 }
 
 /// Show the console if it answers, the bundled page with the reason if it does not; while a pairing
@@ -409,163 +414,51 @@ async fn quitting(quit: &mut watch::Receiver<bool>) {
 
 #[cfg(test)]
 mod tests {
-  use std::path::PathBuf;
-  use std::sync::Mutex;
-
   use super::*;
 
   fn log() -> Log {
     Log::open(std::env::temp_dir().join(format!("jake-desktop-switch-{}.log", std::process::id())))
   }
 
-  fn held(name: &str) -> watch::Sender<Status> {
+  fn in_state(agent: AgentState) -> watch::Sender<Status> {
     watch::Sender::new(Status {
       console: ConsoleState::Shown,
-      agent: AgentState::SwitchFailed {
-        name: name.to_owned(),
-        reason: "the uninstaller ended with 1".to_owned(),
-      },
+      agent,
     })
   }
 
-  fn installed(name: &str) -> Option<Installed> {
-    Some(Installed {
-      name: name.to_owned(),
-      dir: PathBuf::from("/install"),
-    })
+  #[test]
+  fn choosing_the_built_in_agent_turns_the_setting_off_and_looks_again_leaving_the_install() {
+    let status = in_state(AgentState::HeldOff("jake-wsl".to_owned()));
+    let (retries, mut retried) = mpsc::channel(1);
+    let mut turned = false;
+    use_built_in(&status, &retries, &log(), || {
+      turned = true;
+      Ok(())
+    });
+
+    assert!(turned);
+    assert!(retried.try_recv().is_ok());
   }
 
-  #[tokio::test]
-  async fn the_installed_agent_is_uninstalled_and_the_course_looks_again() {
-    let status = held("agent-a");
+  #[test]
+  fn a_setting_that_cannot_be_written_says_why_and_any_other_state_does_nothing() {
+    let status = in_state(AgentState::HeldOff("jake-wsl".to_owned()));
     let (retries, mut retried) = mpsc::channel(1);
-    let uninstalled = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let seen = uninstalled.clone();
-    switch_to_built_in(
-      &status,
-      &retries,
-      &log(),
-      || installed("agent-a"),
-      move |found: &Installed| {
-        seen.lock().unwrap().push(found.name.clone());
-        Ok(())
-      },
-    )
-    .await;
-
-    assert_eq!(*uninstalled.lock().unwrap(), ["agent-a"]);
-    assert_eq!(retried.try_recv(), Ok(()));
-    assert_eq!(status.borrow().agent, AgentState::Switching);
-  }
-
-  #[tokio::test]
-  async fn an_uninstaller_that_fails_leaves_the_installed_agent_serving_and_says_why() {
-    let status = held("agent-a");
-    let (retries, mut retried) = mpsc::channel(1);
-    switch_to_built_in(
-      &status,
-      &retries,
-      &log(),
-      || installed("agent-a"),
-      |_: &Installed| Err("exit 1".to_owned()),
-    )
-    .await;
+    use_built_in(&status, &retries, &log(), || Err("the settings file is read-only".to_owned()));
 
     assert!(retried.try_recv().is_err());
     assert_eq!(
       status.borrow().agent,
       AgentState::SwitchFailed {
-        name: "agent-a".to_owned(),
-        reason: "exit 1".to_owned()
+        name: "jake-wsl".to_owned(),
+        reason: "the settings file is read-only".to_owned(),
       }
     );
-  }
 
-  #[tokio::test]
-  async fn an_install_of_another_name_or_none_is_left_alone_and_the_course_looks_again() {
-    for found in [installed("agent-b"), None] {
-      let status = held("agent-a");
-      let (retries, mut retried) = mpsc::channel(1);
-      switch_to_built_in(
-        &status,
-        &retries,
-        &log(),
-        move || found,
-        |_: &Installed| panic!("nothing is uninstalled"),
-      )
-      .await;
-      assert_eq!(retried.try_recv(), Ok(()));
-    }
-  }
-
-  #[tokio::test]
-  async fn a_jake_holding_the_machine_under_another_name_is_uninstalled_where_it_is_found() {
-    let status = watch::Sender::new(Status {
-      console: ConsoleState::Shown,
-      agent: AgentState::MachineHeld("u63".to_owned()),
-    });
-    let (retries, mut retried) = mpsc::channel(1);
-    let uninstalled = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let seen = uninstalled.clone();
-    switch_to_built_in(
-      &status,
-      &retries,
-      &log(),
-      || installed("u63"),
-      move |found: &Installed| {
-        seen.lock().unwrap().push(found.name.clone());
-        Ok(())
-      },
-    )
-    .await;
-
-    assert_eq!(*uninstalled.lock().unwrap(), ["u63"]);
-    assert_eq!(retried.try_recv(), Ok(()));
-  }
-
-  #[tokio::test]
-  async fn a_jake_holding_the_machine_that_is_not_found_here_is_named_with_where_to_remove_it() {
-    let status = watch::Sender::new(Status {
-      console: ConsoleState::Shown,
-      agent: AgentState::MachineHeld("jake-wsl".to_owned()),
-    });
-    let (retries, mut retried) = mpsc::channel(1);
-    switch_to_built_in(
-      &status,
-      &retries,
-      &log(),
-      || installed("other"),
-      |_: &Installed| panic!("nothing is uninstalled"),
-    )
-    .await;
-
+    let serving = in_state(AgentState::Link(Link::Attached));
+    use_built_in(&serving, &retries, &log(), || panic!("nothing is written"));
     assert!(retried.try_recv().is_err());
-    match &status.borrow().agent {
-      AgentState::SwitchFailed { name, reason } => {
-        assert_eq!(name, "jake-wsl");
-        assert!(reason.contains("jake uninstall"), "{reason}");
-      }
-      other => panic!("{other:?}"),
-    }
-  }
-
-  #[tokio::test]
-  async fn a_switch_asked_in_any_other_state_does_nothing() {
-    let status = watch::Sender::new(Status {
-      console: ConsoleState::Shown,
-      agent: AgentState::Link(Link::Attached),
-    });
-    let (retries, mut retried) = mpsc::channel(1);
-    switch_to_built_in(
-      &status,
-      &retries,
-      &log(),
-      || panic!("nothing is looked for"),
-      |_: &Installed| Ok(()),
-    )
-    .await;
-
-    assert!(retried.try_recv().is_err());
-    assert_eq!(status.borrow().agent, AgentState::Link(Link::Attached));
+    assert_eq!(serving.borrow().agent, AgentState::Link(Link::Attached));
   }
 }

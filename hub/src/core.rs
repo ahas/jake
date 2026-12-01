@@ -358,10 +358,24 @@ impl State {
   }
 
   // The attached agent of another name than `name`, on another socket, that holds `machine`; none for a hello
-  // that names no machine, which is not checked.
-  fn machine_holder(&self, name: &str, socket_id: u64, machine: Option<&str>) -> Option<String> {
+  // that names no machine, which is not checked. A desktop app's built-in agent stands beside an installed one on
+  // its machine, so a built-in agent neither holds a machine against an installed one nor is held off by one; two
+  // built-in agents, or two installed ones, still hold it against each other (docs/architecture.md, 「One machine,
+  // one agent」).
+  fn machine_holder(
+    &self,
+    name: &str,
+    socket_id: u64,
+    machine: Option<&str>,
+    agent_version: &str,
+  ) -> Option<String> {
     let machine = machine?;
-    self.holder_of(machine, |held, agent| held != name && agent.link.socket_id != socket_id)
+    let built_in = jake_protocol::is_built_in(agent_version);
+    self.holder_of(machine, |held, agent| {
+      held != name
+        && agent.link.socket_id != socket_id
+        && jake_protocol::is_built_in(&agent.agent_version) == built_in
+    })
   }
 
   // The first attached agent, by name, that said hello from `machine` and that `admits` lets count.
@@ -805,8 +819,12 @@ impl Hub {
 
   /// The attached agent that said hello from `machine`, the first by name where several did; an install asks it
   /// before it puts a second agent on a machine (docs/architecture.md, 「Many agents, one hub」).
+  // The installed agent holding `machine`, as an install asks before it starts: a desktop app's built-in agent holds
+  // no machine against an install, which stands beside it.
   pub fn machine_held_by(&self, machine: &str) -> Option<String> {
-    self.lock().holder_of(machine, |_, _| true)
+    self
+      .lock()
+      .holder_of(machine, |_, agent| !jake_protocol::is_built_in(&agent.agent_version))
   }
 
   pub fn next_socket_id(&self) -> u64 {
@@ -861,7 +879,7 @@ impl Hub {
         state.refuse_held(link, agent, summary, NAME_HELD_REASON);
         return;
       }
-      if let Some(holder) = state.machine_holder(agent, link.socket_id, machine.as_deref()) {
+      if let Some(holder) = state.machine_holder(agent, link.socket_id, machine.as_deref(), agent_version) {
         state.refuse_held(link, agent, summary, &machine_held_reason(&holder));
         return;
       }
@@ -1781,6 +1799,40 @@ mod tests {
     assert_eq!(attached_names(&hub), ["jake-wsl"]);
     assert_eq!(hub.machine_held_by("pc-1").as_deref(), Some("jake-wsl"));
     assert_eq!(hub.machine_held_by("pc-2"), None);
+  }
+
+  // A hello on `machine` from a desktop app's built-in agent, whose version carries the prefix `desktop-`.
+  fn built_in_hello(name: &str, instance: &str, machine: &str) -> String {
+    hello_on(name, instance, Some(machine))
+      .replace(r#""agentVersion":"0.1.0""#, r#""agentVersion":"desktop-1.0.0""#)
+  }
+
+  #[tokio::test]
+  async fn a_built_in_agent_stands_beside_an_installed_one_on_its_machine_and_two_built_in_ones_do_not() {
+    let hub = hub(CAP);
+    let (installed, mut installed_queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
+    hub.on_message(&installed, &hello_on("jake-wsl", "wsl", Some("pc-1")));
+    while installed_queue.try_recv().is_ok() {}
+
+    let (built_in, mut built_in_queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
+    hub.on_message(&built_in, &built_in_hello("u1-desk", "app", "pc-1"));
+    while built_in_queue.try_recv().is_ok() {}
+    assert_eq!(attached_names(&hub), ["jake-wsl", "u1-desk"]);
+    // An install asks after an installed holder alone.
+    assert_eq!(hub.machine_held_by("pc-1").as_deref(), Some("jake-wsl"));
+
+    let (second, mut second_queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
+    hub.on_message(&second, &built_in_hello("u2-desk", "app-2", "pc-1"));
+    let answers: Vec<Outbound> = std::iter::from_fn(|| second_queue.try_recv().ok()).collect();
+    match answers.as_slice() {
+      [Outbound::Text(text), Outbound::Close(..)] => {
+        let frame = decode_frame(text, CAP).expect("a valid frame");
+        let wanted = "machine held by another agent: u1-desk";
+        assert!(matches!(frame, Frame::Reject { reason: ref said } if said == wanted), "{frame:?}");
+      }
+      _ => panic!("{} answers, not a reject and a close", answers.len()),
+    }
+    assert_eq!(attached_names(&hub), ["jake-wsl", "u1-desk"]);
   }
 
   #[tokio::test]

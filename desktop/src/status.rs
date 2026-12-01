@@ -34,12 +34,13 @@ pub enum AgentState {
   Restarting(Duration),
   /// The session is locked and control is not kept while it is, so the agent waits for the unlock.
   Paused,
-  /// A jake of the other name given serves this machine, found installed here or named by the hub's refusal, so the
-  /// built-in one stays off.
+  /// A Jake agent is installed on the machine and the settings leave the machine to it, so the built-in one stays
+  /// off.
+  HeldOff(String),
+  /// Another desktop app's built-in agent of the name given serves this machine, as the hub's refusal names it, so
+  /// this one stays off.
   MachineHeld(String),
-  /// The installed agent's uninstaller runs, after which the built-in agent starts.
-  Switching,
-  /// The installed agent's uninstaller could not stop it, for the reason given, so it serves on.
+  /// The settings could not be turned to the built-in agent, for the reason given, so the installed one serves on.
   SwitchFailed {
     name: String,
     reason: String,
@@ -162,6 +163,7 @@ impl AgentState {
       self,
       Self::NoStore(_)
         | Self::PairingFailed(_)
+        | Self::HeldOff(_)
         | Self::MachineHeld(_)
         | Self::SwitchFailed { .. }
         | Self::Yielded(_)
@@ -177,7 +179,7 @@ impl AgentState {
 
   /// Whether the page offers to switch from the installed agent to the built-in one.
   pub fn offers_switch(&self) -> bool {
-    matches!(self, Self::MachineHeld(_) | Self::SwitchFailed { .. })
+    matches!(self, Self::HeldOff(_) | Self::SwitchFailed { .. })
   }
 
   fn words(&self) -> (String, Vec<String>, Tone, Option<Action>) {
@@ -242,30 +244,31 @@ impl AgentState {
         Tone::Idle,
         None,
       ),
+      Self::HeldOff(name) => (
+        "설치된 Jake를 사용합니다".into(),
+        vec![
+          format!(
+            "설정의 '설치된 Jake 사용'이 켜져 있어, 이 PC에 설치된 Jake({name})를 쓰고 내장 에이전트는 켜지 않았습니다."
+          ),
+          "내장 에이전트를 사용해도 설치된 Jake는 그대로 두고 함께 실행합니다.".into(),
+        ],
+        Tone::Good,
+        Some(Action::LookAgain),
+      ),
       Self::MachineHeld(holder) => (
         "다른 Jake가 이 PC를 사용합니다".into(),
         vec![
           format!(
-            "이 PC에는 이미 다른 이름({holder})의 Jake 에이전트가 있어 내장 에이전트는 켜지 않았습니다."
+            "이 PC에서 다른 BMO 데스크톱 앱의 내장 에이전트({holder})가 이미 실행 중이라 이 앱의 내장 에이전트는 켜지 않았습니다."
           ),
-          format!(
-            "그 Jake를 계속 사용하면 이 PC는 {holder} 기기로 BMO에 연결됩니다. 이 계정에서 쓰려면 BMO 관리자가 공유 기기로 지정합니다."
-          ),
-          "내장 에이전트로 전환하면 그 Jake를 중지하고 제거합니다. 설정 파일(agent.env)과 로그는 남습니다."
-            .into(),
+          "그 앱을 닫으면 1분 안에 이 앱의 내장 에이전트가 켜집니다.".into(),
         ],
         Tone::Idle,
         Some(Action::LookAgain),
       ),
-      Self::Switching => (
-        "내장 에이전트로 전환하는 중".into(),
-        line("설치된 Jake를 중지하고 제거하는 중입니다."),
-        Tone::Working,
-        None,
-      ),
       Self::SwitchFailed { name, reason } => (
         "내장 에이전트로 전환하지 못했습니다".into(),
-        vec![format!("설치된 Jake 에이전트({name})를 계속 사용합니다."), reason.clone()],
+        vec![format!("설치된 Jake({name})를 계속 사용합니다."), reason.clone()],
         Tone::Attention,
         Some(Action::LookAgain),
       ),
@@ -321,6 +324,7 @@ mod tests {
     let waiting = [
       AgentState::NoStore("none".to_owned()),
       AgentState::PairingFailed(PairingFailure::Gone),
+      AgentState::HeldOff("jake-wsl".to_owned()),
       AgentState::MachineHeld("jake-wsl".to_owned()),
       AgentState::SwitchFailed {
         name: "agent-a".to_owned(),
@@ -334,7 +338,6 @@ mod tests {
       AgentState::NoServer,
       AgentState::Link(Link::Attached),
       AgentState::Paused,
-      AgentState::Switching,
     ];
 
     for state in waiting {
@@ -371,12 +374,12 @@ mod tests {
 
   #[test]
   fn an_installed_agent_in_use_offers_the_switch_and_nothing_else_does() {
-    let machine = AgentState::MachineHeld("jake-wsl".to_owned());
+    let held = AgentState::HeldOff("jake-wsl".to_owned());
     let failed = AgentState::SwitchFailed {
       name: "agent-a".to_owned(),
-      reason: "the uninstaller ended with 1".to_owned(),
+      reason: "the settings file ended with 1".to_owned(),
     };
-    for state in [&machine, &failed] {
+    for state in [&held, &failed] {
       let view = Status {
         console: ConsoleState::Shown,
         agent: state.clone(),
@@ -386,15 +389,10 @@ mod tests {
       assert_eq!(view.action, Some(Action::LookAgain), "{state:?}");
     }
     assert!(failed.words().1.iter().any(|line| line.contains("ended with 1")));
-    assert!(
-      machine
-        .words()
-        .1
-        .iter()
-        .any(|line| line.contains("jake-wsl") && line.contains("공유 기기"))
-    );
+    assert!(held.words().1.iter().any(|line| line.contains("jake-wsl")));
+    assert!(held.words().1.iter().any(|line| line.contains("함께 실행")));
     for state in [
-      AgentState::Switching,
+      AgentState::MachineHeld("u2-desk".to_owned()),
       AgentState::Link(Link::Attached),
       AgentState::Yielded("agent-a".to_owned()),
     ] {

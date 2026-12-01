@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use jake_agent::Log;
-use jake_agent::installed::Installed;
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -149,18 +148,14 @@ fn retry(shared: State<'_, Shared>) {
   let _ = shared.retries.try_send(());
 }
 
-/// Stop the installed agent the app is held off for through its own uninstaller, and start the built-in one
-/// (docs/desktop.md, 「One agent per name」).
+/// Leave the machine to the built-in agent from the state an installed agent held it off in: the settings' use of
+/// the installed agent is turned off, the installed agent left as it is (docs/desktop.md, 「One agent per name」).
 #[tauri::command]
-async fn switch_agent(shared: State<'_, Shared>) -> Result<(), ()> {
-  controller::switch_to_built_in(
-    &shared.status,
-    &shared.retries,
-    &shared.log,
-    jake_agent::installed::installed_agent,
-    Installed::uninstall,
-  )
-  .await;
+async fn switch_agent(app: AppHandle) -> Result<(), ()> {
+  let shared = app.state::<Shared>();
+  controller::use_built_in(&shared.status, &shared.retries, &shared.log, || {
+    change(&app, Switch::UseInstalledAgent, false)
+  });
   Ok(())
 }
 
@@ -733,6 +728,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
         quit: quitting,
         paused: pausing,
         retries: retried,
+        switches: switches.subscribe(),
         carrying: carrying.clone(),
         instance: instance.clone(),
         machine: machine.fingerprint.clone(),

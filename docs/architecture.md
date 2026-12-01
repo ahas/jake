@@ -71,7 +71,11 @@ main-host. This document is the canonical statement of how the pieces fit; the c
   name already holds is refused: the hub answers it with a reject whose reason is
   `machine held by another agent: <the holder's name>`, closes its socket with code 4009 as for a held
   name, and leaves the holder as it is. The first one attached keeps the machine; the refused agent
-  dials again on its backoff and attaches once the holder is gone. A hello under the name it already
+  dials again on its backoff and attaches once the holder is gone. **A desktop app's built-in agent stands beside an
+  installed one:** the rule holds between installed agents, and between built-in ones, but a built-in agent, whose
+  version carries the prefix `desktop-` (docs/desktop.md, 「The built-in agent announces itself as the app's」), is
+  neither refused for a machine an installed agent holds nor holds one against it, and the machine query an install
+  asks before it starts names an installed holder alone. A hello under the name it already
   holds follows the instance rules above whatever machine it names, and a hello that names no machine,
   from an older agent or an uninstaller's leave notice, is not checked. The desktop app's built-in agent
   reads this reason too, and gives the machine up rather than redial.

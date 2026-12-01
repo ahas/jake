@@ -256,39 +256,36 @@ name and one agent per machine, refusing a second install of a held name or of a
 (docs/architecture.md, 「Many agents, one hub」); the app keeps out of the way of an installed agent
 before the hub has to.
 
-- **The built-in agent always serves the machine.** Before it starts, the app looks for a Jake agent
-  installed on the machine, running or not: the running one first — on Windows by the agent's or the guard's
-  single-instance lock in its data directory, held by a live process; on Linux by the main process of the
-  `jake-agent` user unit — whose executable's own folder holds the `agent.env` that names it; and otherwise the
-  default install, an executable with its `agent.env` in the install folder (`%LOCALAPPDATA%\Programs\jake` on
-  Windows), or on Linux in the data directory (`~/.local/share/jake`) with the `jake-agent` user unit registered.
-  An installed agent it finds, under whatever name, is stopped through its own uninstaller at once, and the
-  built-in agent starts; nobody is asked.
-- **The uninstaller is the installed agent's own.** The app runs the installed executable's uninstall command —
-  `jake uninstall` on Linux, `jake.exe uninstall` on Windows — naming the agent it found there and with `--yes`,
-  which stops and unregisters the installed agent, tells the hub it left, and removes its executable while
-  keeping its `agent.env` and its log (docs/install.md, 「Uninstall」); the app deletes nothing itself. The name
-  makes the uninstaller refuse where the folder by then holds another agent's install. An executable that is
-  missing, or an uninstaller that refuses or fails, leaves the installed agent serving, and the local page says
-  why, with 내장 에이전트로 전환 to try again. An install the app cannot see from where it runs, one inside a WSL
-  distribution of the same PC, is not uninstalled from the app: the page says to run its own uninstaller in that
-  distribution.
+- **The built-in agent serves beside an installed one, unless the settings leave the machine to it.** The setting
+  설치된 Jake 사용 (`useInstalledAgent`, off by default) decides. Off, the built-in agent serves whatever is installed,
+  and the installed agent is left as it is: the hub lets a built-in agent and an installed one stand on one machine
+  together (docs/architecture.md, 「One machine, one agent」). On, the app looks for a Jake agent installed on the
+  machine before the built-in agent starts — the running one first, on Windows by the agent's or the guard's
+  single-instance lock in its data directory held by a live process, on Linux by the main process of the
+  `jake-agent` user unit, whose executable's own folder holds the `agent.env` that names it; otherwise the default
+  install, an executable with its `agent.env` in the install folder (`%LOCALAPPDATA%\Programs\jake` on Windows), or
+  on Linux in the data directory (`~/.local/share/jake`) with the `jake-agent` user unit registered — and where it
+  finds one the built-in agent stays off and the local page says the installed Jake serves, with 내장 에이전트 사용.
+  Where it finds none, the built-in agent serves all the same. An install the app cannot see from where it runs, one
+  inside a WSL distribution of the same PC, is never found, so it never holds the built-in agent off.
+- **The setting is turned either way, and the app follows at once.** The console's desktop section turns it
+  (「Where the settings are set」), and 내장 에이전트 사용 on the local page turns it off. Turned on while the built-in
+  agent serves, the built-in agent stops and the app looks again; turned off while the installed agent holds it off,
+  the built-in agent starts. The app never stops, uninstalls or changes an installed agent.
 - **It yields to any agent that holds its name or its machine.** When the hub closes the built-in
   agent's connection as superseded by a new one, or refuses its hello because another instance holds
   the name, the built-in agent stops instead of redialling, and the local page says another agent of its
-  name holds it. When the hub refuses its hello because an agent of another name holds the machine, it
-  stops the same way, and the local page says that Jake already serves this machine under the name the
-  reason gives, with the same two ways on as for an installed agent of another name. An installed agent
-  the first look cannot see, one inside a WSL distribution of the same machine, therefore keeps the name
-  or the machine, or wins it after a single replacement, and the two never loop.
+  name holds it. When the hub refuses its hello because another desktop app's built-in agent holds the machine, it
+  stops the same way, and the local page says another app's built-in agent already serves this machine under the
+  name the reason gives. An installed agent never holds the machine against it.
 - **It comes back by itself once the other agent is gone.** While another agent holds its name or its machine, or
-  an installed agent's uninstaller failed, the app looks again a minute later, and every minute after, as well as
+  the setting could not be turned to it, the app looks again a minute later, and every minute after, as well as
   when the page asks: the agent holding it disconnected or removed, the built-in agent serves the machine again with
   nobody pressing anything. A look that finds the same agent still holding it changes nothing the window shows: the
   local page is opened only when the state changes, so a console the person opened stays. A machine the hub removed,
   or a pairing that failed, waits for the person, since only a new pairing goes on from there.
 - **The installed agent is unchanged:** it redials when superseded or refused, as it always has, and
-  takes the name or the machine once the built-in agent has let it go.
+  takes the name once the built-in agent has let it go.
 
 ## Settings
 
@@ -301,6 +298,7 @@ The app's settings are kept in its `settings.json`.
 | `startAtSignIn` | Start the app when the person signs in | off | every platform |
 | `startInTray` | Start in the tray, with no window, when started at sign-in | off | every platform |
 | `keepAwake` | Keep the PC from sleeping while the built-in agent serves | off | Windows |
+| `useInstalledAgent` | Leave the machine to a Jake agent installed on it, the built-in agent off while one is found (「One agent per name」) | off | every platform |
 | `updateChannel` | The channel updates come from, `stable`, `preview` or `nightly` (「The update channel」) | `stable` | every platform |
 | `consoleUrl` | The server the app connects to, its console's address (「The server」) | none: the app asks for it | every platform |
 
