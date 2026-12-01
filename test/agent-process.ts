@@ -206,6 +206,9 @@ export function startAgentProcess(options: AgentOptions): AgentProcess {
     JAKE_HUB_URL: options.hubUrl,
     JAKE_SECRET: options.secret,
     JAKE_AGENT_NAME: options.name,
+    // A test's agent runs on a plain Linux host unless the test names its own, so nothing it starts reaches
+    // the Windows of the machine the suite runs on (docs/architecture.md, 「Running commands」).
+    JAKE_WSL: "0",
     ...options.env,
   };
   const child = Bun.spawn([...AGENT_COMMAND], { cwd: options.home, env, stdin: "ignore", stdout: "ignore", stderr: "pipe" });

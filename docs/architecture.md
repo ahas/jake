@@ -106,10 +106,11 @@ main-host. This document is the canonical statement of how the pieces fit; the c
 ## What crosses the tunnel
 
 - **Shells.** The agent runs commands through the shells the host offers. On a Windows host these are
-  PowerShell and WSL; on a Linux or WSL host it is a Linux shell. Anything a person at that machine
-  could do from a shell prompt — take a screenshot, make an HTTP request from inside 하스's LAN,
-  launch a program — is done by sending that command, so it needs no capability of its own in the
-  agent. The command recipes for the common cases are kept in docs/recipes.md.
+  PowerShell and WSL; on a Linux host it is a Linux shell, and on a Linux host under WSL that reaches
+  its Windows, PowerShell through that Windows as well. Anything a person at that machine could do
+  from a shell prompt — take a screenshot, make an HTTP request from inside 하스's LAN, launch a
+  program — is done by sending that command, so it needs no capability of its own in the agent. The
+  command recipes for the common cases are kept in docs/recipes.md.
 - **Files.** The agent moves files over the tunnel's own frames, in both directions — an upload the
   hub writes onto the machine, and a download the hub reads back from it. This is a first-class
   capability, not a shell trick, because the tunnel is a WebSocket and no outside path such as scp
@@ -175,7 +176,9 @@ main-host. This document is the canonical statement of how the pieces fit; the c
   file stands, the distribution's own machine id stands in for that start and nothing is kept, so a
   later start that reaches interop still keeps the host's. The agent's systemd service may have no
   interop, so the install, run from a WSL shell that has it, keeps the file first (docs/install.md,
-  「One Jake per machine」).
+  「One Jake per machine」). `JAKE_WSL`, where it speaks, is the host's own word ahead of the kernel's:
+  a host named `0` reads its Linux ids and starts no Windows program at all, and one named `1` is read
+  as this bullet describes even where its kernel says nothing of WSL.
 - The installed agent sends its fingerprint in every hello of its run; the uninstaller's leave notice
   sends none, so a leave is never refused for the machine. The desktop app's built-in agent reads the
   same way, keeping its file, `agent-machine`, beside its instance in the app's config directory.
@@ -479,11 +482,22 @@ after a fault, and returns at sign-in only where the person turned that on (docs
 - A command runs through one of the host's shells and its output streams back as it is produced,
   chunk by chunk, never held until the command finishes. A program that prints without a trailing
   newline is forwarded as its bytes arrive rather than looking hung waiting for a full line. The
-  shells a build offers depend on the host: PowerShell and WSL on a Windows host, a Linux shell on a
-  Linux or WSL host. The agent advertises only the shells its own platform can run. A request that
-  names a shell the host does not have runs in the host's own instead — the Linux shell on a Linux
-  host, PowerShell for anything but WSL on a Windows host — because a caller that names no shell
+  shells a build offers depend on the host: PowerShell and WSL on a Windows host; a Linux shell on a
+  Linux host, plus Windows' PowerShell where that host runs under WSL and reaches its Windows. The
+  agent advertises only the shells it can actually run. A request that names a shell the host does
+  not have runs in the host's own instead — the Linux shell on a Linux host that reaches no Windows,
+  PowerShell for anything but WSL on a Windows host — because a caller that names no shell
   sends the console's default, PowerShell, whatever machine it is aimed at.
+- **Two tells say what the host is**, so a machine standing in for another never reaches the Windows
+  of the machine it runs on: `JAKE_WSL` says outright whether a Linux host runs under WSL (`1` or
+  `0`), and `JAKE_WINDOWS_POWERSHELL` names its Windows PowerShell outright, a path taken as it
+  stands or `none` for a host that reaches no Windows. Where a tell says nothing the host is asked:
+  its kernel's own release name for WSL, the `PATH` and WSL's standard Windows folder for the
+  PowerShell beside it. The installer reads the same two names for its own work (docs/install.md,
+  「One Jake per machine」). A tell is read from the process environment and never from `agent.env`,
+  which holds what the agent is set to do, not what its host is. A Linux host told it is not under
+  WSL reads its machine id as any Linux host does and starts no Windows program
+  (「The machine's fingerprint」).
 - PowerShell is run non-interactively, without the user profile, and with the execution policy
   bypassed, so an unattended command neither prompts nor is refused for policy. Its console output is
   forced to UTF-8, so a non-ASCII character crosses the tunnel as itself rather than as mojibake in
@@ -494,6 +508,11 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   quotes and backticks once before bash read it; the command text reaches bash as written, and bash
   alone expands it, the same as on a Linux host. The Linux shell runs the command in a login shell in
   the same way, so its environment likewise matches an interactive prompt.
+- Where a Linux host under WSL runs a command naming PowerShell, the Windows executable interop reaches
+  is started with the same invocation as on a Windows host. Two things cross differently: the
+  environment overlay travels by `WSLENV`, since a Windows process started through interop sees only
+  the variables it names, and a working directory, which is a Windows path the Linux side cannot start
+  in, is entered by the script itself before the command.
 - Stopping a command ends its whole process tree, not only the shell that was launched: a shell that
   started something else must not leave that behind. How the tree is ended is platform-aware — on
   Windows the Task Scheduler's own tree-terminating kill, on Linux a signal to the command's process

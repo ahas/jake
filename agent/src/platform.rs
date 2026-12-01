@@ -14,6 +14,23 @@ pub enum Platform {
 /// The name of the agent's systemd user unit, as `systemctl --user` and `journalctl --user -u` use it.
 pub const SYSTEMD_UNIT_NAME: &str = "jake-agent.service";
 
+/// The environment tell that says outright whether a Linux host runs under WSL: `1` for yes, `0` for no.
+pub const WSL_TELL: &str = "JAKE_WSL";
+
+/// The environment tell that names a Linux host's Windows PowerShell outright, or says it reaches none.
+pub const WINDOWS_POWERSHELL_TELL: &str = "JAKE_WINDOWS_POWERSHELL";
+
+/// What the host tells of the Windows PowerShell standing beside it, as `JAKE_WINDOWS_POWERSHELL` says.
+#[derive(Debug, PartialEq, Eq)]
+pub enum WindowsPowerShell {
+  /// Named outright: a path, taken as it stands, whether or not anything answers at it.
+  At(String),
+  /// Named `none`: this host reaches no Windows at all.
+  Absent,
+  /// Left untold: the host itself is asked where it stands one.
+  Untold,
+}
+
 /// Which process of the Windows pair this is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -129,6 +146,43 @@ pub fn systemd_runs_as_init() -> bool {
   std::path::Path::new("/run/systemd/system").exists()
 }
 
+/// Whether this Linux host runs under WSL: `JAKE_WSL` answers outright where it says `1` or `0`, and the
+/// kernel's own release name answers where it says nothing. A test standing in for either machine names
+/// the tell, so nothing a test starts reaches the Windows of the machine the test runs on.
+pub fn in_wsl() -> bool {
+  let told = std::env::var(WSL_TELL).ok();
+  told_in_wsl(told.as_deref()).unwrap_or_else(|| {
+    std::fs::read_to_string("/proc/sys/kernel/osrelease")
+      .is_ok_and(|release| release.to_lowercase().contains("microsoft"))
+  })
+}
+
+/// What this host tells of its Windows PowerShell, as `JAKE_WINDOWS_POWERSHELL` says it.
+pub fn windows_powershell_told() -> WindowsPowerShell {
+  let told = std::env::var(WINDOWS_POWERSHELL_TELL).ok();
+  told_powershell(told.as_deref())
+}
+
+// What the WSL tell says where it says: `1` yes, `0` no. An empty value or a word the host did not mean
+// says nothing and leaves the answer to the kernel.
+fn told_in_wsl(tell: Option<&str>) -> Option<bool> {
+  match tell {
+    Some("1") => Some(true),
+    Some("0") => Some(false),
+    _ => None,
+  }
+}
+
+// What the PowerShell tell names where it names: `none` is a host that reaches no Windows, any other text
+// is a path taken as it stands, and an empty value leaves it untold.
+fn told_powershell(tell: Option<&str>) -> WindowsPowerShell {
+  match tell.filter(|tell| !tell.is_empty()) {
+    Some("none") => WindowsPowerShell::Absent,
+    Some(powershell) => WindowsPowerShell::At(powershell.to_owned()),
+    None => WindowsPowerShell::Untold,
+  }
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -173,6 +227,24 @@ mod tests {
       systemd_unit_path(&env(&[("XDG_CONFIG_HOME", "/x")])),
       "/x/systemd/user/jake-agent.service"
     );
+  }
+
+  #[test]
+  fn a_host_told_what_it_is_answers_that_and_anything_else_leaves_it_to_ask_itself() {
+    assert_eq!(told_in_wsl(Some("1")), Some(true));
+    assert_eq!(told_in_wsl(Some("0")), Some(false));
+    assert_eq!(told_in_wsl(Some("")), None, "an empty tell says nothing, as an unset one");
+    assert_eq!(told_in_wsl(Some("yes")), None);
+    assert_eq!(told_in_wsl(None), None);
+
+    assert_eq!(
+      told_powershell(Some("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")),
+      WindowsPowerShell::At("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe".into()),
+      "a named path is taken as it stands, whether or not anything is there"
+    );
+    assert_eq!(told_powershell(Some("none")), WindowsPowerShell::Absent);
+    assert_eq!(told_powershell(Some("")), WindowsPowerShell::Untold);
+    assert_eq!(told_powershell(None), WindowsPowerShell::Untold);
   }
 
   #[test]

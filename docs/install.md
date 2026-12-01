@@ -170,7 +170,9 @@ into both binaries.
   running the install again from a WSL shell registers it afresh. The install finds Windows PowerShell
   on the PATH, else at its standard Windows path as `wslpath` maps it; `JAKE_WINDOWS_POWERSHELL` names
   it outright, or is `none` to say there is no interop, which is how the tests keep every install they
-  run away from the Windows of the machine they run on.
+  run away from the Windows of the machine they run on. The agent installed there listens to the same
+  two names from its own process environment, for its shells and its machine id (docs/architecture.md,
+  「Running commands」); neither is read from `agent.env`.
 - **WSL is Linux only when systemd is running as its init.** Where it is not, the install cannot
   register a user service and stops with a clear message rather than leaving an agent that never comes
   back. Enabling systemd in WSL is a host step 하스 takes himself: set `[boot] systemd=true` in

@@ -484,9 +484,11 @@ describe("many agents", () => {
 
     const checking = mkdtempSync(join(tmpdir(), "jake-hub-check-"));
     dirs.push(checking);
+    // Pinned to the same plain Linux host as the two agents whose fingerprint it checks, so the three read
+    // one machine whatever the machine the suite runs on is.
     const check = Bun.spawn([...AGENT_COMMAND, "--machine-check"], {
       cwd: checking,
-      env: { PATH: process.env.PATH ?? "", HOME: checking, JAKE_HUB_URL: hubUrl, JAKE_SECRET: SECRET, JAKE_AGENT_NAME: "hass-three" },
+      env: { PATH: process.env.PATH ?? "", HOME: checking, JAKE_HUB_URL: hubUrl, JAKE_SECRET: SECRET, JAKE_AGENT_NAME: "hass-three", JAKE_WSL: "0" },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",

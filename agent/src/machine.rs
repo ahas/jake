@@ -26,11 +26,12 @@ pub enum Host {
 }
 
 impl Host {
-  /// The host this process runs on.
+  /// The host this process runs on, which `JAKE_WSL` answers outright where it speaks
+  /// (docs/architecture.md, 「Running commands」).
   pub fn this() -> Self {
     if cfg!(windows) {
       Self::Windows
-    } else if in_wsl() {
+    } else if crate::platform::in_wsl() {
       Self::Wsl
     } else {
       Self::Linux
@@ -152,12 +153,6 @@ fn keep(path: &Path, fingerprint: &str) -> Result<(), String> {
     }
     Err(error) => Err(error.to_string()),
   }
-}
-
-/// Whether this Linux system is a WSL distribution, read from the kernel's own release name.
-fn in_wsl() -> bool {
-  std::fs::read_to_string("/proc/sys/kernel/osrelease")
-    .is_ok_and(|release| release.to_lowercase().contains("microsoft"))
 }
 
 #[cfg(windows)]

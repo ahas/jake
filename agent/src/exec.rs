@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep, sleep_until};
 
 use crate::log::Log;
-use crate::platform::Platform;
+use crate::platform::{self, Platform};
 
 /// How long a Linux process group is given to leave on the polite signal before it is forced.
 #[cfg(unix)]
@@ -130,16 +130,24 @@ pub fn wsl_invocation(request: &ExecRequest) -> Invocation {
 /// Windows' PowerShell where a WSL distribution's interop stands it by default.
 pub const WSL_POWERSHELL: &str = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
 
-/// Windows' PowerShell as this host reaches it: on a Linux host under WSL, the one interop reaches, found on the
-/// path or where WSL stands it; none on any other host.
+/// Windows' PowerShell as this host reaches it: none on a Windows host, which runs its own, and on a Linux
+/// host the one interop reaches where it runs under WSL and reaches one. `JAKE_WINDOWS_POWERSHELL` names it
+/// outright and `JAKE_WSL` says outright whether the host runs under WSL at all, so a test standing in for
+/// either machine never reaches the Windows of the machine the test runs on; with neither told, the host is
+/// asked.
 pub fn wsl_powershell() -> Option<String> {
   if Platform::HOST != Platform::Linux {
     return None;
   }
-  let version = std::fs::read_to_string("/proc/version").ok()?;
-  if !version.to_lowercase().contains("microsoft") {
-    return None;
+  match platform::windows_powershell_told() {
+    platform::WindowsPowerShell::At(powershell) => Some(powershell),
+    platform::WindowsPowerShell::Absent => None,
+    platform::WindowsPowerShell::Untold => platform::in_wsl().then(where_wsl_stands_it).flatten(),
   }
+}
+
+// Where this host stands Windows' PowerShell: the one on its path, else the one under WSL's default mount.
+fn where_wsl_stands_it() -> Option<String> {
   let on_path = std::env::var_os("PATH").and_then(|path| {
     std::env::split_paths(&path)
       .map(|dir| dir.join("powershell.exe"))

@@ -7,16 +7,6 @@ import { join } from "node:path";
 import { StandInPort } from "./stand-in-port";
 import { AGENT_COMMAND, ensureAgentBuilt, StandInHub, startAgentProcess, UnservedHub, until, type AgentProcess, type HubConnection, type WireFrame } from "./agent-process";
 
-// The shells the agent on this host advertises: its Linux shell, and Windows' PowerShell beside it where the host is
-// WSL and reaches one, as the agent finds it (docs/protocol.md, 「Frames」).
-function hostShells(): string[] {
-  const version = existsSync("/proc/version") ? readFileSync("/proc/version", "utf8").toLowerCase() : "";
-  const onPath = (process.env.PATH ?? "").split(":").some((dir) => dir !== "" && existsSync(join(dir, "powershell.exe")));
-  const windows = version.includes("microsoft") && (onPath || existsSync("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"));
-
-  return windows ? ["exec:linux", "exec:powershell"] : ["exec:linux"];
-}
-
 const SECRET = "contract-secret";
 const CHUNK = 256 * 1024;
 
@@ -109,7 +99,7 @@ describe("the handshake and the connection", () => {
 
   test("dials with the shared secret and says hello with its name, version and this host's shells", () => {
     const hello = first.frames[0] as WireFrame;
-    expect(hello).toMatchObject({ type: "hello", v: 1, agent: "box", capabilities: [...hostShells(), "transfer", "stream:22"] });
+    expect(hello).toMatchObject({ type: "hello", v: 1, agent: "box", capabilities: ["exec:linux", "transfer", "stream:22"] });
     expect(typeof hello.agentVersion).toBe("string");
     expect(hello.agentVersion).not.toBe("");
   });
@@ -287,6 +277,92 @@ describe("running commands", () => {
   });
 });
 
+// A stand-in for the Windows PowerShell a WSL host reaches through interop: it records the arguments it was
+// started with, one to a line, and answers with a marker of its own, so a test holds what the agent routed
+// without starting anything Windows.
+function standInPowerShell(dir: string): { file: string; argv: string } {
+  const file = join(dir, "powershell.exe");
+  const argv = join(dir, "powershell.argv");
+  writeFileSync(file, `#!/bin/sh\nprintf '%s\\n' "$@" > '${argv}'\nprintf 'windows here\\n'\n`, { mode: 0o755 });
+  return { file, argv };
+}
+
+/** The script a stand-in PowerShell was handed: the payload after `-EncodedCommand`, read back as UTF-16LE. */
+function encodedScript(argv: string): string {
+  const args = readFileSync(argv, "utf8").split("\n");
+  const at = args.indexOf("-EncodedCommand");
+  expect(at).toBeGreaterThan(0);
+  return Buffer.from(args[at + 1] ?? "", "base64").toString("utf16le");
+}
+
+/**
+ * An agent told its host is Linux under WSL reaching Windows as `powershell`, so the host's own Windows is
+ * never started (docs/architecture.md, 「Running commands」). Its machine fingerprint stands kept, for the
+ * same reason (docs/architecture.md, 「The machine's fingerprint」).
+ */
+function wslAgent(hubUrl: string, powershell: string): AgentProcess {
+  const home = tempDir();
+  const data = join(home, ".local", "share", "jake");
+  mkdirSync(data, { recursive: true });
+  writeFileSync(join(data, "machine"), "f".repeat(32));
+  return agent(hubUrl, { JAKE_WSL: "1", JAKE_WINDOWS_POWERSHELL: powershell }, home);
+}
+
+describe("a Linux host under WSL that reaches its Windows", () => {
+  let connection: HubConnection;
+  let argv: string;
+
+  beforeAll(async () => {
+    const standIn = standInPowerShell(tempDir());
+    argv = standIn.argv;
+    const hub = standInHub();
+    wslAgent(hub.url, standIn.file);
+    connection = await hub.welcomed(0);
+  });
+
+  test("advertises Windows PowerShell beside its own shell", () => {
+    expect((connection.frames[0] as WireFrame).capabilities).toEqual(["exec:linux", "exec:powershell", "transfer", "stream:22"]);
+  });
+
+  test("runs a command naming PowerShell through the Windows beside it, the command intact in its script", async () => {
+    const command = 'Write-Output "it\'s"';
+    const result = await run(connection, command, { shell: "powershell" });
+    expect(result.stdout).toBe("windows here\n");
+    expect(result.end).toMatchObject({ type: "exit", code: 0 });
+    expect(encodedScript(argv)).toEndWith(`\n${command}`);
+  });
+
+  test("enters a Windows working directory in the script, since the Linux side cannot start in one", async () => {
+    const result = await run(connection, "Get-Location", { shell: "powershell", cwd: "C:\\work" });
+    expect(result.stdout).toBe("windows here\n");
+    expect(encodedScript(argv)).toEndWith("\nSet-Location -LiteralPath 'C:\\work'\nGet-Location");
+  });
+
+  test("keeps its own Linux shell for a command naming it", async () => {
+    const result = await run(connection, "echo bash here");
+    expect(result.stdout).toBe("bash here\n");
+  });
+});
+
+describe("a Linux host under WSL that reaches no Windows", () => {
+  let connection: HubConnection;
+
+  beforeAll(async () => {
+    const hub = standInHub();
+    wslAgent(hub.url, "none");
+    connection = await hub.welcomed(0);
+  });
+
+  test("advertises its own shell alone", () => {
+    expect((connection.frames[0] as WireFrame).capabilities).toEqual(["exec:linux", "transfer", "stream:22"]);
+  });
+
+  test("runs a command naming PowerShell in its own shell", async () => {
+    const result = await run(connection, "echo bash here", { shell: "powershell" });
+    expect(result.stdout).toBe("bash here\n");
+  });
+});
+
 describe("the caps on a command", () => {
   let connection: HubConnection;
 
@@ -453,7 +529,7 @@ describe("byte streams", () => {
   }
 
   test("advertises every port its config allows a stream to reach", () => {
-    expect((connection.frames[0] as WireFrame).capabilities).toEqual([...hostShells(), "transfer", `stream:${port.port}`, `stream:${silentPort}`]);
+    expect((connection.frames[0] as WireFrame).capabilities).toEqual(["exec:linux", "transfer", `stream:${port.port}`, `stream:${silentPort}`]);
   });
 
   test("carries bytes both ways, and ends the stream when the port closes its connection", async () => {
