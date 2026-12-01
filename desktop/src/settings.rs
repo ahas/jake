@@ -158,6 +158,20 @@ pub struct SettingsView {
   pub console_url: Option<String>,
   pub unreadable: Option<String>,
   pub window_controls: WindowControls,
+  /// The version of the app running, as its build names it.
+  pub version: String,
+}
+
+/// The version of the app running, said once at start from the build's own configuration.
+static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Keep the version the build names, for the settings' view to hand the console.
+pub fn keep_version(version: String) {
+  let _ = VERSION.set(version);
+}
+
+fn running_version() -> String {
+  VERSION.get().cloned().unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
 }
 
 /// Who draws the frameless window's controls (docs/desktop.md, 「The window's frame」).
@@ -202,6 +216,7 @@ impl Switches {
       console_url: console.map(|url| url.as_str().to_owned()),
       unreadable: unreadable.map(str::to_owned),
       window_controls: WindowControls::here(),
+      version: running_version(),
     }
   }
 }
@@ -630,6 +645,7 @@ mod tests {
     assert_eq!(view["updateChannel"], "nightly");
     assert_eq!(view["consoleUrl"], "https://console.example/bmo/");
     assert_eq!(view["unreadable"], "unreadable");
+    assert_eq!(view["version"], env!("CARGO_PKG_VERSION"));
     let serverless = serde_json::to_value(switches.view(Channel::Stable, None, None)).unwrap();
     assert_eq!(serverless["consoleUrl"], Value::Null);
     let controls = if cfg!(target_os = "macos") { "inset" } else { "console" };

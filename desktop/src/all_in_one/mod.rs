@@ -737,6 +737,7 @@ fn host_here() -> Host {
 }
 
 fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Box<dyn std::error::Error>> {
+  crate::settings::keep_version(app.package_info().version.to_string());
   let config = app.path().app_config_dir()?;
   let mut file = SettingsFile::open(&config);
   let registration = Registration::new(&app.package_info().name);

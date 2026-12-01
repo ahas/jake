@@ -619,6 +619,7 @@ fn tray(app: &App, starting: bool, updated: Option<&str>) -> tauri::Result<Check
 }
 
 fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Box<dyn std::error::Error>> {
+  crate::settings::keep_version(app.package_info().version.to_string());
   let log = Log::open(app.path().app_local_data_dir()?.join("agent.log"));
   let mut file = SettingsFile::open(&app.path().app_config_dir()?);
   if let Some(reason) = file.unreadable() {

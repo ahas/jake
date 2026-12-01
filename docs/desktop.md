@@ -385,8 +385,8 @@ The app's settings are kept in its `settings.json`.
   what the console may call」); in a browser no bridge answers and the section is not there. The
   section's wording and layout are the console's (its `docs/web.md`, 「Settings」).
 - **What the bridge hands the console is what the section draws:** the switches this platform offers,
-  each with its value, the update channel, the server's address, and why the file cannot be changed,
-  where it cannot. Only the settings the platform offers are handed over, so only those are drawn.
+  each with its value, the update channel, the server's address, the version of the app running, as its
+  build names it, and why the file cannot be changed, where it cannot. Only the settings the platform offers are handed over, so only those are drawn.
 - **Each switch and the channel take effect and are written the moment they are changed;** nothing is
   held unsaved. A change that fails leaves the saved value standing and answers with the reason, which
   the console shows beside the setting.
