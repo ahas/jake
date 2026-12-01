@@ -54,6 +54,9 @@ const QUIT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 /// What the built-in agent's version starts with in its hello, telling it from an installed one.
 const AGENT_PREFIX: &str = "desktop-";
 
+/// How long a state another agent holds the built-in one off in stands before the course looks again by itself.
+const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl<W: Window> Controller<W> {
   /// Run the course until the app quits; a state that needs the person waits for the page's ask.
   pub async fn run(mut self) {
@@ -73,18 +76,29 @@ impl<W: Window> Controller<W> {
           }
         }
       };
-      match held {
+      let by_itself = match held {
         Some(state) => {
-          let waits = state.waits_on_person();
+          let (waits, by_itself) = (state.waits_on_person(), state.looks_again_by_itself());
           self.set_agent(state);
           if waits {
             self.window.open_local();
           }
+          by_itself
         }
         None => return,
-      }
+      };
+      // A state another agent holds the built-in one off in is looked at again after a while as well, so the
+      // built-in agent comes back by itself once that agent is gone (docs/desktop.md, 「One agent per name」).
+      let again = async {
+        if by_itself {
+          tokio::time::sleep(LOOK_AGAIN).await;
+        } else {
+          std::future::pending::<()>().await;
+        }
+      };
       tokio::select! {
         retry = self.retries.recv() => if retry.is_none() { return },
+        () = again => {}
         () = quitting(&mut quit) => return,
       }
     }

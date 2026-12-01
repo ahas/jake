@@ -169,6 +169,12 @@ impl AgentState {
     )
   }
 
+  /// Whether the course looks again by itself after a while as well as on the page's ask: a state another agent
+  /// holds the built-in one off in, which ends on its own once that agent is gone.
+  pub fn looks_again_by_itself(&self) -> bool {
+    matches!(self, Self::MachineHeld(_) | Self::Yielded(_) | Self::SwitchFailed { .. })
+  }
+
   /// Whether the page offers to switch from the installed agent to the built-in one.
   pub fn offers_switch(&self) -> bool {
     matches!(self, Self::MachineHeld(_) | Self::SwitchFailed { .. })
@@ -337,6 +343,29 @@ mod tests {
     }
     for state in going {
       assert!(!state.waits_on_person(), "{state:?}");
+    }
+  }
+
+  #[test]
+  fn only_a_state_another_agent_holds_the_built_in_one_off_in_looks_again_by_itself() {
+    let held = [
+      AgentState::MachineHeld("jake-wsl".to_owned()),
+      AgentState::Yielded("agent-a".to_owned()),
+      AgentState::SwitchFailed {
+        name: "agent-a".to_owned(),
+        reason: "failed".to_owned(),
+      },
+    ];
+    let person = [
+      AgentState::NoStore("none".to_owned()),
+      AgentState::PairingFailed(PairingFailure::Gone),
+      AgentState::Removed,
+    ];
+    for state in held {
+      assert!(state.looks_again_by_itself(), "{state:?}");
+    }
+    for state in person {
+      assert!(!state.looks_again_by_itself(), "{state:?}");
     }
   }
 

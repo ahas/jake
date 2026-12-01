@@ -281,6 +281,11 @@ before the hub has to.
   reason gives, with the same two ways on as for an installed agent of another name. An installed agent
   the first look cannot see, one inside a WSL distribution of the same machine, therefore keeps the name
   or the machine, or wins it after a single replacement, and the two never loop.
+- **It comes back by itself once the other agent is gone.** While another agent holds its name or its machine, or
+  an installed agent's uninstaller failed, the app looks again a minute later, and every minute after, as well as
+  when the page asks: the agent holding it disconnected or removed, the built-in agent serves the machine again with
+  nobody pressing anything. A machine the hub removed, or a pairing that failed, waits for the person, since only a
+  new pairing goes on from there.
 - **The installed agent is unchanged:** it redials when superseded or refused, as it always has, and
   takes the name or the machine once the built-in agent has let it go.
 
