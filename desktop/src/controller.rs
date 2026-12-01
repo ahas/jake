@@ -63,6 +63,9 @@ impl<W: Window> Controller<W> {
     let mut quit = self.quit.clone();
     // The console is shown before a pairing can open its approval page, so nothing replaces that page.
     show_console(&self.console, self.window.as_ref(), &self.status, &self.log).await;
+    // The state the last pass stopped in, so a look the app takes by itself that finds the same state leaves
+    // whatever the window shows, the console the person opened among it.
+    let mut last: Option<AgentState> = None;
     loop {
       let held = {
         let course = self.course();
@@ -79,8 +82,10 @@ impl<W: Window> Controller<W> {
       let by_itself = match held {
         Some(state) => {
           let (waits, by_itself) = (state.waits_on_person(), state.looks_again_by_itself());
+          let unchanged = last.as_ref() == Some(&state);
+          last = Some(state.clone());
           self.set_agent(state);
-          if waits {
+          if waits && !unchanged {
             self.window.open_local();
           }
           by_itself
