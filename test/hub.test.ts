@@ -324,6 +324,15 @@ class StreamCaller {
     return Buffer.concat(this.received);
   }
 
+  /**
+   * Waits until the socket carries bytes. The hub takes the upgrade and tells the agent before this
+   * caller's own open event lands, so a caller that writes as soon as the agent has its stream-open can
+   * find the socket still opening.
+   */
+  async ready(): Promise<void> {
+    await until(() => this.ws.readyState === WebSocket.OPEN);
+  }
+
   async closed(): Promise<{ code: number | null; reason: string }> {
     await until(() => this.closeCode !== null);
     return { code: this.closeCode, reason: this.closeReason };
@@ -991,6 +1000,7 @@ describe("byte streams", () => {
     const open = (await agent.waitFor((f) => f.type === "stream-open")) as { id: string; port: number };
     expect(open.port).toBe(22);
     agent.send({ type: "stream-opened", v: V, id: open.id });
+    await caller.ready();
     return { caller, id: open.id };
   }
 
