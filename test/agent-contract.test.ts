@@ -7,6 +7,16 @@ import { join } from "node:path";
 import { StandInPort } from "./stand-in-port";
 import { AGENT_COMMAND, ensureAgentBuilt, StandInHub, startAgentProcess, UnservedHub, until, type AgentProcess, type HubConnection, type WireFrame } from "./agent-process";
 
+// The shells the agent on this host advertises: its Linux shell, and Windows' PowerShell beside it where the host is
+// WSL and reaches one, as the agent finds it (docs/protocol.md, 「Frames」).
+function hostShells(): string[] {
+  const version = existsSync("/proc/version") ? readFileSync("/proc/version", "utf8").toLowerCase() : "";
+  const onPath = (process.env.PATH ?? "").split(":").some((dir) => dir !== "" && existsSync(join(dir, "powershell.exe")));
+  const windows = version.includes("microsoft") && (onPath || existsSync("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"));
+
+  return windows ? ["exec:linux", "exec:powershell"] : ["exec:linux"];
+}
+
 const SECRET = "contract-secret";
 const CHUNK = 256 * 1024;
 
@@ -99,7 +109,7 @@ describe("the handshake and the connection", () => {
 
   test("dials with the shared secret and says hello with its name, version and this host's shells", () => {
     const hello = first.frames[0] as WireFrame;
-    expect(hello).toMatchObject({ type: "hello", v: 1, agent: "box", capabilities: ["exec:linux", "transfer", "stream:22"] });
+    expect(hello).toMatchObject({ type: "hello", v: 1, agent: "box", capabilities: [...hostShells(), "transfer", "stream:22"] });
     expect(typeof hello.agentVersion).toBe("string");
     expect(hello.agentVersion).not.toBe("");
   });
@@ -443,7 +453,7 @@ describe("byte streams", () => {
   }
 
   test("advertises every port its config allows a stream to reach", () => {
-    expect((connection.frames[0] as WireFrame).capabilities).toEqual(["exec:linux", "transfer", `stream:${port.port}`, `stream:${silentPort}`]);
+    expect((connection.frames[0] as WireFrame).capabilities).toEqual([...hostShells(), "transfer", `stream:${port.port}`, `stream:${silentPort}`]);
   });
 
   test("carries bytes both ways, and ends the stream when the port closes its connection", async () => {
