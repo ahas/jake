@@ -160,6 +160,23 @@ flowchart TD
 - **A pairing that fails is offered again,** by a button on the local page; the app never asks the
   console for pairings in a loop of its own.
 
+## Connecting this PC again
+
+An app paired once keeps its credential, so it pairs no more on that server, shows no code and takes no
+invitation; a PC passed to another person, or an app paired for someone else, would otherwise stand on the console's
+sign-in with no way to connect for the person now at it. Connecting this PC again is the way out.
+
+- **It forgets the credential paired with the server the app runs on and starts the app again on that same
+  server,** which then pairs as on a first start: the code shown in the window's title, the approval page, or an
+  invitation approved at once where one came (「Opening from a link」). The server stays as it is, and the machine the
+  old credential named is no longer this PC's.
+- **It is reached three ways:** 이 PC 다시 연결 in the tray, which asks 「이 PC의 연결을 끊고 처음부터 다시
+  연결할까요?」 first with the system's own Yes and No; the console's sign-in page in the app's window, through the
+  bridge's `reconnect` (「The window and what the console may call」), the console asking first; and an invitation's
+  link to the server the app is already paired with (「Opening from a link」).
+- **A refusal says why** in a native message box, as 「다시 연결하지 못했습니다.」 and the reason, and changes nothing:
+  with no server named there is nothing to connect again.
+
 ## Opening from a link
 
 The console's join page, the page a newly invited person opens, offers 「앱에서 열기」, a link that opens the
@@ -190,8 +207,10 @@ account's joining once, and the app accepts no other.
   among them, since that link was acted on before.
 - **A link to the server the app runs on pairs at once.** The invitation is handed to the app's course: a
   pairing open or opening is approved with it, and a course stopped on a failed pairing pairs again with it.
-  Where the app holds a credential for that server already, there is nothing to pair and the link only brings
-  the window forward.
+  Where the app holds a credential for that server already, there is nothing to pair, and the app never passes
+  the link over unsaid: a native message box asks 「이 PC는 이 BMO 서버에 이미 연결되어 있습니다. 지금 연결을 끊고 이
+  초대의 계정으로 다시 연결할까요?」 with the system's own Yes and No. No changes nothing; Yes connects this PC again
+  (「Connecting this PC again」) with the invitation kept for the new start, which pairs with it at once.
 - **A link to another server asks first.** A native message box asks 「이 서버에 연결할까요?」 with the server's
   host under it, with the system's own Yes and No, and says where a server is already set that its connection
   is forgotten. No changes nothing. Yes changes the server as the server page does (「The server」): the address
@@ -394,7 +413,8 @@ The app's settings are kept in its `settings.json`.
   taken answers with the new address before the app starts again on it (「The server」).
 - **The app keeps no settings screen of its own.** Every setting acts while the app runs whether the
   console is shown or not, and each is reached in the console as soon as it loads; starting at sign-in
-  is also the tray's check item, the server the tray's 서버 변경 as well, and quitting the tray's. While
+  is also the tray's check item, the server the tray's 서버 변경 as well, connecting this PC again the tray's 이 PC 다시
+  연결 (「Connecting this PC again」), and quitting the tray's. While
   the console cannot be reached the local page offers to try it again, not the settings; the tray's
   서버 변경 still reaches the server.
 
@@ -504,7 +524,7 @@ processes and its network stay as they were.
   path. The scope follows the server the settings name, as the app read them at start: the capability
   is built from that address then, a change of server starts the app again so the new scope stands
   alone, and with no server named no remote page is given the bridge at all.
-- **The bridge holds two of the app's commands and the window's own controls:**
+- **The bridge holds three of the app's commands and the window's own controls:**
   - `settings` reads the settings: each switch the platform offers with its value, `updateChannel`,
     `stable`, `preview` or `nightly`, `consoleUrl`, the server the settings name (null while they name none), why
     the file cannot be changed where it cannot, and `windowControls`, `console` where the page draws the
@@ -517,6 +537,9 @@ processes and its network stay as they were.
     `value` that is no text, and a switch this platform does not offer are refused with the reason; a
     server's address is then read and checked as 「The server」 says. It answers with the settings as
     they now stand, a server taken among them before the app starts again on it.
+  - `reconnect` connects this PC again (「Connecting this PC again」): the credential paired with the server
+    forgotten and the app started again on it; it answers before the app starts again, and a refusal answers its
+    reason, as 「Connecting this PC again」 says.
   - The window's own commands for its frame: minimise, toggle maximise, close, start dragging, the
     double press's maximise, whether it is maximised, and its title. Nothing else of the window, and
     no other plugin's command.

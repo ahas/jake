@@ -7,10 +7,12 @@ use url::Url;
 pub const CAPABILITY: &str = "console";
 
 /// Everything the console's pages may call (docs/desktop.md, 「The window and what the console may call」):
-/// read the settings, change one, and the window's own commands for the frame the console draws.
-pub const PERMISSIONS: [&str; 9] = [
+/// read the settings, change one, connect this PC again, and the window's own commands for the frame the console
+/// draws.
+pub const PERMISSIONS: [&str; 10] = [
   "allow-settings",
   "allow-change-setting",
+  "allow-reconnect",
   "core:window:allow-minimize",
   "core:window:allow-toggle-maximize",
   "core:window:allow-internal-toggle-maximize",
@@ -115,9 +117,9 @@ mod tests {
   }
 
   #[test]
-  fn the_bridge_grants_the_settings_and_the_frame_alone() {
+  fn the_bridge_grants_the_settings_connecting_again_and_the_frame_alone() {
     let own: Vec<&str> = PERMISSIONS.iter().copied().filter(|one| !one.starts_with("core:")).collect();
-    assert_eq!(own, ["allow-settings", "allow-change-setting"]);
+    assert_eq!(own, ["allow-settings", "allow-change-setting", "allow-reconnect"]);
     assert!(
       PERMISSIONS
         .iter()
