@@ -731,7 +731,10 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   let autostart = tray(app, switches.on(Switch::StartAtSignIn), started.updated.as_deref())?;
 
   let switches = watch::Sender::new(switches);
-  let channel = watch::Sender::new(settings.channel);
+  // The channel the settings name, else the one the app's own version came out on (docs/desktop.md, 「The update
+  // channel」).
+  let channel =
+    watch::Sender::new(settings.channel.unwrap_or_else(|| Channel::of_build(&app.package_info().version)));
   let carrying = watch::Sender::new(0);
   let locked = watch::Sender::new(false);
   session::report(locked.clone(), log.clone());

@@ -30,6 +30,8 @@ keyring = "4.2"
 # Tauri's dialog plugin, whose script replaces alert and confirm in every page the window shows, the console's among them.
 rfd = { version = "0.17", default-features = false, features = ["common-controls-v6", "gtk3"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+# The app's own version read by its kind, which names the channel it runs on where the settings name none.
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The WSL image the all-in-one imports, checked against its folder's checksums.

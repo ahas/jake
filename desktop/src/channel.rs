@@ -10,17 +10,27 @@ const NIGHTLY_TAG: &str = "desktop-nightly";
 
 /// The channel the app's updates come from (docs/desktop.md, 「The update channel」): the set's stable releases
 /// alone, its alphas, betas and release candidates as well, or every kind, the day's build between releases among
-/// them. A file that names none runs on stable.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+/// them. A file that names none runs on the channel the app's own version came out on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Channel {
-  #[default]
   Stable,
   Preview,
   Nightly,
 }
 
 impl Channel {
+  /// The channel a build of `version` came out on, which the app runs on where its settings name none: a
+  /// nightly, `X.Y.Z-0.nightly.<YYYYMMDD>`, on nightly, any other pre-release — an alpha, a beta, a release
+  /// candidate — on preview, and a release on stable, so an app installed from a channel keeps taking its updates.
+  pub fn of_build(version: &semver::Version) -> Self {
+    match version.pre.as_str() {
+      "" => Self::Stable,
+      pre if pre.starts_with("0.nightly.") => Self::Nightly,
+      _ => Self::Preview,
+    }
+  }
+
   /// The channel's name, as a feed's address and the settings file write it.
   fn name(self) -> &'static str {
     match self {
@@ -225,6 +235,16 @@ mod tests {
     ] {
       assert!(read(refused.clone()).is_err(), "{refused}");
     }
-    assert_eq!(Channel::default(), Channel::Stable);
+  }
+
+  #[test]
+  fn a_build_runs_on_the_channel_its_version_came_out_on() {
+    let of = |version: &str| Channel::of_build(&semver::Version::parse(version).unwrap());
+
+    assert_eq!(of("1.0.0"), Channel::Stable);
+    assert_eq!(of("1.0.0-beta.4"), Channel::Preview);
+    assert_eq!(of("1.1.0-alpha.1"), Channel::Preview);
+    assert_eq!(of("1.1.0-rc.2"), Channel::Preview);
+    assert_eq!(of("1.2.0-0.nightly.20261201"), Channel::Nightly);
   }
 }

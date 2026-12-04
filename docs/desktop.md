@@ -372,7 +372,10 @@ The app's settings are kept in its `settings.json`.
 - **Three channels, each with a feed of its own** (「Releases」), taking the kinds of version bmo-chat's
   `docs/conventions.md` 「Versions」 states. `stable` takes the set's stable releases alone; `preview` takes its
   alphas, betas and release candidates as well; `nightly` takes every kind, the day's build between releases among
-  them, named `X.Y.Z-0.nightly.<YYYYMMDD>`. `stable` is the default, and a file that names no channel runs on it.
+  them, named `X.Y.Z-0.nightly.<YYYYMMDD>`. A file that names no channel runs on the channel the app's own version
+  came out on — a release on `stable`, an alpha, a beta or a release candidate on `preview`, a nightly on `nightly` —
+  so an app installed from a channel keeps taking that channel's updates; the settings' channel shows the one it runs
+  on either way, and choosing one writes it into the file.
 - **The app asks its channel's feed,** the address Tauri's updater is given at each check. The configuration's
   updater endpoint is the stable feed, and the other two are worked out from it: where it is the repository's own
   GitHub feed, the same file of the channel's pre-release, `desktop-preview` or `desktop-nightly`; where it is an

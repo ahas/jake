@@ -231,7 +231,9 @@ pub struct Settings {
   /// names their server, since a build carries no deployment's address.
   pub console: Option<Url>,
   pub switches: Switches,
-  pub channel: Channel,
+  /// The update channel the file names; none where it names none, the app then running on the channel its own
+  /// version came out on (docs/desktop.md, 「The update channel」).
+  pub channel: Option<Channel>,
 }
 
 impl Settings {
@@ -251,9 +253,11 @@ impl Settings {
       }
     }
     let channel = match document.get(CHANNEL_KEY) {
-      None => Channel::default(),
-      Some(value) => serde_json::from_value(value.clone())
-        .map_err(|_| format!("{CHANNEL_KEY} is none of stable, preview and nightly"))?,
+      None => None,
+      Some(value) => Some(
+        serde_json::from_value(value.clone())
+          .map_err(|_| format!("{CHANNEL_KEY} is none of stable, preview and nightly"))?,
+      ),
     };
     Ok(Self {
       console,
@@ -302,7 +306,7 @@ impl SettingsFile {
   /// State the update channel and write the whole file at once, keeping every other key as it was read.
   pub fn set_channel(&mut self, channel: Channel) -> Result<(), String> {
     let value = serde_json::to_value(channel).map_err(|error| error.to_string())?;
-    self.write_key(CHANNEL_KEY.to_owned(), value)?.channel = channel;
+    self.write_key(CHANNEL_KEY.to_owned(), value)?.channel = Some(channel);
     Ok(())
   }
 
@@ -449,7 +453,7 @@ mod tests {
     let on: Vec<bool> = Switch::ALL.iter().map(|switch| settings.switches.on(*switch)).collect();
     assert_eq!(on, [true, true, false, false, false, false]);
     assert_eq!(settings.switches.stated(Switch::StartAtSignIn), None);
-    assert_eq!(settings.channel, Channel::Stable);
+    assert_eq!(settings.channel, None);
   }
 
   #[test]
@@ -529,10 +533,10 @@ mod tests {
     let mut file = SettingsFile::open(&dir.0);
     file.set_channel(Channel::Preview).unwrap();
 
-    assert_eq!(file.settings().channel, Channel::Preview);
+    assert_eq!(file.settings().channel, Some(Channel::Preview));
     assert_eq!(dir.file(), serde_json::json!({ "closeToTray": false, "updateChannel": "preview" }));
     let reopened = SettingsFile::open(&dir.0).settings();
-    assert_eq!(reopened.channel, Channel::Preview);
+    assert_eq!(reopened.channel, Some(Channel::Preview));
     assert!(!reopened.switches.on(Switch::CloseToTray));
   }
 
