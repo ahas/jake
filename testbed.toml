@@ -47,3 +47,8 @@ exclude = ["agent.log"]
 [artifact]
 keep = ["agents", "scripts", "src", "jake-hub.service", "package.json", "tsconfig.json"]
 runtimes = ["bun"]
+
+[check]
+quick = ["language"]
+# The Korean the code keeps: the words the desktop app shows its user, the words it matches in other programs' Korean output, and the test input that reads them.
+language_ledger = "docs/language-ledger.json"

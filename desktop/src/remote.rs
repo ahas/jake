@@ -283,7 +283,7 @@ async fn reconnect_here(app: &AppHandle, invitation: Option<&Invitation>) -> Res
 const RECONNECT_FOR_INVITATION: &str =
   "이 PC는 이 BMO 서버에 이미 연결되어 있습니다.\n지금 연결을 끊고 이 초대의 계정으로 다시 연결할까요?";
 
-/// The question the tray's 이 PC 다시 연결 asks before it forgets this PC's connection.
+/// The question the tray's reconnect-this-PC item asks before it forgets this PC's connection.
 const RECONNECT_ASKED: &str = "이 PC의 연결을 끊고 처음부터 다시 연결할까요?\n다시 연결할 때까지 이 PC에서는 에이전트가 일하지 않습니다.";
 
 /// Start the app again with the arguments it was started with but a link, which the new start must not act on

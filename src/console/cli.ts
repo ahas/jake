@@ -484,7 +484,7 @@ async function runTail(command: { after: number }, deps: CliDeps): Promise<numbe
 }
 
 async function runLeave(command: { confirmed: boolean; agent: string | null }, deps: CliDeps): Promise<number> {
-  // Erasing the agent from 하스's machine cannot be undone, so it will not run on a bare `jake leave`;
+  // Erasing the agent from the owner's machine cannot be undone, so it will not run on a bare `jake leave`;
   // the caller states the intent with --yes. This is the one guard the console keeps against a slip.
   if (!command.confirmed) {
     deps.err("jake: leave erases the agent and cannot be undone; re-run with --yes to confirm.\n");

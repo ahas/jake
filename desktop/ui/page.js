@@ -6,7 +6,7 @@ const element = (id) => document.getElementById(id);
 
 const ACTION_WORDS = { pairAgain: "다시 연결", lookAgain: "다시 확인" };
 const REFRESH_MS = 1000;
-// Opened from the tray's 서버 변경, the page changes the server the app runs on.
+// Opened from the tray's change-server item, the page changes the server the app runs on.
 const CHANGING = new URLSearchParams(location.search).get("server") === "change";
 const CHANGE_HEADLINE = "서버 변경";
 const CHANGE_DETAIL =

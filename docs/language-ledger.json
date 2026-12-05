@@ -1,0 +1,18 @@
+{
+  "desktop/src/all_in_one/flow.rs": 1,
+  "desktop/src/all_in_one/installer.rs": 1,
+  "desktop/src/all_in_one/mod.rs": 12,
+  "desktop/src/all_in_one/probe.rs": 15,
+  "desktop/src/all_in_one/set.rs": 10,
+  "desktop/src/all_in_one/wsl.rs": 1,
+  "desktop/src/controller.rs": 1,
+  "desktop/src/link.rs": 6,
+  "desktop/src/pairing.rs": 11,
+  "desktop/src/remote.rs": 15,
+  "desktop/src/server.rs": 7,
+  "desktop/src/status.rs": 41,
+  "desktop/src/updates.rs": 6,
+  "desktop/ui/all-in-one/page.js": 21,
+  "desktop/ui/page.js": 4,
+  "test/agent-contract.test.ts": 2
+}
