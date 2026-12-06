@@ -621,7 +621,9 @@ fn main_window(app: &App, visible: bool) -> tauri::Result<()> {
     .title("BMO All-in-One")
     .inner_size(1280.0, 860.0)
     .min_inner_size(360.0, 560.0)
-    .visible(visible);
+    .visible(visible)
+    // Files dropped on the window reach the console's own drop events (docs/desktop.md, 「Dropping files」).
+    .disable_drag_drop_handler();
   #[cfg(not(target_os = "macos"))]
   let builder = builder.decorations(false);
   #[cfg(target_os = "macos")]

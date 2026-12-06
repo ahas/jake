@@ -591,6 +591,8 @@ fn main_window(app: &App, console: Option<&Url>, log: &Log, visible: bool) -> ta
     .inner_size(1280.0, 860.0)
     .min_inner_size(360.0, 560.0)
     .visible(visible)
+    // Files dropped on the window reach the console's own drop events (docs/desktop.md, 「Dropping files」).
+    .disable_drag_drop_handler()
     .on_navigation(move |url| {
       let (console, log) = &navigating;
       match navigation::decide(url, console.as_ref()) {

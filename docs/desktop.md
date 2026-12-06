@@ -509,6 +509,13 @@ processes and its network stay as they were.
 - **Closing from the drawn close is the window's close,** so it hides the window or quits as
   `closeToTray` says (「Closing the window」).
 
+## Dropping files
+
+- **Files dragged onto the window reach the page as they do in a browser.** Both windows, the remote
+  controller's and the all-in-one's, turn off Tauri's own drop handler, which on every platform takes
+  the drop for its native file event and keeps it from the page; the app listens to no such event, so
+  the console's HTML5 drop events receive the files, and a file dropped on a room is attached there.
+
 ## The window and what the console may call
 
 - **Navigation stays under the console's address.** The main window goes only to pages of the
