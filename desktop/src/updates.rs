@@ -16,8 +16,11 @@ use tokio::sync::watch;
 
 use crate::channel::{Channel, Feeds};
 
-/// How often a running app asks its channel's update feed.
-const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often a running app asks its channel's update feed while its looks succeed, so a new version is noticed
+/// within minutes of its release.
+const UPDATE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The longest wait between two looks, reached after looks that failed in a row.
+const UPDATE_AT_MOST: Duration = Duration::from_secs(6 * 60 * 60);
 /// How far apart the two looks are that find the app idle.
 const IDLE_LOOK: Duration = Duration::from_secs(60);
 /// The record a quiet install leaves for the app it starts.
@@ -99,6 +102,13 @@ fn file_name_of(version: &str) -> String {
   format!("{name}.update")
 }
 
+/// How long to wait before the next look at the feed, after `failed` looks in a row that failed: the usual wait,
+/// doubled for each failure up to the longest, so a feed or a download that keeps failing is not asked every few
+/// minutes.
+fn next_look(failed: u32) -> Duration {
+  UPDATE_EVERY.saturating_mul(2_u32.saturating_pow(failed)).min(UPDATE_AT_MOST)
+}
+
 /// Writes a file whole by a rename.
 fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
   let partial = path.with_extension("partial");
@@ -160,8 +170,8 @@ impl Updates {
   }
 
   /// Download an update found, check its signature and keep it for its moment; one this build does not install is
-  /// left to the system, said once.
-  async fn found(&self, update: Update, channel: Channel, left: &mut Option<String>) {
+  /// left to the system, said once. Answers whether nothing failed.
+  async fn found(&self, update: Update, channel: Channel, left: &mut Option<String>) -> bool {
     if !installs_itself() {
       if left.as_deref() != Some(update.version.as_str()) {
         self
@@ -169,10 +179,10 @@ impl Updates {
           .info("update-left-to-system", json!({ "version": update.version, "channel": channel }));
         *left = Some(update.version.clone());
       }
-      return;
+      return true;
     }
     if self.kept_version().as_deref() == Some(update.version.as_str()) {
-      return;
+      return true;
     }
     self.log.info("update-found", json!({ "version": update.version, "channel": channel }));
     let bytes = match update.download(|_, _| {}, || {}).await {
@@ -182,7 +192,7 @@ impl Updates {
           "update-not-downloaded",
           json!({ "version": update.version, "error": error.to_string() }),
         );
-        return;
+        return false;
       }
     };
     let file = self.dir.join(file_name_of(&update.version));
@@ -191,7 +201,7 @@ impl Updates {
       self
         .log
         .warn("update-not-kept", json!({ "version": update.version, "error": error.to_string() }));
-      return;
+      return false;
     }
     self.log.info("update-kept", json!({ "version": update.version }));
     let before = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(Kept {
@@ -204,6 +214,7 @@ impl Updates {
       let _ = std::fs::remove_file(before.file);
     }
     self.keeping.send_replace(true);
+    true
   }
 
   /// Let go of the kept update and its file.
@@ -281,8 +292,8 @@ impl Updates {
   }
 }
 
-/// Ask the channel's feed now, every six hours and whenever the channel changes, and keep what it offers above the
-/// running version for its moment.
+/// Ask the channel's feed now, every few minutes and whenever the channel changes, and keep what it offers above the
+/// running version for its moment; looks that fail in a row are spaced out (`next_look`).
 pub async fn keep_updated(
   app: AppHandle,
   updates: Arc<Updates>,
@@ -290,6 +301,8 @@ pub async fn keep_updated(
   mut channel: watch::Receiver<Channel>,
 ) {
   let mut left = None;
+  let mut failed = 0_u32;
+  let mut empty_said = false;
   loop {
     let following = *channel.borrow_and_update();
     let found = match app
@@ -297,18 +310,37 @@ pub async fn keep_updated(
       .endpoints(vec![feeds.of(following).clone()])
       .and_then(|builder| builder.build())
     {
-      Ok(updater) => updater.check().await.map_err(|error| error.to_string()),
-      Err(error) => Err(error.to_string()),
+      Ok(updater) => updater.check().await,
+      Err(error) => Err(error),
     };
-    match found {
-      Ok(Some(update)) => updates.found(update, following, &mut left).await,
-      Ok(None) => {}
-      Err(error) => {
-        updates.log.warn("update-check-failed", json!({ "channel": following, "error": error }))
+    let looked = match found {
+      Ok(Some(update)) => {
+        empty_said = false;
+        updates.found(update, following, &mut left).await
       }
-    }
+      Ok(None) => {
+        empty_said = false;
+        true
+      }
+      // The feed answered with no release: nothing is published on it yet (GitHub answers 404 until the first
+      // release), so it is asked again at the usual time, and said once.
+      Err(tauri_plugin_updater::Error::ReleaseNotFound) => {
+        if !empty_said {
+          updates.log.info("update-feed-empty", json!({ "channel": following }));
+          empty_said = true;
+        }
+        true
+      }
+      Err(error) => {
+        updates
+          .log
+          .warn("update-check-failed", json!({ "channel": following, "error": error.to_string() }));
+        false
+      }
+    };
+    failed = if looked { 0 } else { failed.saturating_add(1) };
     tokio::select! {
-      () = tokio::time::sleep(UPDATE_EVERY) => {}
+      () = tokio::time::sleep(next_look(failed)) => {}
       changed = channel.changed() => {
         if changed.is_err() {
           return;
@@ -356,6 +388,15 @@ mod tests {
     assert_eq!(updated_line_in("en-US", "1.2.0"), "Updated · v1.2.0");
     assert_eq!(updated_line_in("", "1.2.0"), "Updated · v1.2.0");
     assert_eq!(updated_line_in("fr-FR", "1.2.0"), "Updated · v1.2.0");
+  }
+
+  #[test]
+  fn the_feed_is_asked_every_few_minutes_and_less_often_after_failures() {
+    assert_eq!(next_look(0), Duration::from_secs(5 * 60));
+    assert_eq!(next_look(1), Duration::from_secs(10 * 60));
+    assert_eq!(next_look(3), Duration::from_secs(40 * 60));
+    assert_eq!(next_look(7), Duration::from_secs(6 * 60 * 60));
+    assert_eq!(next_look(u32::MAX), Duration::from_secs(6 * 60 * 60));
   }
 
   #[test]

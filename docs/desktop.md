@@ -585,8 +585,14 @@ processes and its network stay as they were.
   removes, the deb through its desktop entry's template, `bundle.linux.deb.desktopTemplate`, which the AppImage
   reads as well (「Opening from a link」).
 - **Updates go through Tauri's updater plugin with its signature check, quietly** (「Updating quietly」). The app
-  checks its channel's feed (「The update channel」) at start, every six hours and when the channel changes, and
+  checks its channel's feed (「The update channel」) at start, every five minutes and when the channel changes, and
   installs an update only once its signature verifies against the public key built into the app.
+- **A new version is noticed within minutes of its release.** Each check is one read of the feed's small JSON file,
+  and an update already kept is not downloaded again. Checks that fail in a row, the feed unreachable or the
+  download or its signature failing, double the wait before the next up to six hours, so a broken release is not
+  downloaded every five minutes; the first check that succeeds brings the wait back to five minutes. A feed that
+  answers with no release, as GitHub's does until a release is published there, is no failure: the app logs it once
+  and asks again five minutes later, so the first release is noticed as soon as any other.
 - **The update key is the set maintainer's,** and its private half never stands in a repository of the set. Its
   public key is written into the updater's `pubkey` in the app's Tauri configuration, and the bundle makes updater
   artifacts, which a release build signs with the private key; a build that is handed no key fails rather than ship
