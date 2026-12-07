@@ -527,8 +527,9 @@ processes and its network stay as they were.
   under the suggested name, and once it lands its folder opens with the file selected. A download from
   anywhere else is refused.
 - **A download that fails is said** in a native message box, 「파일을 내려받지 못했습니다.」.
-- **The remote controller writes each step to its log:** started, finished with the path, failed, refused,
-  and a folder that could not be opened.
+- **Each step is written to the app's log** in its local data folder: started, finished with the path,
+  failed, refused, and a folder that could not be opened. The remote controller's log is `agent.log`, the
+  all-in-one's `app.log`.
 
 ## The window and what the console may call
 

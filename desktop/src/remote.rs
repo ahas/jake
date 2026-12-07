@@ -599,7 +599,7 @@ fn main_window(app: &App, console: Option<&Url>, log: &Log, visible: bool) -> ta
     // A file the console hands over lands in the Downloads folder and is shown there (docs/desktop.md, 「Downloads」).
     .on_download(move |webview, event| {
       let (console, log) = &downloading;
-      download::handle(&webview, event, console.as_ref(), Some(log))
+      download::handle(&webview, event, console.as_ref(), log)
     })
     .on_navigation(move |url| {
       let (console, log) = &navigating;

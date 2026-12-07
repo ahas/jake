@@ -46,13 +46,13 @@ pub fn allowed(url: &Url, console: Option<&Url>) -> bool {
 }
 
 /// One download event of the main window: a download of the console's goes to the Downloads folder and the file is
-/// shown in its folder once it lands; one that fails is said in a message box. Every step is written to the log
-/// where the app keeps one. Whether a download asked for goes ahead.
+/// shown in its folder once it lands; one that fails is said in a message box. Every step is written to the app's log.
+/// Whether a download asked for goes ahead.
 pub fn handle<R: Runtime>(
   webview: &Webview<R>,
   event: DownloadEvent<'_>,
   console: Option<&Url>,
-  log: Option<&Log>,
+  log: &Log,
 ) -> bool {
   match event {
     DownloadEvent::Requested {
@@ -94,11 +94,11 @@ pub fn handle<R: Runtime>(
   }
 }
 
-fn note(log: Option<&Log>, warning: bool, event: &str, detail: serde_json::Value) {
-  match log {
-    Some(log) if warning => log.warn(event, detail),
-    Some(log) => log.info(event, detail),
-    None => {}
+fn note(log: &Log, warning: bool, event: &str, detail: serde_json::Value) {
+  if warning {
+    log.warn(event, detail);
+  } else {
+    log.info(event, detail);
   }
 }
 

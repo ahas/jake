@@ -615,7 +615,7 @@ fn on_menu(app: &AppHandle, id: &str) {
   }
 }
 
-fn main_window(app: &App, visible: bool) -> tauri::Result<()> {
+fn main_window(app: &App, log: &Log, visible: bool) -> tauri::Result<()> {
   let page = WebviewUrl::App("all-in-one/index.html".into());
   let handle = app.handle().clone();
   let builder = WebviewWindowBuilder::new(app, MAIN_WINDOW, page)
@@ -634,10 +634,13 @@ fn main_window(app: &App, visible: bool) -> tauri::Result<()> {
       .console
       .and_then(|console| Url::parse(&console).ok())
   };
-  let (downloading, navigating, opening) = (handle.clone(), handle.clone(), handle);
+  let (downloading, navigating, opening) = ((handle.clone(), log.clone()), handle.clone(), handle);
   let window = builder
     // A file the console hands over lands in the Downloads folder and is shown there (docs/desktop.md, 「Downloads」).
-    .on_download(move |webview, event| download::handle(&webview, event, console(&downloading).as_ref(), None))
+    .on_download(move |webview, event| {
+      let (handle, log) = &downloading;
+      download::handle(&webview, event, console(handle).as_ref(), log)
+    })
     .on_navigation(move |url| match navigation::decide(url, console(&navigating).as_ref()) {
       Navigation::Stay => true,
       Navigation::Browser => {
@@ -772,8 +775,9 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   );
   let kept = record::read(&record::path(&config));
   let local = app.path().app_local_data_dir()?;
-  let updates =
-    updates.map(|feeds| (Updates::new(local.join("update"), Log::open(local.join("app.log"))), feeds));
+  // The app's one log, which the updates and the window's downloads write to.
+  let log = Log::open(local.join("app.log"));
+  let updates = updates.map(|feeds| (Updates::new(local.join("update"), log.clone()), feeds));
   let started = updates
     .as_ref()
     .map(|(updates, _)| updates.started(&app.package_info().version.to_string()))
@@ -803,7 +807,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
     updates: feeds.as_ref().map(|(updates, _)| updates.clone()),
   });
   app.manage(shared.clone());
-  main_window(app, visible)?;
+  main_window(app, &log, visible)?;
   let following = shared.channel.subscribe();
   tauri::async_runtime::spawn(course(app.handle().clone(), shared, received));
   let _ = events.send(Event::Began {
