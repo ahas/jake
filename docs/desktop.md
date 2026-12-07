@@ -685,11 +685,14 @@ the person meets the new version the next time they look, and the tray says so.
   verify is thrown away and asked for again at the next check.
 - **The window's top bar offers it at once,** as the DAQS Uploader does: once an update is kept, the page in the
   window, the console or the bundled page, draws 업데이트 있음 before the window's controls, its tooltip
-  `<version> 버전을 설치하고 앱을 다시 시작합니다.` It reads the `update` command every few seconds, which answers the
-  version kept, or null while nothing is kept and in a build that leaves its updates to the system. Pressed, it turns
+  `<version> 버전을 설치하고 앱을 다시 시작합니다.` It reads the `update` command every few seconds and whenever the
+  window is brought to the front, which answers the version kept, or null while nothing is kept, in a build that
+  leaves its updates to the system, and in the all-in-one while its first run's work is under way. Pressed, it turns
   to 업데이트하는 중 and calls `install_update`: the app answers, stops what it runs, the built-in agent or the set,
   installs the update and starts again on it with its window shown, whatever the window was at the press. With nothing
-  kept the command refuses with 설치할 업데이트가 없습니다., and the button shows what the app keeps again.
+  kept the command refuses with 설치할 업데이트가 없습니다., the all-in-one also while its first run's work is under way,
+  and the button shows what the app keeps again; an install the app drops, its kept file no longer verifying, leaves
+  nothing kept, and the button goes rather than stay on 업데이트하는 중.
 - **Left unpressed, it is installed at a quiet moment:** when the person quits the app, or once the app has stood idle at two looks a
   minute apart, which for the remote controller is no window shown, no pairing open and nothing the built-in agent
   carries (no command, transfer or stream through the hub), and for the all-in-one no window shown and nothing it is

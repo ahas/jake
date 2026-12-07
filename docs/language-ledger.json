@@ -1,7 +1,7 @@
 {
   "desktop/src/all_in_one/flow.rs": 1,
   "desktop/src/all_in_one/installer.rs": 1,
-  "desktop/src/all_in_one/mod.rs": 12,
+  "desktop/src/all_in_one/mod.rs": 13,
   "desktop/src/all_in_one/probe.rs": 15,
   "desktop/src/all_in_one/set.rs": 10,
   "desktop/src/all_in_one/wsl.rs": 1,

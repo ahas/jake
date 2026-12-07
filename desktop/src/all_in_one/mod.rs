@@ -153,16 +153,26 @@ fn aio_inputs_done(shared: State<'_, Arc<Shared>>) {
   let _ = shared.events.send(Event::InputsKept);
 }
 
-/// The update the window's top bar offers, as the remote controller answers it.
+/// The refusal of an update pressed while the first run's work is under way.
+const WORK_UNDER_WAY: &str = "설치 작업이 끝난 뒤에 업데이트할 수 있습니다.";
+
+/// The update the window's top bar offers, as the remote controller answers it; none while the first run's work is
+/// under way, which an install would cut short.
 #[tauri::command]
 fn update(shared: State<'_, Arc<Shared>>) -> UpdateView {
+  if *shared.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    return UpdateView::default();
+  }
   shared.updates.as_ref().map(|updates| updates.view()).unwrap_or_default()
 }
 
 /// Install the update the top bar offers now, the set stopped first, and start again on it with the window shown;
-/// it answers before the app ends.
+/// it answers before the app ends, and refuses while the first run's work is under way.
 #[tauri::command]
 fn install_update(app: AppHandle, shared: State<'_, Arc<Shared>>) -> Result<(), String> {
+  if *shared.busy.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    return Err(WORK_UNDER_WAY.to_owned());
+  }
   let updates = shared.updates.as_ref().ok_or(updates::NOTHING_KEPT)?;
   updates.install_now(&app, |app| async move {
     let shared = app.state::<Arc<Shared>>().inner().clone();
