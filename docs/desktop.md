@@ -533,8 +533,9 @@ processes and its network stay as they were.
   can be moved and closed.
 - **The window is resized from every edge and corner.** An undecorated window keeps the edges Tauri
   gives it for resizing on Windows and Linux, and the macOS overlay keeps the system's own.
-- **The local page draws the same bar** for itself, 「BMO」 at its left and the controls
-  at its right where the app says the page draws them, since it fills the same frameless window.
+- **The local page draws the same bar** for itself, 「BMO」 at its left, the update the app keeps and the controls at
+  its right, the controls where the app says the page draws them, since it fills the same frameless window; the
+  remote controller's and the all-in-one's pages share the update's script, `ui/update.js`.
 - **Closing from the drawn close is the window's close,** so it hides the window or quits as
   `closeToTray` says (「Closing the window」).
 
@@ -588,6 +589,8 @@ processes and its network stay as they were.
     `value` that is no text, and a switch this platform does not offer are refused with the reason; a
     server's address is then read and checked as 「The server」 says. It answers with the settings as
     they now stand, a server taken among them before the app starts again on it.
+  - `update` reads the update the window's top bar offers, `{ "version": <version or null> }`, and `install_update`
+    installs it now (「Updating quietly」).
   - `reconnect` connects this PC again (「Connecting this PC again」): the credential paired with the server
     forgotten and the app started again on it; it answers before the app starts again, and a refusal answers its
     reason, as 「Connecting this PC again」 says.
@@ -609,7 +612,8 @@ processes and its network stay as they were.
   origin: read the status, try the console again, open the console's sign-in page (`sign_in`, with `other` true
   for another account), look again, read the settings for `windowControls` and
   `consoleUrl`, name the server (`set_console`, the address as entered, answered with whether the app
-  now starts again on it), and the same window commands for its frame. Naming the server is the bundled
+  now starts again on it), read and install the update (`update`, `install_update`), and the same window commands
+  for its frame. Naming the server is the bundled
   page's alone among its commands that the console's bridge holds too, through `change_setting`.
 - **Pairing hands the page the code alone,** because the Rust side reads the approval itself.
 - **The console is checked before it is shown:** the app asks the console's address over HTTPS first,
@@ -670,20 +674,29 @@ processes and its network stay as they were.
 
 ## Updating quietly
 
-The app updates itself with no window, no prompt and no installer's progress: the person meets the new version the
-next time they look, and the tray says so.
+The app updates itself with no prompt and no installer's progress. As soon as a new version is downloaded and checked,
+the window's top bar offers it, and pressing it installs it at once; left alone, it is installed at a quiet moment and
+the person meets the new version the next time they look, and the tray says so.
 
 - **It is checked and downloaded in the background,** at the checks 「Distribution and updates」 gives, the hub's
   announcement of a release among them. At each check an update above the running version is
   downloaded at once, its signature checked against the public key built into the app, and kept in the app's local
   data folder until it is installed; a newer update found meanwhile replaces it, and one whose signature does not
   verify is thrown away and asked for again at the next check.
-- **It is installed at a quiet moment:** when the person quits the app, or once the app has stood idle at two looks a
+- **The window's top bar offers it at once,** as the DAQS Uploader does: once an update is kept, the page in the
+  window, the console or the bundled page, draws 업데이트 있음 before the window's controls, its tooltip
+  `<version> 버전을 설치하고 앱을 다시 시작합니다.` It reads the `update` command every few seconds, which answers the
+  version kept, or null while nothing is kept and in a build that leaves its updates to the system. Pressed, it turns
+  to 업데이트하는 중 and calls `install_update`: the app answers, stops what it runs, the built-in agent or the set,
+  installs the update and starts again on it with its window shown, whatever the window was at the press. With nothing
+  kept the command refuses with 설치할 업데이트가 없습니다., and the button shows what the app keeps again.
+- **Left unpressed, it is installed at a quiet moment:** when the person quits the app, or once the app has stood idle at two looks a
   minute apart, which for the remote controller is no window shown, no pairing open and nothing the built-in agent
   carries (no command, transfer or stream through the hub), and for the all-in-one no window shown and nothing it is
   installing. Only then is what the app runs stopped, the built-in agent or the set, before the installer starts.
 - **Windows installs it in Tauri's quiet mode,** the NSIS installer run with `/S`, which shows nothing; installed
-  at an idle moment the installer starts the app again on the new version, and installed at a quit it does not.
+  at an idle moment or at the person's press the installer starts the app again on the new version, and installed at
+  a quit it does not.
 - **A Linux AppImage replaces itself in place,** the new file written over the running one, which the updater keeps
   aside and puts back if the write fails, and the app then starts itself again on it, or ends where it was quitting.
 - **A deb package is left to the system.** An app installed from the deb installs nothing itself, since replacing a
@@ -691,8 +704,10 @@ next time they look, and the tray says so.
   with their package manager or from the download page. An app whose build names no installer format of its own,
   one run from a build folder among them, does the same.
 - **It comes back as it was.** Before it installs, the app writes what it is doing beside the kept update: the version
-  it replaces, the version it installs, and that its window was hidden; started again on the new version, the app
-  reads it, opens no window, as it would started in the tray, and its tray's menu opens with a line that cannot be
+  it replaces, the version it installs, and whether its window was hidden or the person pressed the update; started
+  again on the new version, the app reads it and opens no window after a quiet install, as it would started in the
+  tray, or opens its window after a press, and in either case it takes no link its first start's arguments carried
+  again, and its tray's menu opens with a line that cannot be
   pressed, 「업데이트됨 · v<version>」, in the system's language among the four the app speaks: Korean, English
   (`Updated · v<version>`), Japanese (`アップデート済み · v<version>`) and Simplified Chinese
   (`已更新 · v<version>`), English for any other. The line stands until the app quits.

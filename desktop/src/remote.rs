@@ -27,7 +27,7 @@ use crate::pairing::{Console, Pc};
 use crate::settings::{Change, Key, SettingsFile, SettingsView, Switch, Switches};
 use crate::sign_in::{Alignment, Registration};
 use crate::status::{AgentState, Status, View};
-use crate::updates::{Moment, Updates};
+use crate::updates::{Moment, UpdateView, Updates};
 use crate::vault::Vault;
 use crate::{
   awake, bridge, controller, download, link, navigation, pause, server, session, sign_in, updates, vault,
@@ -215,6 +215,21 @@ async fn switch_agent(app: AppHandle) -> Result<(), ()> {
     change(&app, Switch::UseInstalledAgent, false)
   });
   Ok(())
+}
+
+/// The update the window's top bar offers, none where nothing is kept or the build checks for none
+/// (docs/desktop.md, 「Updating quietly」).
+#[tauri::command]
+fn update(shared: State<'_, Shared>) -> UpdateView {
+  shared.updates.as_ref().map(|updates| updates.view()).unwrap_or_default()
+}
+
+/// Install the update the top bar offers now, the built-in agent stopped first, and start again on it with the
+/// window shown; it answers before the app ends.
+#[tauri::command]
+fn install_update(app: AppHandle, shared: State<'_, Shared>) -> Result<(), String> {
+  let updates = shared.updates.as_ref().ok_or(updates::NOTHING_KEPT)?;
+  updates.install_now(&app, |app| async move { stop_agent(&app).await })
 }
 
 /// The settings as the console draws them, and who draws the window's controls; the bridge's read.
@@ -779,9 +794,11 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
     .unwrap_or_default();
 
   // With no server named the window always opens, since only the person can name one; started again by a quiet
-  // update, the app opens none, as its window was hidden when it was replaced.
-  let visible =
-    console.is_none() || (!started.hidden && sign_in::opens_window(std::env::args(), &switches));
+  // update, the app opens none, as its window was hidden when it was replaced, and by an update the person pressed,
+  // it opens it.
+  let visible = console.is_none()
+    || started.shown
+    || (!started.hidden && sign_in::opens_window(std::env::args(), &switches));
   main_window(app, base.as_ref(), &log, visible)?;
   // The console's pages get the bridge alone, scoped to the address the app opens, and no page any
   // while it names none (docs/desktop.md, 「The window and what the console may call」).
@@ -927,14 +944,14 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
     asking: AtomicBool::new(false),
     config_dir,
   });
-  links(app, started.hidden);
+  links(app, started.restarted());
   Ok(())
 }
 
 /// Take the app's links (docs/desktop.md, 「Opening from a link」): those a running app is handed, and the one it was
-/// started with, unless a quiet update started it again with its first start's arguments. An AppImage, which no
+/// started with, unless an update started it again with its first start's arguments. An AppImage, which no
 /// installer registers, and a development build register the scheme themselves.
-fn links(app: &App, updated_quietly: bool) {
+fn links(app: &App, restarted_by_update: bool) {
   let deep_link = app.deep_link();
   let handle = app.handle().clone();
   deep_link.on_open_url(move |event| {
@@ -943,7 +960,7 @@ fn links(app: &App, updated_quietly: bool) {
     }
   });
   let started_with = deep_link.get_current().ok().flatten().unwrap_or_default();
-  if !updated_quietly {
+  if !restarted_by_update {
     for url in started_with {
       tauri::async_runtime::spawn(open_link(app.handle().clone(), url.to_string()));
     }
@@ -987,7 +1004,9 @@ pub fn main() {
       set_console,
       reconnect,
       desktop_pairing,
-      desktop_session
+      desktop_session,
+      update,
+      install_update
     ])
     .setup(move |app| setup(app, updates))
     .build(context)

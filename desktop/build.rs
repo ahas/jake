@@ -16,6 +16,8 @@ fn main() {
         "aio_inputs_done",
         "settings",
         "change_setting",
+        "update",
+        "install_update",
       ],
       "./capabilities/all-in-one/*.json",
     )
@@ -33,6 +35,8 @@ fn main() {
         "reconnect",
         "desktop_pairing",
         "desktop_session",
+        "update",
+        "install_update",
       ],
       "./capabilities/*.json",
     )

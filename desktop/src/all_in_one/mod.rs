@@ -32,7 +32,7 @@ use crate::download;
 use crate::navigation::{self, Navigation};
 use crate::settings::{Change, Key, SettingsFile, SettingsView, Switch};
 use crate::sign_in::{self, Alignment, Registration};
-use crate::updates::{self, Moment, Updates};
+use crate::updates::{self, Moment, UpdateView, Updates};
 
 use self::flow::{Chat, Event, Flow, Manager, Screen, Work};
 use self::host::{As, Host, run};
@@ -151,6 +151,23 @@ async fn aio_input(shared: State<'_, Arc<Shared>>, input: String, value: String)
 #[tauri::command]
 fn aio_inputs_done(shared: State<'_, Arc<Shared>>) {
   let _ = shared.events.send(Event::InputsKept);
+}
+
+/// The update the window's top bar offers, as the remote controller answers it.
+#[tauri::command]
+fn update(shared: State<'_, Arc<Shared>>) -> UpdateView {
+  shared.updates.as_ref().map(|updates| updates.view()).unwrap_or_default()
+}
+
+/// Install the update the top bar offers now, the set stopped first, and start again on it with the window shown;
+/// it answers before the app ends.
+#[tauri::command]
+fn install_update(app: AppHandle, shared: State<'_, Arc<Shared>>) -> Result<(), String> {
+  let updates = shared.updates.as_ref().ok_or(updates::NOTHING_KEPT)?;
+  updates.install_now(&app, |app| async move {
+    let shared = app.state::<Arc<Shared>>().inner().clone();
+    stop_set(&shared).await;
+  })
 }
 
 /// The settings as the console draws them; the bridge's read, as the remote controller answers it.
@@ -538,6 +555,8 @@ fn console_bridge(console: &Url) -> CapabilityBuilder {
   [
     "allow-settings",
     "allow-change-setting",
+    "allow-update",
+    "allow-install-update",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-internal-toggle-maximize",
@@ -782,8 +801,9 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
     .as_ref()
     .map(|(updates, _)| updates.started(&app.package_info().version.to_string()))
     .unwrap_or_default();
-  let visible =
-    kept.console.is_none() || (!started.hidden && sign_in::opens_window(std::env::args(), &switches));
+  let visible = kept.console.is_none()
+    || started.shown
+    || (!started.hidden && sign_in::opens_window(std::env::args(), &switches));
   let autostart = tray(app, switches.on(Switch::StartAtSignIn), started.updated.as_deref())?;
   let feeds = match updates {
     Some((updates, Ok(feeds))) => Some((updates, feeds)),
@@ -850,7 +870,9 @@ pub fn main() {
       aio_input,
       aio_inputs_done,
       settings,
-      change_setting
+      change_setting,
+      update,
+      install_update
     ])
     .setup(move |app| setup(app, updates))
     .build(context)

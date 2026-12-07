@@ -35,7 +35,8 @@ the canonical statement of the all-in-one; the `desktop` crate built with its `a
   packages share no file.
 - **What they share** stands in the crate once: the settings file and its switches, where the window may
   navigate, starting at sign-in and the update channel. Each builds its own frameless window, tray and console
-  bridge from them, the all-in-one's bridge giving the console the same window commands and settings' read.
+  bridge from them, the all-in-one's bridge giving the console the same window commands, the settings' read and
+  the update's read and install.
 - **What each has of its own:** the remote controller's agent, pairing, credential store, server page and `bmo`
   link (docs/desktop.md, 「Opening from a link」), whose scheme the all-in-one's configuration leaves unregistered, are
   built only without the feature; the all-in-one's first run, its runner of the installer, the set's manager and
@@ -175,7 +176,9 @@ flowchart TD
   server for its product `bmo-all-in-one` instead. Each release carries both apps' installers, built from one commit
   at one version (docs/desktop.md, 「Releases」), and the release read names the all-in-one's under `allInOne`.
 - **Its quiet moment is a quit, or no window shown while it installs nothing;** the set is stopped before the
-  installer starts, and the app started again on the new version starts the set again.
+  installer starts, and the app started again on the new version starts the set again. As in the remote controller,
+  the window's top bar offers an update as soon as it is kept, and pressing it stops the set and installs it at once
+  (docs/desktop.md, 「Updating quietly」).
 - **The set's repositories update through the testbed's deployment,** as every install's do: each repository's
   later commits on GitHub go live by `bmo-testbed deploy` in its checkout. The app does not deploy; the set's own
   supervisor agent puts newer commits live, as on a server.

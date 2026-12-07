@@ -12,8 +12,9 @@
   "desktop/src/remote.rs": 15,
   "desktop/src/server.rs": 7,
   "desktop/src/status.rs": 41,
-  "desktop/src/updates.rs": 6,
+  "desktop/src/updates.rs": 7,
   "desktop/ui/all-in-one/page.js": 21,
   "desktop/ui/page.js": 4,
+  "desktop/ui/update.js": 3,
   "test/agent-contract.test.ts": 2
 }

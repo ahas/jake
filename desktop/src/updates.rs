@@ -1,4 +1,5 @@
-// Quiet updates: checked and downloaded in the background, installed at a quiet moment, the app started again as it was.
+// Quiet updates: checked and downloaded in the background, offered in the window's top bar once kept, installed when
+// the person presses it or at a quiet moment, the app started again as it was.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,8 @@ const UPDATE_EVERY: Duration = Duration::from_secs(5 * 60);
 const UPDATE_AT_MOST: Duration = Duration::from_secs(6 * 60 * 60);
 /// How far apart the two looks are that find the app idle.
 const IDLE_LOOK: Duration = Duration::from_secs(60);
+/// The refusal of an install the person asked for while nothing is kept, in the window's words.
+pub const NOTHING_KEPT: &str = "설치할 업데이트가 없습니다.";
 /// The record a quiet install leaves for the app it starts.
 const RECORD_FILE: &str = "installing.json";
 
@@ -54,6 +57,24 @@ pub enum Moment {
   Quit,
   /// The app stands idle: the update is installed and the app starts again on it, its window hidden.
   Idle,
+  /// The person pressed the window's update: the update is installed and the app starts again on it, its window
+  /// shown.
+  Asked,
+}
+
+impl Moment {
+  /// Whether the app starts itself again once the update is installed.
+  fn restarts(self) -> bool {
+    self != Self::Quit
+  }
+}
+
+/// The update the window's top bar offers (docs/desktop.md, 「Updating quietly」): the version kept and ready to
+/// install, none while nothing is kept or the build leaves its updates to the system.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateView {
+  pub version: Option<String>,
 }
 
 /// What an install leaves for the app it starts.
@@ -64,6 +85,9 @@ struct Record {
   to: String,
   /// Whether the app starts itself again, at an idle moment, with its window hidden.
   restart: bool,
+  /// Whether the person asked for the install, so the app starts again with its window shown.
+  #[serde(default)]
+  asked: bool,
 }
 
 /// What the record of an install says to the app as it starts.
@@ -73,6 +97,15 @@ pub struct Started {
   pub updated: Option<String>,
   /// Whether the app was started again by an install, and so opens no window.
   pub hidden: bool,
+  /// Whether the app was started again by an install the person asked for, and so opens its window.
+  pub shown: bool,
+}
+
+impl Started {
+  /// Whether an install started the app again, with the arguments of its first start.
+  pub fn restarted(&self) -> bool {
+    self.hidden || self.shown
+  }
 }
 
 /// An update downloaded and checked, waiting for its moment.
@@ -86,7 +119,8 @@ pub struct Updates {
   dir: PathBuf,
   log: Log,
   kept: Mutex<Option<Kept>>,
-  keeping: watch::Sender<bool>,
+  /// The version kept, none while nothing is.
+  keeping: watch::Sender<Option<String>>,
   installing: AtomicBool,
 }
 
@@ -148,7 +182,7 @@ impl Updates {
       dir,
       log,
       kept: Mutex::new(None),
-      keeping: watch::Sender::new(false),
+      keeping: watch::Sender::new(None),
       installing: AtomicBool::new(false),
     })
   }
@@ -172,6 +206,7 @@ impl Updates {
       Started {
         updated: Some(record.to),
         hidden: record.restart,
+        shown: record.asked,
       }
     } else {
       self
@@ -180,7 +215,15 @@ impl Updates {
       Started {
         updated: None,
         hidden: record.restart,
+        shown: record.asked,
       }
+    }
+  }
+
+  /// What the window's top bar offers: the version kept for its moment, if any.
+  pub fn view(&self) -> UpdateView {
+    UpdateView {
+      version: self.keeping.borrow().clone(),
     }
   }
 
@@ -229,6 +272,7 @@ impl Updates {
       return false;
     }
     self.log.info("update-kept", json!({ "version": update.version }));
+    let version = update.version.clone();
     let before = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).replace(Kept {
       update,
       file: file.clone(),
@@ -238,7 +282,7 @@ impl Updates {
     {
       let _ = std::fs::remove_file(before.file);
     }
-    self.keeping.send_replace(true);
+    self.keeping.send_replace(Some(version));
     true
   }
 
@@ -247,13 +291,13 @@ impl Updates {
     if let Some(kept) = self.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
       let _ = std::fs::remove_file(kept.file);
     }
-    self.keeping.send_replace(false);
+    self.keeping.send_replace(None);
   }
 
   /// Install the kept update at `moment`: its bytes checked again, the record written, `stop` awaited, which stops
-  /// what the app runs, then the installer. At an idle moment the app starts again, on the new version or, where
-  /// the install did not start, on the one it ran; at a quit this returns and the caller ends the app. With nothing
-  /// kept, or the kept bytes no longer verifying, nothing is stopped and this returns.
+  /// what the app runs, then the installer. At an idle moment and when the person asked, the app starts again, on
+  /// the new version or, where the install did not start, on the one it ran; at a quit this returns and the caller
+  /// ends the app. With nothing kept, or the kept bytes no longer verifying, nothing is stopped and this returns.
   pub async fn install<F: Future<Output = ()>>(
     &self,
     app: &AppHandle,
@@ -289,6 +333,7 @@ impl Updates {
       from: app.package_info().version.to_string(),
       to: update.version.clone(),
       restart: moment == Moment::Idle,
+      asked: moment == Moment::Asked,
     };
     let written = serde_json::to_vec(&record)
       .map_err(std::io::Error::other)
@@ -303,7 +348,7 @@ impl Updates {
     stop().await;
     // Windows's installer ends this process once it has started, and starts the app again where it is asked to.
     let version = update.version.clone();
-    let installed = update.restart_after_install(moment == Moment::Idle).install(&bytes);
+    let installed = update.restart_after_install(moment.restarts()).install(&bytes);
     self.drop_kept();
     if let Err(error) = installed {
       self
@@ -311,9 +356,27 @@ impl Updates {
         .warn("update-not-installed", json!({ "version": version, "error": error.to_string() }));
       let _ = std::fs::remove_file(self.record_path());
     }
-    if moment == Moment::Idle {
+    if moment.restarts() {
       app.restart();
     }
+  }
+
+  /// Install the kept update now, as the person asked from the window's top bar, `stop` stopping what the app runs;
+  /// the app starts again on it with its window shown. Refused, with the person's words, where nothing is kept.
+  pub fn install_now<F: Future<Output = ()> + Send + 'static>(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    stop: impl FnOnce(AppHandle) -> F + Send + 'static,
+  ) -> Result<(), String> {
+    if self.kept_version().is_none() {
+      return Err(NOTHING_KEPT.to_owned());
+    }
+    let (updates, app) = (self.clone(), app.clone());
+    tauri::async_runtime::spawn(async move {
+      let stopping = app.clone();
+      updates.install(&app, Moment::Asked, || stop(stopping)).await;
+    });
+    Ok(())
   }
 }
 
@@ -398,7 +461,7 @@ pub async fn install_when_idle<F: Future<Output = ()>>(
   let mut keeping = updates.keeping.subscribe();
   let mut quiet_before = false;
   loop {
-    if keeping.wait_for(|keeping| *keeping).await.is_err() {
+    if keeping.wait_for(Option::is_some).await.is_err() {
       return;
     }
     tokio::time::sleep(IDLE_LOOK).await;
@@ -493,6 +556,7 @@ mod tests {
         from: "1.0.0".into(),
         to: "1.1.0".into(),
         restart: true,
+        asked: false,
       },
     );
 
@@ -501,7 +565,8 @@ mod tests {
       started,
       Started {
         updated: Some("1.1.0".into()),
-        hidden: true
+        hidden: true,
+        shown: false
       }
     );
     assert!(!dir.join(RECORD_FILE).exists(), "the record is read once");
@@ -518,13 +583,15 @@ mod tests {
         from: "1.0.0".into(),
         to: "1.1.0".into(),
         restart: true,
+        asked: false,
       },
     );
     assert_eq!(
       updates_in(&dir).started("1.0.0"),
       Started {
         updated: None,
-        hidden: true
+        hidden: true,
+        shown: false
       }
     );
 
@@ -534,18 +601,71 @@ mod tests {
         from: "1.0.0".into(),
         to: "1.1.0".into(),
         restart: false,
+        asked: false,
       },
     );
     assert_eq!(
       updates_in(&dir).started("1.1.0"),
       Started {
         updated: Some("1.1.0".into()),
-        hidden: false
+        hidden: false,
+        shown: false
       }
     );
 
     std::fs::write(dir.join(RECORD_FILE), "not json").unwrap();
     assert_eq!(updates_in(&dir).started("1.1.0"), Started::default());
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn an_install_the_person_asked_for_starts_the_app_again_shown() {
+    let dir = scratch("asked");
+    record(
+      &dir,
+      &Record {
+        from: "1.0.0".into(),
+        to: "1.1.0".into(),
+        restart: false,
+        asked: true,
+      },
+    );
+    let started = updates_in(&dir).started("1.1.0");
+    assert_eq!(
+      started,
+      Started {
+        updated: Some("1.1.0".into()),
+        hidden: false,
+        shown: true
+      }
+    );
+    assert!(started.restarted());
+
+    // A record an earlier version wrote names no ask.
+    std::fs::write(dir.join(RECORD_FILE), r#"{"from":"1.0.0","to":"1.1.0","restart":true}"#).unwrap();
+    let started = updates_in(&dir).started("1.1.0");
+    assert!(started.hidden && !started.shown && started.restarted());
+    assert!(!Started::default().restarted());
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[test]
+  fn only_a_quit_leaves_the_app_ended() {
+    assert!(!Moment::Quit.restarts());
+    assert!(Moment::Idle.restarts());
+    assert!(Moment::Asked.restarts());
+  }
+
+  #[test]
+  fn the_top_bar_offers_nothing_until_an_update_is_kept() {
+    let dir = scratch("view");
+    let updates = updates_in(&dir);
+    assert_eq!(updates.view(), UpdateView::default());
+    assert_eq!(serde_json::to_value(updates.view()).unwrap(), json!({ "version": null }));
+    updates.keeping.send_replace(Some("1.1.0".into()));
+    assert_eq!(serde_json::to_value(updates.view()).unwrap(), json!({ "version": "1.1.0" }));
+    updates.drop_kept();
+    assert_eq!(updates.view().version, None);
     let _ = std::fs::remove_dir_all(dir);
   }
 }

@@ -103,6 +103,20 @@ main {
   text-overflow: ellipsis;
 }
 
+/* The update the app keeps, offered at the bar's right end before the controls; pressed, it installs now. */
+.frame .update {
+  flex: none;
+  height: 28px;
+  margin-inline-end: 8px;
+  padding: 0 12px;
+  font-size: 14px;
+}
+
+.frame.inset .update,
+.frame:has(.controls[hidden]) .update {
+  margin-inline-end: 12px;
+}
+
 .controls {
   display: flex;
   align-self: stretch;
