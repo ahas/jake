@@ -27,7 +27,9 @@ use crate::sign_in::{Alignment, Registration};
 use crate::status::{AgentState, Status, View};
 use crate::updates::{Moment, Updates};
 use crate::vault::Vault;
-use crate::{awake, bridge, controller, link, navigation, pause, server, session, sign_in, updates, vault};
+use crate::{
+  awake, bridge, controller, download, link, navigation, pause, server, session, sign_in, updates, vault,
+};
 
 const MAIN_WINDOW: &str = "main";
 const TRAY: &str = "tray";
@@ -584,6 +586,7 @@ fn frameless<'a>(builder: WebviewWindowBuilder<'a, Wry, App>) -> WebviewWindowBu
 
 fn main_window(app: &App, console: Option<&Url>, log: &Log, visible: bool) -> tauri::Result<()> {
   let console = console.cloned();
+  let downloading = (console.clone(), log.clone());
   let (navigating, opening) =
     ((console.clone(), log.clone()), (console, log.clone(), app.handle().clone()));
   let window = frameless(WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into())))
@@ -593,6 +596,11 @@ fn main_window(app: &App, console: Option<&Url>, log: &Log, visible: bool) -> ta
     .visible(visible)
     // Files dropped on the window reach the console's own drop events (docs/desktop.md, 「Dropping files」).
     .disable_drag_drop_handler()
+    // A file the console hands over lands in the Downloads folder and is shown there (docs/desktop.md, 「Downloads」).
+    .on_download(move |webview, event| {
+      let (console, log) = &downloading;
+      download::handle(&webview, event, console.as_ref(), Some(log))
+    })
     .on_navigation(move |url| {
       let (console, log) = &navigating;
       match navigation::decide(url, console.as_ref()) {

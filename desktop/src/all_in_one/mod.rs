@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, watch};
 use url::Url;
 
 use crate::channel::{Channel, Feeds};
+use crate::download;
 use crate::navigation::{self, Navigation};
 use crate::settings::{Change, Key, SettingsFile, SettingsView, Switch};
 use crate::sign_in::{self, Alignment, Registration};
@@ -633,8 +634,10 @@ fn main_window(app: &App, visible: bool) -> tauri::Result<()> {
       .console
       .and_then(|console| Url::parse(&console).ok())
   };
-  let (navigating, opening) = (handle.clone(), handle);
+  let (downloading, navigating, opening) = (handle.clone(), handle.clone(), handle);
   let window = builder
+    // A file the console hands over lands in the Downloads folder and is shown there (docs/desktop.md, 「Downloads」).
+    .on_download(move |webview, event| download::handle(&webview, event, console(&downloading).as_ref(), None))
     .on_navigation(move |url| match navigation::decide(url, console(&navigating).as_ref()) {
       Navigation::Stay => true,
       Navigation::Browser => {

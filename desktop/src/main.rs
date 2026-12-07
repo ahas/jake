@@ -14,6 +14,7 @@ pub const VERSION: &str = match option_env!("BMO_VERSION") {
 };
 
 mod channel;
+mod download;
 mod navigation;
 mod settings;
 mod sign_in;

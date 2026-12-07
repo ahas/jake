@@ -519,6 +519,17 @@ processes and its network stay as they were.
   the drop for its native file event and keeps it from the page; the app listens to no such event, so
   the console's HTML5 drop events receive the files, and a file dropped on a room is attached there.
 
+## Downloads
+
+- **A file the console hands over lands in the person's Downloads folder and is shown there.** Both windows
+  take the webview's downloads through Tauri's download hook: a download from one of the console's own pages,
+  as the window's navigation keeps to them, goes to the path the webview suggests, or the Downloads folder
+  under the suggested name, and once it lands its folder opens with the file selected. A download from
+  anywhere else is refused.
+- **A download that fails is said** in a native message box, 「파일을 내려받지 못했습니다.」.
+- **The remote controller writes each step to its log:** started, finished with the path, failed, refused,
+  and a folder that could not be opened.
+
 ## The window and what the console may call
 
 - **Navigation stays under the console's address.** The main window goes only to pages of the
