@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 base64 = "0.22"
 dotenvy = "0.15"
+form_urlencoded = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 humantime = "2"
 jake-protocol = { path = "../protocol" }

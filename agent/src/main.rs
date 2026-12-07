@@ -243,16 +243,20 @@ async fn run_leave(start: Start) -> ExitCode {
 }
 
 /// Print this machine's fingerprint and which attached agent the hub says holds it, one `name=value` line each:
-/// `machine`, then `hub` as `answered` or `unanswered` with why, then `held-by` where an agent holds it.
+/// `machine`, then `hub` as `answered` or `unanswered` with why, then `held-by` where an agent holds it, and
+/// `name-held-by=built-in` where a desktop app's built-in agent is attached under this agent's name.
 async fn run_machine_check(start: Start) -> ExitCode {
   let machine = start.machine();
   let agent = Agent::new(start.config, VERSION.to_owned(), start.log).machine(machine.clone());
   println!("machine={}", machine.unwrap_or_default());
-  match agent.machine_held_by().await {
-    Ok(holder) => {
+  match agent.machine_check().await {
+    Ok(answer) => {
       println!("hub=answered");
-      if let Some(holder) = holder {
+      if let Some(holder) = answer.held_by {
         println!("held-by={holder}");
+      }
+      if answer.name_built_in {
+        println!("name-held-by=built-in");
       }
     }
     Err(reason) => println!("hub=unanswered {reason}"),

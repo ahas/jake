@@ -443,7 +443,7 @@ describe("many agents", () => {
     const vacant = await ask(SECRET);
     expect(vacant.status).toBe(200);
     expect(vacant.headers.get("x-jake-machine-held-by")).toBeNull();
-    expect(await vacant.json()).toEqual({ heldBy: null });
+    expect(await vacant.json()).toEqual({ heldBy: null, nameBuiltIn: false });
 
     // The hello is sent as JSON of its own, since it carries the machine the console's frames do not.
     const sayHello = async (name: string, machine?: string): Promise<FakeAgent> => {
@@ -465,9 +465,25 @@ describe("many agents", () => {
 
     const held = await ask(SECRET);
     expect(held.headers.get("x-jake-machine-held-by")).toBe("jake-wsl");
-    expect(await held.json()).toEqual({ heldBy: "jake-wsl" });
+    expect(await held.json()).toEqual({ heldBy: "jake-wsl", nameBuiltIn: false });
+
+    // An install also names the name it takes, and is told where a desktop app's built-in agent holds it.
+    const desk = new FakeAgent(hub.agentPort, SECRET);
+    agents.push(desk);
+    expect(await desk.outcome()).toBe("open");
+    desk.ws.send(JSON.stringify({ type: "hello", v: V, agent: "desk", agentVersion: "desktop-1.0.0", capabilities: [], machine: "m-1" }));
+    await desk.waitFor((f) => f.type === "welcome");
+    const askName = (name: string) =>
+      fetch(`http://127.0.0.1:${hub.agentPort}/?machine=m-1&name=${name}`, { headers: { Authorization: `Bearer ${SECRET}` } });
+    const built = await askName("desk");
+    expect(built.headers.get("x-jake-name-built-in")).toBe("yes");
+    expect(await built.json()).toEqual({ heldBy: "jake-wsl", nameBuiltIn: true });
+    const installed = await askName("jake-wsl");
+    expect(installed.headers.get("x-jake-name-built-in")).toBeNull();
+    expect(await installed.json()).toEqual({ heldBy: "jake-wsl", nameBuiltIn: false });
     const status = await (await control(hub, "/status")).json();
     expect(status.agents.map((a: { name: string; machine: string | null }) => [a.name, a.machine])).toEqual([
+      ["desk", "m-1"],
       ["jake-wsl", "m-1"],
       ["u4", null],
     ]);

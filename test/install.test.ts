@@ -446,10 +446,12 @@ function wslMachine(
   return { ...at, localAppData, tasks, powershell: "none" };
 }
 
+// `stdin`, where given, is what the installer reads on standard input, as `curl … | bash` hands it the script.
 async function runOnWsl(
   at: ReturnType<typeof wslMachine>,
   script: string[],
   refuse = "",
+  stdin?: string,
 ): Promise<{ code: number; output: string }> {
   mkdirSync(join(at.home, "windows", "users"), { recursive: true });
   const proc = Bun.spawn(["bash", ...script], {
@@ -466,7 +468,7 @@ async function runOnWsl(
       JAKE_TEST_REFUSE: refuse,
       JAKE_WINDOWS_USERS: join(at.home, "windows", "users"),
     },
-    stdin: "ignore",
+    stdin: stdin === undefined ? "ignore" : new Blob([stdin]),
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -628,6 +630,17 @@ describe("install.sh: one Jake per machine", () => {
     expect(readFileSync(at.bin, "utf8")).toBe("new reaches");
   });
 
+  test("a name the desktop app's built-in agent is connected under refuses the install, saying so in one line", async () => {
+    const at = wslMachine(false);
+    writeFileSync(join(at.folder, "jake"), "#!/bin/sh\n# reaches\necho hub=answered\necho name-held-by=built-in\n");
+    const { code, output } = await install(at);
+    expect(code).not.toBe(0);
+    expect(output).toContain("jake install failed: the BMO desktop app's built-in agent is connected to the hub as n2");
+    expect(output).toContain("--agent-name");
+    expect(readFileSync(at.bin, "utf8")).toBe("old reaches");
+    expect(unitStopped(at)).toBe(false);
+  });
+
   test("a listen port another program holds refuses the install, naming the port", async () => {
     const at = wslMachine(false);
     const env = join(at.home, ".local", "share", "jake", "agent.env");
@@ -640,6 +653,39 @@ describe("install.sh: one Jake per machine", () => {
     const { code, output } = await install(at);
     expect(code).not.toBe(0);
     expect(output).toContain("port 4100 is already held on this machine by node");
+    expect(unitStopped(at)).toBe(false);
+  });
+});
+
+describe("install.sh read from standard input", () => {
+  // The script as `curl … | bash` runs it, from standard input, with its download address the build folder, and a
+  // Windows PowerShell that reads all of its standard input and finds every listen port free, as one reached
+  // through interop may.
+  function piped(at: ReturnType<typeof wslMachine>): string {
+    const env = join(at.home, ".local", "share", "jake", "agent.env");
+    writeFileSync(env, `${readFileSync(env, "utf8")}JAKE_LISTEN_PORTS=13123,47203\n`);
+    writeFileSync(join(at.stubs, "ss"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const powershell = join(at.stubs, "powershell.exe");
+    writeFileSync(powershell, "#!/bin/sh\ncat > /dev/null\necho free\n", { mode: 0o755 });
+    at.powershell = powershell;
+    return readFileSync(join(at.folder, "install.sh"), "utf8").replace("@JAKE_AGENT_DOWNLOAD_URL@", `file://${at.folder}`);
+  }
+
+  test("goes on past the listen port check to the end, though a program it starts reads standard input", async () => {
+    const at = wslMachine(false);
+    const { code, output } = await runOnWsl(at, ["-s", "--", "--non-interactive"], "", piped(at));
+    expect(output).toContain("checking that nothing else listens on 13123,47203");
+    expect(output).toContain("To remove it later");
+    expect(code).toBe(0);
+    expect(readFileSync(at.bin, "utf8")).toBe("new reaches");
+  });
+
+  test("an install that stops on a failure nothing explained names the step it stopped in, in one line", async () => {
+    const at = wslMachine(false);
+    writeFileSync(join(at.stubs, "chmod"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const { code, output } = await runOnWsl(at, ["-s", "--", "--non-interactive"], "", piped(at));
+    expect(code).not.toBe(0);
+    expect(output).toContain("jake install failed: it stopped while installing to");
     expect(unitStopped(at)).toBe(false);
   });
 });

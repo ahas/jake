@@ -6,8 +6,8 @@ use std::time::Duration;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
 use jake_protocol::{
-  Frame, MACHINE_HELD_BY_HEADER, NAME_HELD_REASON, RELEASE_CAPABILITY, SUPERSEDED_REASON, decode_frame,
-  machine_holder,
+  Frame, MACHINE_HELD_BY_HEADER, NAME_BUILT_IN_HEADER, NAME_HELD_REASON, RELEASE_CAPABILITY,
+  SUPERSEDED_REASON, decode_frame, machine_holder,
 };
 use serde_json::{Number, json};
 use tokio::net::TcpStream;
@@ -286,24 +286,28 @@ impl Agent {
     backoff(self.config.redial_base, self.config.redial_cap, attempt, rand::random::<f64>())
   }
 
-  /// Ask the hub which attached agent holds this agent's machine, before an install puts a second agent on it
-  /// (docs/architecture.md, 「Many agents, one hub」): a request to the agent address carrying the credential and the
-  /// machine's fingerprint, which the hub answers in place of an upgrade. None where no agent holds it.
-  pub async fn machine_held_by(&self) -> Result<Option<String>, String> {
+  /// Ask the hub which attached agent holds this agent's machine, and whether a desktop app's built-in agent is
+  /// attached under this agent's name, before an install puts a second agent on it (docs/architecture.md, 「Many
+  /// agents, one hub」): a request to the agent address carrying the credential, the machine's fingerprint and the
+  /// name, which the hub answers in place of an upgrade.
+  pub async fn machine_check(&self) -> Result<MachineAnswer, String> {
     let machine = self.machine.as_deref().ok_or("this machine's fingerprint could not be read")?;
-    let address = machine_query(&self.config.hub_url, machine)?;
+    let address = machine_query(&self.config.hub_url, machine, &self.config.agent_name)?;
     let mut request = address.as_str().into_client_request().map_err(|error| error.to_string())?;
     let credential = HeaderValue::from_str(&format!("Bearer {}", self.config.secret))
       .map_err(|_| "the shared secret cannot be sent as a header".to_owned())?;
     request.headers_mut().insert(AUTHORIZATION, credential);
     match timeout(DIAL_TIMEOUT, tokio_tungstenite::connect_async_with_config(request, None, true)).await {
-      Ok(Err(WsError::Http(response))) if response.status() == 200 => Ok(
-        response
-          .headers()
-          .get(MACHINE_HELD_BY_HEADER)
-          .and_then(|holder| holder.to_str().ok())
-          .map(str::to_owned),
-      ),
+      Ok(Err(WsError::Http(response))) if response.status() == 200 => {
+        let headers = response.headers();
+        Ok(MachineAnswer {
+          held_by: headers
+            .get(MACHINE_HELD_BY_HEADER)
+            .and_then(|holder| holder.to_str().ok())
+            .map(str::to_owned),
+          name_built_in: headers.get(NAME_BUILT_IN_HEADER).is_some_and(|value| value.as_bytes() == b"yes"),
+        })
+      }
       Ok(Err(WsError::Http(response))) => Err(format!("the hub answered HTTP {}", response.status())),
       Ok(Err(error)) => Err(format!("the hub could not be reached: {error}")),
       Ok(Ok((mut socket, _))) => {
@@ -358,9 +362,9 @@ impl Agent {
   }
 }
 
-// The hub's address asking after `machine`: its own path, `/` where it names none, and its query with the machine's
-// added.
-fn machine_query(hub_url: &str, machine: &str) -> Result<String, String> {
+// The hub's address asking after `machine` and `name`: its own path, `/` where it names none, and its query with
+// the machine's and the name's added.
+fn machine_query(hub_url: &str, machine: &str, name: &str) -> Result<String, String> {
   let uri: Uri = hub_url.parse().map_err(|error| format!("{hub_url}: {error}"))?;
   let (scheme, authority) = match (uri.scheme_str(), uri.authority()) {
     (Some(scheme), Some(authority)) => (scheme, authority.as_str()),
@@ -368,7 +372,20 @@ fn machine_query(hub_url: &str, machine: &str) -> Result<String, String> {
   };
   let path = if uri.path().is_empty() { "/" } else { uri.path() };
   let query = uri.query().map_or(String::new(), |query| format!("{query}&"));
-  Ok(format!("{scheme}://{authority}{path}?{query}machine={machine}"))
+  let asked = form_urlencoded::Serializer::new(String::new())
+    .append_pair("machine", machine)
+    .append_pair("name", name)
+    .finish();
+  Ok(format!("{scheme}://{authority}{path}?{query}{asked}"))
+}
+
+/// The hub's answer to a machine query.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MachineAnswer {
+  /// The installed agent attached from this machine, where one is.
+  pub held_by: Option<String>,
+  /// Whether a desktop app's built-in agent is attached under the name asked after.
+  pub name_built_in: bool,
 }
 
 // The one task that writes to the socket, so no handler ever waits on the writer it would block.
@@ -672,16 +689,19 @@ mod tests {
 
   #[test]
   fn a_machine_query_keeps_the_hubs_path_and_query_and_names_a_path_where_it_has_none() {
-    assert_eq!(machine_query("ws://127.0.0.1:7000", "m1").unwrap(), "ws://127.0.0.1:7000/?machine=m1");
     assert_eq!(
-      machine_query("wss://hub.example/agent", "m1").unwrap(),
-      "wss://hub.example/agent?machine=m1"
+      machine_query("ws://127.0.0.1:7000", "m1", "n").unwrap(),
+      "ws://127.0.0.1:7000/?machine=m1&name=n"
     );
     assert_eq!(
-      machine_query("wss://hub.example/a?x=1", "m1").unwrap(),
-      "wss://hub.example/a?x=1&machine=m1"
+      machine_query("wss://hub.example/agent", "m1", "n").unwrap(),
+      "wss://hub.example/agent?machine=m1&name=n"
     );
-    assert!(machine_query("not a url", "m1").is_err());
+    assert_eq!(
+      machine_query("wss://hub.example/a?x=1", "m1", "a b&c").unwrap(),
+      "wss://hub.example/a?x=1&machine=m1&name=a+b%26c"
+    );
+    assert!(machine_query("not a url", "m1", "n").is_err());
   }
 
   #[tokio::test(start_paused = true)]

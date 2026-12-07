@@ -80,9 +80,11 @@ main-host. This document is the canonical statement of how the pieces fit; the c
   from an older agent or an uninstaller's leave notice, is not checked. The desktop app's built-in agent
   reads this reason too, and gives the machine up rather than redial.
 - **An install may ask whether its machine is held** before it puts a second agent on it. A request to
-  the agent address with an agent credential and the query `machine=<fingerprint>` is answered, in place
-  of an upgrade, 200 with `{"heldBy": <the attached holder's name, or null>}` and, where one holds it,
-  the header `X-Jake-Machine-Held-By` naming it. The agent's `--machine-check` asks it
+  the agent address with an agent credential and the query `machine=<fingerprint>`, and optionally
+  `name=<the agent name it installs>`, is answered, in place of an upgrade, 200 with
+  `{"heldBy": <the attached holder's name, or null>, "nameBuiltIn": <whether a desktop app's built-in agent
+  is attached under that name>}`, the header `X-Jake-Machine-Held-By` naming the holder where one holds it,
+  and `X-Jake-Name-Built-In: yes` where a built-in agent holds the name. The agent's `--machine-check` asks it
   (docs/install.md, 「One Jake per machine」).
 - Everything that belongs to a connection lives and dies with it: its liveness probe, its commands,
   its transfers and its streams. An agent that drops, is declared dead, or is superseded ends only what was

@@ -329,8 +329,9 @@ ss -ltnpH 2>/dev/null | while read -r state recv send local peer rest; do printf
 }
 
 # The hub's answer: the new executable, where it still stands in the payload, reads this machine's fingerprint and
-# asks which attached agent holds it, with the values being installed laid over its environment for that run alone.
-function Read-HubHolder {
+# asks which attached agent holds it and whether a desktop app's built-in agent is attached under the name being
+# installed, with the values being installed laid over its environment for that run alone.
+function Read-HubAnswer {
   $values = @{ JAKE_HUB_URL = $HubUrl; JAKE_SECRET = $Secret; JAKE_AGENT_NAME = $AgentName }
   $saved = @{}
   foreach ($key in $values.Keys) {
@@ -347,8 +348,10 @@ function Read-HubHolder {
   $unanswered = $check | Where-Object { $_.StartsWith('hub=unanswered ') } | Select-Object -First 1
   if ($unanswered) { Write-Warn2 "the hub could not say whether another Jake holds this machine: $($unanswered.Substring(15))" }
   $held = $check | Where-Object { $_.StartsWith('held-by=') } | Select-Object -First 1
-  if ($held) { return $held.Substring(8) }
-  return $null
+  return @{
+    Holder = if ($held) { $held.Substring(8) } else { $null }
+    NameBuiltIn = [bool]($check | Where-Object { $_ -eq 'name-held-by=built-in' })
+  }
 }
 
 $WslSide = $null
@@ -361,9 +364,13 @@ if (-not $Update) {
   }
   $desktopSettings = if ($env:APPDATA) { Join-Path $env:APPDATA 'io.ahas.jake.desktop\settings.json' } else { $null }
   if ($desktopSettings -and (Test-Path -LiteralPath $desktopSettings) -and ((Get-Content -Raw -LiteralPath $desktopSettings) -match '"consoleUrl"')) {
-    Write-Warn2 "the BMO desktop app is set up here ($desktopSettings); it keeps its own agent off beside an installed Jake it sees, and the hub names it below where its agent is attached"
+    Write-Warn2 "the BMO desktop app is set up here ($desktopSettings); its built-in agent runs beside an installed Jake under a name of its own"
   }
-  $holder = Read-HubHolder
+  $answer = Read-HubAnswer
+  if ($answer.NameBuiltIn) {
+    Stop-Install "the BMO desktop app's built-in agent is connected to the hub as $AgentName, and an installed agent under that name would push it off; run this install again with another -AgentName."
+  }
+  $holder = $answer.Holder
   # This install, attached under the name it had before, is the one being replaced in place.
   $ownName = Get-EnvValue $existingEnv 'JAKE_AGENT_NAME'
   if ($holder -and $holder -ne $AgentName -and $holder -ne $ownName -and -not ($others | Where-Object { $_.Name -eq $holder })) {
@@ -379,7 +386,7 @@ if (-not $Update) {
     }
     foreach ($other in $others) {
       if (-not $other.Distribution) {
-        Stop-Install "$($other.Name) holds this machine from where this install cannot reach it, a WSL distribution other than the default or the BMO desktop app: run its own uninstaller there (~/.local/share/jake/jake uninstall in that distribution), or quit the desktop app, then run this install again."
+        Stop-Install "$($other.Name) holds this machine from where this install cannot reach it, a WSL distribution other than the default: run its own uninstaller there (~/.local/share/jake/jake uninstall in that distribution), then run this install again."
       }
       Write-Step "removing $($other.Name) through its own uninstaller"
       # The name found there goes with it, so an install that has taken its place meanwhile is refused.

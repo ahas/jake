@@ -18,26 +18,31 @@ use tokio::sync::mpsc;
 use crate::control::json;
 use crate::core::Hub;
 use crate::link::{Link, Outbound};
-use crate::protocol::MACHINE_HELD_BY_HEADER;
+use crate::protocol::{MACHINE_HELD_BY_HEADER, NAME_BUILT_IN_HEADER};
 
 /// How long a socket the hub closed may wait for the agent's answering close before it is dropped.
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
-// The machine fingerprint a request asks after, from its query's `machine`, or none.
-fn asked_machine(uri: &Uri) -> Option<String> {
+// The value of `key` in a request's query, or none where it is missing or empty.
+fn asked(uri: &Uri, key: &str) -> Option<String> {
   form_urlencoded::parse(uri.query()?.as_bytes())
-    .find(|(key, _)| key == "machine")
+    .find(|(found, _)| found == key)
     .map(|(_, value)| value.into_owned())
-    .filter(|machine| !machine.is_empty())
+    .filter(|value| !value.is_empty())
 }
 
 // The answer to a machine query: which attached agent holds the machine, in the body and, where one does, in a
-// header, which a WebSocket client reads from a response it did not upgrade on.
-fn machine_answer(hub: &Hub, machine: &str) -> Response {
+// header, which a WebSocket client reads from a response it did not upgrade on; and, where the query names the
+// agent name the install takes, whether a desktop app's built-in agent is attached under it.
+fn machine_answer(hub: &Hub, machine: &str, name: Option<&str>) -> Response {
   let holder = hub.machine_held_by(machine);
-  let mut response = json(200, &serde_json::json!({ "heldBy": holder }));
+  let name_built_in = name.is_some_and(|name| hub.name_held_by_built_in(name));
+  let mut response = json(200, &serde_json::json!({ "heldBy": holder, "nameBuiltIn": name_built_in }));
   if let Some(value) = holder.and_then(|holder| HeaderValue::from_str(&holder).ok()) {
     response.headers_mut().insert(MACHINE_HELD_BY_HEADER, value);
+  }
+  if name_built_in {
+    response.headers_mut().insert(NAME_BUILT_IN_HEADER, HeaderValue::from_static("yes"));
   }
   response
 }
@@ -72,8 +77,8 @@ pub async fn entry(
     return json(401, &serde_json::json!({ "error": "unauthorized" }));
   };
   // A machine query is answered in place of an upgrade, whether or not the request asked for one.
-  if let Some(machine) = asked_machine(&uri) {
-    return machine_answer(&hub, &machine);
+  if let Some(machine) = asked(&uri, "machine") {
+    return machine_answer(&hub, &machine, asked(&uri, "name").as_deref());
   }
   let Ok(upgrade) = upgrade else {
     return json(426, &serde_json::json!({ "error": "expected a WebSocket upgrade" }));

@@ -35,6 +35,11 @@ The script fetches the binary for the machine's platform (`jake` on Linux, `jake
 same address), writes the config, registers the agent so it stays running, and starts it. What it needs is
 below.
 
+- **It runs to its end or says why it stopped.** `install.sh` is read whole before any of it runs, so a
+  program it starts, PowerShell through WSL's interop among them, never reads the rest of a piped script away,
+  and every such program is given no standard input. A stop always ends in one `jake install failed:` line:
+  the reason where the install knows it, else the step it stopped in and the exit code.
+
 ### Where the agent comes from
 
 - **The scripts in the repository name no address.** Every deployment of the hub writes its own download
@@ -80,20 +85,22 @@ Jake serving this machine, and refuses to add a second one.
   - **From WSL** (`install.sh`): a Windows install, an executable with an `agent.env` naming an agent in
     `AppData\Local\Programs\jake` of any account under `C:\Users`, read through `/mnt/c` with no Windows
     program started. The BMO desktop app set up on Windows, its `settings.json` naming a server, is said
-    as a note: its built-in agent's name is kept in Windows' credential store, which the install does
-    not read, and the hub's answer below names it where it is attached. Another WSL distribution's
+    as a note only: its built-in agent runs beside an installed one under a name of its own, and is not
+    another Jake to refuse (docs/desktop.md, 「One agent per name」). Another WSL distribution's
     install is seen through the hub's answer alone, since every distribution of a PC reports the
     Windows host's fingerprint.
   - **From Windows** (`install.ps1`): the default WSL distribution, through one `wsl.exe` call that
     prints the name in its `jake-agent` install, where the unit is registered, and the ports listening
-    there; and the BMO desktop app's `settings.json`, said as a note as above. The desktop app keeps its
-    own agent off beside an installed one it sees (docs/desktop.md, 「One agent per name」).
+    there; and the BMO desktop app's `settings.json`, said as a note as above.
   - **The hub's answer:** the new executable, run as `jake --machine-check` with the values being
     installed, reads this machine's fingerprint (on WSL through interop, once, keeping it in the data
     directory, where the agent's service then reads it with no interop of its own) and asks the hub
-    whether an attached agent holds it. The hub names its holder; a holder of another name than the
-    one being installed is another Jake on this machine. A hub that cannot be reached, or does not
-    answer the question, leaves the local look alone to decide.
+    whether an attached agent holds it, naming the agent name being installed too. The hub names its
+    installed holder; a holder of another name than the one being installed is another Jake on this
+    machine. Where a desktop app's built-in agent is attached under the name being installed, the
+    install stops and says so, since an installed agent under that name would push the built-in one
+    off; it is run again with another name. A hub that cannot be reached, or does not answer the
+    question, leaves the local look alone to decide.
 
   An install in the same place as this one, `~/.local/share/jake` in this distribution or the install
   folder on Windows, is this install run again, not a second one, and is replaced as always.
@@ -106,9 +113,9 @@ Jake serving this machine, and refuses to add a second one.
     through interop, a WSL install's `jake uninstall` from Windows through `wsl.exe`, each given the
     name the install found there and `--yes` — which stops it, tells the hub it left and keeps its
     `agent.env` (「Uninstall」); then this install goes on. A holder the hub
-    names that the install cannot reach from here, another WSL distribution or the desktop app, is not
-    removed: the install says to run that one's uninstaller where it is, or to quit the desktop app,
-    and stops.
+    names that the install cannot reach from here, another WSL distribution, is not removed: the
+    install says to run that one's uninstaller where it is, and stops. The desktop app's built-in
+    agent is never such a holder.
 - **An update looks at none of this.** `--update` and `-Update` refresh the install already on the
   machine, so they never stop for another.
 

@@ -3,6 +3,11 @@
 
 set -euo pipefail
 
+# The whole script is one group, read to its end before any of it runs: run as `curl … | bash`, bash reads it
+# from standard input, where a program it starts could otherwise swallow the lines not yet run and end the
+# install halfway without a word.
+{
+
 # The download address and the hub the deployment that publishes this script writes in (docs/install.md,
 # 「Where the agent comes from」); a copy no deployment published names neither, and asks for the hub.
 BASE="@JAKE_AGENT_DOWNLOAD_URL@"
@@ -17,10 +22,13 @@ DEFAULT_HUB_URL="@JAKE_PUBLIC_URL@"
 case "$BASE" in @*@) BASE="" ;; esac
 case "$DEFAULT_HUB_URL" in @*@) DEFAULT_HUB_URL="" ;; esac
 
-step() { printf '\033[36m· %s\033[0m\n' "$1"; }
+# The step under way, which an install that ends without saying why is named by.
+CURRENT_STEP="starting"
+SAID_WHY=0
+step() { CURRENT_STEP="$1"; printf '\033[36m· %s\033[0m\n' "$1"; }
 ok()   { printf '\033[32m  %s\033[0m\n' "$1"; }
 warn() { printf '\033[33m  ! %s\033[0m\n' "$1"; }
-die()  { printf '\033[31mjake install failed: %s\033[0m\n' "$1" >&2; exit 1; }
+die()  { SAID_WHY=1; printf '\033[31mjake install failed: %s\033[0m\n' "$1" >&2; exit 1; }
 
 usage() {
   cat <<EOF
@@ -213,6 +221,10 @@ unit_stopped=0
 # started again: the previous binary is put back where none is left.
 finish() {
   local code=$?
+  # Every stop says why in one line: one no die explained is named by the step it ended in.
+  if [ "$code" -ne 0 ] && [ "$SAID_WHY" -eq 0 ]; then
+    printf '\033[31mjake install failed: it stopped while %s (exit code %s)\033[0m\n' "$CURRENT_STEP" "$code" >&2
+  fi
   [ -z "$stage" ] || rm -rf "$stage"
   # A binary staged and never put in place, as when the install refused, is not left behind.
   [ ! -f "$new_bin" ] || rm -f "$new_bin"
@@ -259,7 +271,7 @@ windows_powershell() { # → the path of Windows PowerShell reached through inte
 run_powershell() { # powershell script → the last line the script printed, in UTF-8 with plain line ends
   local encoded
   encoded="$(printf '%s' "$2" | iconv -f UTF-8 -t UTF-16LE | base64 -w0)"
-  "$1" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded" 2>/dev/null \
+  "$1" -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand "$encoded" 2>/dev/null </dev/null \
     | tr -d '\r' | sed '/^[[:space:]]*$/d' | tail -n 1
 }
 
@@ -301,14 +313,16 @@ find_other_installs() {
     done
     for settings in "$WINDOWS_USERS"/*/AppData/Roaming/io.ahas.jake.desktop/settings.json; do
       [ -f "$settings" ] && grep -q '"consoleUrl"' "$settings" 2>/dev/null || continue
-      warn "the BMO desktop app is set up on Windows ($settings); it keeps its own agent off beside an installed Jake it sees, and the hub names it below where its agent is attached"
+      warn "the BMO desktop app is set up on Windows ($settings); its built-in agent runs beside this install under a name of its own"
     done
   fi
   # The hub's answer: the new binary reads this machine's fingerprint (keeping it, on WSL, where the
   # agent's service reads it) and asks which attached agent holds it.
   check="$(JAKE_HUB_URL="$HUB_URL" JAKE_SECRET="$SECRET" JAKE_AGENT_NAME="$AGENT_NAME" \
-    timeout 60 "$new_bin" --machine-check 2>/dev/null || true)"
+    timeout 60 "$new_bin" --machine-check 2>/dev/null </dev/null || true)"
   holder="$(printf '%s\n' "$check" | sed -n 's/^held-by=//p' | head -n 1)"
+  name_built_in=0
+  if printf '%s\n' "$check" | grep -qx 'name-held-by=built-in'; then name_built_in=1; fi
   case "$(printf '%s\n' "$check" | sed -n 's/^hub=//p' | head -n 1)" in
     answered) : ;;
     unanswered\ *) warn "the hub could not say whether another Jake holds this machine: $(printf '%s\n' "$check" | sed -n 's/^hub=unanswered //p' | head -n 1)" ;;
@@ -327,7 +341,7 @@ find_other_installs() {
 # tells the hub it left and keeps its agent.env.
 uninstall_windows() { # folder name
   local said
-  said="$("$1/jake.exe" uninstall --name "$2" --yes 2>&1 | tr -d '\r')" \
+  said="$("$1/jake.exe" uninstall --name "$2" --yes 2>&1 </dev/null | tr -d '\r')" \
     || die "the Windows install in $1 could not be removed${said:+: $(printf '%s\n' "$said" | tail -n 1)}"
 }
 
@@ -336,6 +350,9 @@ settle_other_installs() {
   [ "$UPDATE" -eq 0 ] || return 0
   step "looking for another Jake on this machine"
   find_other_installs
+  if [ "$name_built_in" -eq 1 ]; then
+    die "the BMO desktop app's built-in agent is connected to the hub as $AGENT_NAME, and an installed agent under that name would push it off; run this install again with another --agent-name."
+  fi
   if [ "${#other_name[@]}" -eq 0 ]; then
     ok "none found"
     return 0
@@ -348,7 +365,7 @@ settle_other_installs() {
   fi
   for i in "${!other_name[@]}"; do
     if [ -z "${other_dir[$i]}" ]; then
-      die "${other_name[$i]} holds this machine from where this install cannot reach it, another WSL distribution or the BMO desktop app: run its own uninstaller there (~/.local/share/jake/jake uninstall in that distribution), or quit the desktop app, then run this install again"
+      die "${other_name[$i]} holds this machine from where this install cannot reach it, another WSL distribution: run its own uninstaller there (~/.local/share/jake/jake uninstall in that distribution), then run this install again"
     fi
     step "removing ${other_name[$i]} through its own uninstaller"
     uninstall_windows "${other_dir[$i]}" "${other_name[$i]}"
@@ -623,3 +640,6 @@ else
   warn "See: journalctl --user -u jake-agent -n 20, or $DATA_DIR/agent.log"
 fi
 echo "To remove it later, run $DATA_DIR/jake uninstall"
+
+exit
+}

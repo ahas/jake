@@ -828,6 +828,16 @@ impl Hub {
       .holder_of(machine, |_, agent| !jake_protocol::is_built_in(&agent.agent_version))
   }
 
+  /// Whether a desktop app's built-in agent is attached under `name`: an install asks it before it takes a name,
+  /// since an installed agent under it would push that agent off for good.
+  pub fn name_held_by_built_in(&self, name: &str) -> bool {
+    self
+      .lock()
+      .agents
+      .get(name)
+      .is_some_and(|agent| jake_protocol::is_built_in(&agent.agent_version))
+  }
+
   pub fn next_socket_id(&self) -> u64 {
     self.socket_seq.fetch_add(1, Ordering::Relaxed) + 1
   }
@@ -1865,8 +1875,11 @@ mod tests {
     hub.on_message(&built_in, &built_in_hello("u1-desk", "app", "pc-1"));
     while built_in_queue.try_recv().is_ok() {}
     assert_eq!(attached_names(&hub), ["jake-wsl", "u1-desk"]);
-    // An install asks after an installed holder alone.
+    // An install asks after an installed holder alone, and after whether a built-in agent holds the name it takes.
     assert_eq!(hub.machine_held_by("pc-1").as_deref(), Some("jake-wsl"));
+    assert!(hub.name_held_by_built_in("u1-desk"));
+    assert!(!hub.name_held_by_built_in("jake-wsl"));
+    assert!(!hub.name_held_by_built_in("nobody"));
 
     let (second, mut second_queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
     hub.on_message(&second, &built_in_hello("u2-desk", "app-2", "pc-1"));

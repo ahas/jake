@@ -29,6 +29,10 @@ pub const MACHINE_HELD_REASON: &str = "machine held by another agent";
 /// a WebSocket client reads it from the answer it did not upgrade on.
 pub const MACHINE_HELD_BY_HEADER: &str = "x-jake-machine-held-by";
 
+/// The header the hub's answer to a machine query that also names an agent carries, set to `yes`, where a desktop
+/// app's built-in agent is attached under that name, so an install under it would push that agent off.
+pub const NAME_BUILT_IN_HEADER: &str = "x-jake-name-built-in";
+
 /// The prefix the version of the desktop app's built-in agent carries in its hello, `desktop-<version>`.
 pub const BUILT_IN_VERSION_PREFIX: &str = "desktop-";
 
