@@ -576,7 +576,7 @@ processes and its network stay as they were.
   path. The scope follows the server the settings name, as the app read them at start: the capability
   is built from that address then, a change of server starts the app again so the new scope stands
   alone, and with no server named no remote page is given the bridge at all.
-- **The bridge holds five of the app's commands and the window's own controls:**
+- **The bridge holds seven of the app's commands and the window's own controls:**
   - `settings` reads the settings: each switch the platform offers with its value, `updateChannel`,
     `stable`, `preview` or `nightly`, `consoleUrl`, the server the settings name (null while they name none), why
     the file cannot be changed where it cannot, and `windowControls`, `console` where the page draws the
