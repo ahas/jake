@@ -172,6 +172,15 @@ Liveness:
   probes on an interval and treats a run of missed answers as a dead connection rather than trusting
   the socket's own liveness.
 
+Release notices:
+
+- **release** — hub to agent: a desktop release was published, carrying the version a feed the hub
+  watches now names. It is a wake-up alone: the app still reads its own channel's feed and checks the
+  update's signature, so the frame names no download. The hub sends it only to an agent whose hello
+  offers the capability `release`, which the desktop app's built-in agent offers and an installed
+  agent never does, since an agent that does not know the kind rejects it as unknown. Nothing answers
+  it, and a release published while an agent was not attached is not sent again on its next hello.
+
 ## Decoding outcomes
 
 Decoding a received string yields either a validated frame or a named rejection. The rejection names

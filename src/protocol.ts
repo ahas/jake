@@ -299,6 +299,13 @@ export interface PongFrame {
   ts: number;
 }
 
+/** Hub → agent offering `release`: a desktop release was published, at `version`. */
+export interface ReleaseFrame {
+  type: "release";
+  v: number;
+  version: string;
+}
+
 export type Frame =
   | HelloFrame
   | WelcomeFrame
@@ -323,7 +330,8 @@ export type Frame =
   | UnlistenFrame
   | StreamAcceptFrame
   | PingFrame
-  | PongFrame;
+  | PongFrame
+  | ReleaseFrame;
 
 export type FrameType = Frame["type"];
 
@@ -391,6 +399,7 @@ const KNOWN_TYPES: ReadonlySet<string> = new Set<FrameType>([
   "stream-accept",
   "ping",
   "pong",
+  "release",
 ]);
 
 function fail(code: FrameErrorCode, message: string): { ok: false; error: FrameError } {
@@ -677,6 +686,11 @@ export function decodeFrame(raw: string, options: DecodeOptions): DecodeResult {
     case "pong": {
       if (!isFiniteNumber(parsed.ts)) return fail("bad-field", `${type}.ts must be a number`);
       return { ok: true, frame: { type, v, ts: parsed.ts } };
+    }
+
+    case "release": {
+      if (!isString(parsed.version)) return fail("bad-field", "release.version must be a string");
+      return { ok: true, frame: { type, v, version: parsed.version } };
     }
 
     default:

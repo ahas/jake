@@ -6,7 +6,8 @@ use std::time::Duration;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt as _, StreamExt as _};
 use jake_protocol::{
-  Frame, MACHINE_HELD_BY_HEADER, NAME_HELD_REASON, SUPERSEDED_REASON, decode_frame, machine_holder,
+  Frame, MACHINE_HELD_BY_HEADER, NAME_HELD_REASON, RELEASE_CAPABILITY, SUPERSEDED_REASON, decode_frame,
+  machine_holder,
 };
 use serde_json::{Number, json};
 use tokio::net::TcpStream;
@@ -56,6 +57,9 @@ pub struct Agent {
   when_superseded: WhenSuperseded,
   link: watch::Sender<Link>,
   carrying: watch::Sender<usize>,
+  // Whether the hello offers to take the hub's release notices.
+  takes_releases: bool,
+  released: watch::Sender<Option<String>>,
 }
 
 /// Where the agent's link to the hub stands, as a caller watching it reads it.
@@ -124,6 +128,17 @@ impl Agent {
       when_superseded: WhenSuperseded::Redial,
       link: watch::Sender::new(Link::Connecting),
       carrying: watch::Sender::new(0),
+      takes_releases: false,
+      released: watch::Sender::new(None),
+    }
+  }
+
+  /// The same agent, offering in its hello to take the hub's release notices, which `released` reports
+  /// (docs/protocol.md, 「Release notices」).
+  pub fn takes_releases(self) -> Self {
+    Self {
+      takes_releases: true,
+      ..self
     }
   }
 
@@ -161,6 +176,12 @@ impl Agent {
     self.carrying.subscribe()
   }
 
+  /// A watch on the version the hub's latest release notice named; none until one arrives. It changes on every
+  /// notice, the same version again among them, so a caller is woken by each.
+  pub fn released(&self) -> watch::Receiver<Option<String>> {
+    self.released.subscribe()
+  }
+
   fn capabilities(&self) -> Vec<String> {
     let windows = crate::exec::wsl_powershell().map(|_| "powershell");
     let shells = Platform::HOST
@@ -171,7 +192,13 @@ impl Agent {
       .map(|shell| format!("exec:{shell}"));
     let ports = self.config.stream_ports.iter().map(|port| format!("stream:{port}"));
     let listens = self.config.listen_ports.iter().map(|port| format!("listen:{port}"));
-    shells.chain(["transfer".to_owned()]).chain(ports).chain(listens).collect()
+    let release = self.takes_releases.then(|| RELEASE_CAPABILITY.to_owned());
+    shells
+      .chain(["transfer".to_owned()])
+      .chain(ports)
+      .chain(listens)
+      .chain(release)
+      .collect()
   }
 
   fn hello(&self) -> Frame {
@@ -577,6 +604,10 @@ impl<'a> Session<'a> {
       Frame::StreamClose { id, .. } => self.streams.close(&id),
       Frame::Listen { id, port } => self.streams.listen(id, port).await,
       Frame::Unlisten { id } => self.streams.unlisten(&id).await,
+      Frame::Release { version } => {
+        log.info("release-noticed", json!({ "version": version }));
+        self.agent.released.send_replace(Some(version));
+      }
       // The agent's own kinds, arriving from the hub, are not the agent's to act on.
       Frame::Hello { .. }
       | Frame::Stdout { .. }

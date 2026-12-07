@@ -16,15 +16,36 @@ use tokio::sync::watch;
 
 use crate::channel::{Channel, Feeds};
 
-/// How often a running app asks its channel's update feed while its looks succeed, so a new version is noticed
-/// within minutes of its release.
+/// How often an app its hub cannot tell of a release asks its channel's update feed while its looks succeed, so a
+/// new version is noticed within minutes of its release.
 const UPDATE_EVERY: Duration = Duration::from_secs(5 * 60);
-/// The longest wait between two looks, reached after looks that failed in a row.
+/// The longest wait between two looks: reached after looks that failed in a row, and the wait of an app attached
+/// to its hub, which tells it of each release.
 const UPDATE_AT_MOST: Duration = Duration::from_secs(6 * 60 * 60);
 /// How far apart the two looks are that find the app idle.
 const IDLE_LOOK: Duration = Duration::from_secs(60);
 /// The record a quiet install leaves for the app it starts.
 const RECORD_FILE: &str = "installing.json";
+
+/// What the hub tells the app's updates through the built-in agent (docs/desktop.md, 「Updating quietly」): whether
+/// the agent stands attached to the hub, and each release the hub announced.
+#[derive(Clone, Default)]
+pub struct HubNotices {
+  attached: watch::Sender<bool>,
+  noticed: watch::Sender<()>,
+}
+
+impl HubNotices {
+  /// The agent's link to the hub stands, or no longer does.
+  pub fn attached(&self, attached: bool) {
+    self.attached.send_if_modified(|was| std::mem::replace(was, attached) != attached);
+  }
+
+  /// The hub announced a release.
+  pub fn noticed(&self) {
+    self.noticed.send_replace(());
+  }
+}
 
 /// When a kept update is installed (docs/desktop.md, 「Updating quietly」).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,10 +123,14 @@ fn file_name_of(version: &str) -> String {
   format!("{name}.update")
 }
 
-/// How long to wait before the next look at the feed, after `failed` looks in a row that failed: the usual wait,
-/// doubled for each failure up to the longest, so a feed or a download that keeps failing is not asked every few
-/// minutes.
-fn next_look(failed: u32) -> Duration {
+/// How long to wait before the next look at the feed, after `failed` looks in a row that failed: an app attached to
+/// its hub, which tells it of each release, waits the longest after a look that succeeded; otherwise the usual
+/// wait, doubled for each failure up to the longest, so a feed or a download that keeps failing is not asked every
+/// few minutes.
+fn next_look(failed: u32, attached: bool) -> Duration {
+  if attached && failed == 0 {
+    return UPDATE_AT_MOST;
+  }
   UPDATE_EVERY.saturating_mul(2_u32.saturating_pow(failed)).min(UPDATE_AT_MOST)
 }
 
@@ -292,19 +317,26 @@ impl Updates {
   }
 }
 
-/// Ask the channel's feed now, every few minutes and whenever the channel changes, and keep what it offers above the
-/// running version for its moment; looks that fail in a row are spaced out (`next_look`).
+/// Ask the channel's feed now, whenever the hub announces a release, whenever the agent's link to the hub comes or
+/// goes, whenever the channel changes, and at the waits `next_look` gives: every few minutes while no hub tells the
+/// app of releases. Keep what the feed offers above the running version for its moment.
 pub async fn keep_updated(
   app: AppHandle,
   updates: Arc<Updates>,
   feeds: Feeds,
   mut channel: watch::Receiver<Channel>,
+  hub: HubNotices,
 ) {
+  let mut attached = hub.attached.subscribe();
+  let mut noticed = hub.noticed.subscribe();
   let mut left = None;
   let mut failed = 0_u32;
   let mut empty_said = false;
   loop {
     let following = *channel.borrow_and_update();
+    // Marked seen before the look, so a notice that comes while it runs asks again once it ends.
+    noticed.borrow_and_update();
+    let attached_now = *attached.borrow_and_update();
     let found = match app
       .updater_builder()
       .endpoints(vec![feeds.of(following).clone()])
@@ -340,12 +372,17 @@ pub async fn keep_updated(
     };
     failed = if looked { 0 } else { failed.saturating_add(1) };
     tokio::select! {
-      () = tokio::time::sleep(next_look(failed)) => {}
+      () = tokio::time::sleep(next_look(failed, attached_now)) => {}
       changed = channel.changed() => {
         if changed.is_err() {
           return;
         }
       }
+      // `hub` holds both senders, so neither watch closes while this runs.
+      _ = noticed.changed() => {
+        updates.log.info("update-announced", json!({ "channel": following }));
+      }
+      _ = attached.changed() => {}
     }
   }
 }
@@ -392,11 +429,38 @@ mod tests {
 
   #[test]
   fn the_feed_is_asked_every_few_minutes_and_less_often_after_failures() {
-    assert_eq!(next_look(0), Duration::from_secs(5 * 60));
-    assert_eq!(next_look(1), Duration::from_secs(10 * 60));
-    assert_eq!(next_look(3), Duration::from_secs(40 * 60));
-    assert_eq!(next_look(7), Duration::from_secs(6 * 60 * 60));
-    assert_eq!(next_look(u32::MAX), Duration::from_secs(6 * 60 * 60));
+    assert_eq!(next_look(0, false), Duration::from_secs(5 * 60));
+    assert_eq!(next_look(1, false), Duration::from_secs(10 * 60));
+    assert_eq!(next_look(3, false), Duration::from_secs(40 * 60));
+    assert_eq!(next_look(7, false), Duration::from_secs(6 * 60 * 60));
+    assert_eq!(next_look(u32::MAX, false), Duration::from_secs(6 * 60 * 60));
+  }
+
+  #[test]
+  fn an_app_its_hub_tells_of_releases_rests_its_feed_until_a_look_fails() {
+    assert_eq!(next_look(0, true), Duration::from_secs(6 * 60 * 60));
+    assert_eq!(next_look(1, true), Duration::from_secs(10 * 60));
+    assert_eq!(next_look(7, true), Duration::from_secs(6 * 60 * 60));
+  }
+
+  #[tokio::test]
+  async fn the_hubs_notices_wake_whoever_watches_them() {
+    let hub = HubNotices::default();
+    let mut attached = hub.attached.subscribe();
+    let mut noticed = hub.noticed.subscribe();
+
+    hub.attached(true);
+    assert!(attached.has_changed().unwrap());
+    assert!(*attached.borrow_and_update());
+    hub.attached(true);
+    assert!(!attached.has_changed().unwrap(), "the same link again wakes nothing");
+    hub.attached(false);
+    assert!(attached.has_changed().unwrap());
+
+    hub.noticed();
+    noticed.changed().await.unwrap();
+    hub.noticed();
+    assert!(noticed.has_changed().unwrap(), "each notice wakes, the same release again among them");
   }
 
   #[test]

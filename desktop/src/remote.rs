@@ -738,6 +738,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   let channel =
     watch::Sender::new(settings.channel.unwrap_or_else(|| Channel::of_build(&app.package_info().version)));
   let carrying = watch::Sender::new(0);
+  let hub_notices = updates::HubNotices::default();
   let locked = watch::Sender::new(false);
   session::report(locked.clone(), log.clone());
   let paused = watch::Sender::new(false);
@@ -805,6 +806,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
         instance: instance.clone(),
         machine: machine.fingerprint.clone(),
         invitations: invitations.clone(),
+        hub_notices: hub_notices.clone(),
       }
       .run(),
     )
@@ -817,6 +819,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
         updates.clone(),
         feeds,
         channel.subscribe(),
+        hub_notices,
       ));
       tauri::async_runtime::spawn(updates::install_when_idle(
         handle,

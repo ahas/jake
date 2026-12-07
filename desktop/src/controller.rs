@@ -48,6 +48,9 @@ pub struct Controller<W: Window> {
   /// An invitation a link handed over, which approves the next pairing in place of the person (docs/desktop.md,
   /// 「Opening from a link」).
   pub invitations: watch::Sender<Option<Invited>>,
+  /// Where the built-in agent tells the app's updates whether it stands attached and of each release the hub
+  /// announces (docs/desktop.md, 「Updating quietly」).
+  pub hub_notices: crate::updates::HubNotices,
 }
 
 /// How long a quit waits for the built-in agent to close its connection.
@@ -293,6 +296,7 @@ impl<W: Window> Controller<W> {
   async fn serve(&self, machine: &Machine, mut stop: watch::Receiver<bool>) -> Ended {
     let (status, log, halt) = (self.status.clone(), self.log.clone(), stop.clone());
     let carrying = self.carrying.clone();
+    let hub_notices = self.hub_notices.clone();
     let start = || {
       status.send_modify(|status| status.agent = AgentState::Link(Link::Connecting));
       let config =
@@ -300,7 +304,15 @@ impl<W: Window> Controller<W> {
       let agent = Agent::new(config, format!("{AGENT_PREFIX}{}", crate::VERSION), log.clone())
         .instance(self.instance.clone())
         .machine(self.machine.clone())
-        .when_superseded(WhenSuperseded::GiveUp);
+        .when_superseded(WhenSuperseded::GiveUp)
+        .takes_releases();
+      let mut released = agent.released();
+      let noticed = hub_notices.clone();
+      tokio::spawn(async move {
+        while released.changed().await.is_ok() {
+          noticed.noticed();
+        }
+      });
       let mut link = agent.link();
       let mut carried = agent.carrying();
       let carrying = carrying.clone();
@@ -312,11 +324,13 @@ impl<W: Window> Controller<W> {
         carrying.send_replace(0);
       });
       let status = status.clone();
+      let attached = hub_notices.clone();
       // The watch's sender goes with the agent, so this ends with the task however the task ends. A
       // link reported once the agent is stopped never covers the state the stop left.
       tokio::spawn(async move {
         while link.changed().await.is_ok() {
           let now = link.borrow_and_update().clone();
+          attached.attached(now == Link::Attached);
           status.send_if_modified(|status| {
             let serving = matches!(status.agent, AgentState::Link(_));
             if serving {
@@ -325,6 +339,7 @@ impl<W: Window> Controller<W> {
             serving
           });
         }
+        attached.attached(false);
       });
       let mut halt = halt.clone();
       tokio::spawn(async move {

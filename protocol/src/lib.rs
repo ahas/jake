@@ -32,6 +32,9 @@ pub const MACHINE_HELD_BY_HEADER: &str = "x-jake-machine-held-by";
 /// The prefix the version of the desktop app's built-in agent carries in its hello, `desktop-<version>`.
 pub const BUILT_IN_VERSION_PREFIX: &str = "desktop-";
 
+/// The capability an agent's hello offers where it takes the hub's release notices, the `release` frame.
+pub const RELEASE_CAPABILITY: &str = "release";
+
 /// Whether an agent of this version is a desktop app's built-in one.
 pub fn is_built_in(agent_version: &str) -> bool {
   agent_version.starts_with(BUILT_IN_VERSION_PREFIX)
@@ -261,6 +264,11 @@ pub enum Frame {
   Pong {
     ts: Number,
   },
+  /// A desktop release was published: the version a feed the hub watches now names. Sent only to an agent whose
+  /// hello offers `release`.
+  Release {
+    version: String,
+  },
 }
 
 impl Frame {
@@ -291,6 +299,7 @@ impl Frame {
       Self::StreamAccept { .. } => "stream-accept",
       Self::Ping { .. } => "ping",
       Self::Pong { .. } => "pong",
+      Self::Release { .. } => "release",
     }
   }
 
@@ -373,6 +382,7 @@ impl Frame {
       Self::StreamAck { id, bytes } => json!({ "id": id, "bytes": bytes }),
       Self::StreamClose { id, reason } => json!({ "id": id, "reason": reason }),
       Self::Ping { ts } | Self::Pong { ts } => json!({ "ts": ts }),
+      Self::Release { version } => json!({ "version": version }),
     }
   }
 
@@ -481,7 +491,7 @@ pub fn decode_frame(raw: &str, max_payload_bytes: usize) -> Result<Frame, FrameE
     return fail("missing-type", "frame is missing a string type");
   };
   let kind = kind.as_str();
-  const KNOWN: [&str; 24] = [
+  const KNOWN: [&str; 25] = [
     "hello",
     "welcome",
     "reject",
@@ -506,6 +516,7 @@ pub fn decode_frame(raw: &str, max_payload_bytes: usize) -> Result<Frame, FrameE
     "stream-accept",
     "ping",
     "pong",
+    "release",
   ];
   if !KNOWN.contains(&kind) {
     return fail("unknown-type", format!("unknown frame type {kind}"));
@@ -696,6 +707,9 @@ pub fn decode_frame(raw: &str, max_payload_bytes: usize) -> Result<Frame, FrameE
       id: string_field(o, "id", "stream-accept.id must be a string")?,
       listen: string_field(o, "listen", "stream-accept.listen must be a string")?,
     }),
+    "release" => Ok(Frame::Release {
+      version: string_field(o, "version", "release.version must be a string")?,
+    }),
     _ => {
       // ping and pong: the probe's clock, any finite number, echoed as it came.
       let Some(Value::Number(ts)) = o.get("ts") else {
@@ -785,6 +799,20 @@ mod tests {
     let wrong =
       r#"{"type":"hello","v":1,"agent":"box","agentVersion":"0.1.0","capabilities":[],"machine":7}"#;
     assert_eq!(code_of(wrong), "bad-field");
+  }
+
+  #[test]
+  fn a_release_notice_names_its_version() {
+    let raw = r#"{"type":"release","v":1,"version":"1.1.0-0.nightly.20261207.3"}"#;
+    let frame = decode_frame(raw, CAP).expect("valid");
+    assert_eq!(
+      frame,
+      Frame::Release {
+        version: "1.1.0-0.nightly.20261207.3".into()
+      }
+    );
+    assert_eq!(frame.encode(), raw);
+    assert_eq!(code_of(r#"{"type":"release","v":1}"#), "bad-field");
   }
 
   #[test]

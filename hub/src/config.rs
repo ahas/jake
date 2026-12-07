@@ -11,6 +11,7 @@ const DEFAULT_MAX_PAYLOAD_BYTES: i64 = 16 * 1024 * 1024;
 const DEFAULT_PING_INTERVAL_MS: i64 = 15_000;
 const DEFAULT_MISSED_PONG_LIMIT: i64 = 3;
 const DEFAULT_SOCKET_BACKLOG_BYTES: i64 = 4 * 1024 * 1024;
+const DEFAULT_DESKTOP_FEED_INTERVAL_MS: i64 = 60_000;
 
 pub struct HubConfig {
   pub host: String,
@@ -34,6 +35,10 @@ pub struct HubConfig {
   pub reverse_targets: Vec<String>,
   /// The agent build attached agents are ordered onto; none where the orders are turned off.
   pub agent_update: Option<AgentUpdate>,
+  /// The desktop app's update feeds whose new versions are announced to the attached apps; none where turned off.
+  pub desktop_feeds: Vec<String>,
+  /// How often the desktop feeds are read.
+  pub desktop_feed_interval: Duration,
 }
 
 /// Where the agent build the hub orders agents onto stands, and the address the agents download it from.
@@ -207,6 +212,20 @@ fn agent_update(env: &Source, release_build: PathBuf) -> Result<Option<AgentUpda
   }))
 }
 
+// The desktop feeds the hub watches: the official ones, the ones named, or none where turned off.
+fn desktop_feeds(env: &Source) -> Vec<String> {
+  match env.present("JAKE_DESKTOP_FEEDS").map(str::trim) {
+    None => crate::releases::OFFICIAL_FEEDS.iter().map(|feed| (*feed).to_owned()).collect(),
+    Some("off") => Vec::new(),
+    Some(feeds) => feeds
+      .split(',')
+      .map(str::trim)
+      .filter(|feed| !feed.is_empty())
+      .map(str::to_owned)
+      .collect(),
+  }
+}
+
 fn read(env: &Source, records_dir: &Path, release_build: PathBuf) -> Result<HubConfig, String> {
   let agent_key = env.present("JAKE_AGENT_KEY").map(|key| key.trim().to_owned());
   let control_key = env.present("JAKE_CONTROL_KEY").map(|key| key.trim().to_owned());
@@ -243,6 +262,10 @@ fn read(env: &Source, records_dir: &Path, release_build: PathBuf) -> Result<HubC
       })
       .unwrap_or_default(),
     agent_update: agent_update(env, release_build)?,
+    desktop_feeds: desktop_feeds(env),
+    desktop_feed_interval: Duration::from_millis(
+      env.count("JAKE_DESKTOP_FEED_INTERVAL_MS", DEFAULT_DESKTOP_FEED_INTERVAL_MS)? as u64,
+    ),
     departed_path: records_dir.join("departed.json"),
     revoked_path: records_dir.join("revoked.json"),
   })
@@ -270,6 +293,33 @@ mod tests {
     assert_eq!((config.secret.as_str(), config.control_token.as_str()), ("s3cr3t", "c0nsole"));
     assert_eq!(config.max_payload_bytes, 16 * 1024 * 1024);
     assert_eq!((config.ping_interval, config.missed_pong_limit), (Duration::from_secs(15), 3));
+  }
+
+  #[test]
+  fn the_official_desktop_feeds_are_watched_unless_others_are_named_or_none() {
+    let base = [REQUIRED[0], REQUIRED[1], ("JAKE_AGENT_UPDATE", "off")];
+    let config = read(&source(&base), Path::new(""), PathBuf::new()).expect("loads");
+    assert_eq!(config.desktop_feeds.len(), crate::releases::OFFICIAL_FEEDS.len());
+    assert_eq!(config.desktop_feed_interval, Duration::from_secs(60));
+
+    let named = [
+      base[0],
+      base[1],
+      base[2],
+      ("JAKE_DESKTOP_FEEDS", " http://a.test/latest.json , http://b.test/latest.json,"),
+      ("JAKE_DESKTOP_FEED_INTERVAL_MS", "500"),
+    ];
+    let config = read(&source(&named), Path::new(""), PathBuf::new()).expect("loads");
+    assert_eq!(config.desktop_feeds, ["http://a.test/latest.json", "http://b.test/latest.json"]);
+    assert_eq!(config.desktop_feed_interval, Duration::from_millis(500));
+
+    let off = [base[0], base[1], base[2], ("JAKE_DESKTOP_FEEDS", "off")];
+    assert!(
+      read(&source(&off), Path::new(""), PathBuf::new())
+        .expect("loads")
+        .desktop_feeds
+        .is_empty()
+    );
   }
 
   #[test]

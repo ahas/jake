@@ -18,8 +18,9 @@ use tokio::time::{Instant, interval_at};
 use crate::credential::{self, Reach};
 use crate::link::{Link, SendOutcome};
 use crate::protocol::{
-  Checksum, Direction, EncodedBytes, Frame, NAME_HELD_REASON, ReceiveWindow, STREAM_CHUNK_BYTES,
-  SUPERSEDED_REASON, SendWindow, TRANSFER_CHUNK_BYTES, decode_bytes, decode_frame, machine_held_reason,
+  Checksum, Direction, EncodedBytes, Frame, NAME_HELD_REASON, RELEASE_CAPABILITY, ReceiveWindow,
+  STREAM_CHUNK_BYTES, SUPERSEDED_REASON, SendWindow, TRANSFER_CHUNK_BYTES, decode_bytes, decode_frame,
+  machine_held_reason,
 };
 use crate::timed_names::TimedNames;
 use crate::update::{self, AgentBuild};
@@ -1366,6 +1367,26 @@ impl Hub {
     true
   }
 
+  /// Tell every attached agent that takes release notices that a desktop release of `version` was published
+  /// (docs/protocol.md, 「Release notices」); how many were told.
+  pub fn announce_release(&self, version: &str) -> usize {
+    let mut state = self.lock();
+    let mut takers: Vec<String> = state
+      .agents
+      .iter()
+      .filter(|(_, agent)| agent.capabilities.iter().any(|capability| capability == RELEASE_CAPABILITY))
+      .map(|(name, _)| name.clone())
+      .collect();
+    takers.sort_by(|a, b| by_name(a, b));
+    let frame = Frame::Release {
+      version: version.to_owned(),
+    };
+    for name in &takers {
+      state.send(name, &frame);
+    }
+    takers.len()
+  }
+
   /// Every attached agent the caller reaches, ordered by name, every departed one and every revoked
   /// name it reaches, and this process's run tag.
   pub fn status(&self, reach: &Reach) -> Value {
@@ -1706,6 +1727,32 @@ mod tests {
     );
     assert!(matches!(other_queue.try_recv(), Ok(Outbound::Close(4003, _))));
     assert!(!attached_names(&hub).contains(&"hass".to_owned()));
+  }
+
+  #[tokio::test]
+  async fn a_release_is_announced_to_the_agents_that_take_it_alone() {
+    let hub = hub(CAP);
+    let (app, mut app_queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
+    hub.on_message(
+      &app,
+      r#"{"type":"hello","v":1,"agent":"pc","agentVersion":"desktop-1.1.0","capabilities":["transfer","release"]}"#,
+    );
+    let (_installed, mut installed_queue) = attach(&hub);
+    queued(&mut app_queue);
+    queued(&mut installed_queue);
+
+    assert_eq!(hub.announce_release("1.1.0-0.nightly.20261207.3"), 1);
+    let frames = queued(&mut app_queue);
+    assert_eq!(
+      frames.iter().map(|(frame, _)| frame.clone()).collect::<Vec<_>>(),
+      vec![Frame::Release {
+        version: "1.1.0-0.nightly.20261207.3".into()
+      }]
+    );
+    assert!(
+      queued(&mut installed_queue).is_empty(),
+      "an agent that does not offer release is told nothing"
+    );
   }
 
   fn hello_from(instance: Option<&str>) -> String {

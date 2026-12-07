@@ -40,6 +40,7 @@ const everyFrame: Frame[] = [
   { type: "stream-close", v: V, id: "s1", reason: "the port closed the connection" },
   { type: "ping", v: V, ts: 1_726_600_000_000 },
   { type: "pong", v: V, ts: 1_726_600_000_001 },
+  { type: "release", v: V, version: "1.1.0-0.nightly.20261207.3" },
 ];
 
 describe("frame round-trip", () => {
@@ -67,6 +68,7 @@ describe("frame round-trip", () => {
         "ping",
         "pong",
         "reject",
+        "release",
         "stderr",
         "stdout",
         "stream-ack",

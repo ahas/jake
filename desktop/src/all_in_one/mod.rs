@@ -809,7 +809,14 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   });
   if let Some((updates, feeds)) = feeds {
     let handle = app.handle().clone();
-    tauri::async_runtime::spawn(updates::keep_updated(handle.clone(), updates.clone(), feeds, following));
+    // The all-in-one runs no built-in agent, so no hub tells it of a release and it asks its feed at the usual times.
+    tauri::async_runtime::spawn(updates::keep_updated(
+      handle.clone(),
+      updates.clone(),
+      feeds,
+      following,
+      updates::HubNotices::default(),
+    ));
     tauri::async_runtime::spawn(updates::install_when_idle(handle, updates, idle, |app| async move {
       let shared = app.state::<Arc<Shared>>().inner().clone();
       stop_set(&shared).await;

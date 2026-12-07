@@ -25,6 +25,10 @@ export interface HubSeams {
   dataDir?: string;
   /** The agent build the hub orders agents onto, as JAKE_AGENT_BUILD_DIR names it; the orders are off when omitted. */
   agentBuildDir?: string;
+  /** The desktop feeds the hub watches, as JAKE_DESKTOP_FEEDS names them; none is watched when omitted. */
+  desktopFeeds?: string[];
+  /** How often the desktop feeds are read, as JAKE_DESKTOP_FEED_INTERVAL_MS. */
+  desktopFeedIntervalMs?: number;
 }
 
 /** The address a hub started here tells its agents to download a build from. */
@@ -125,6 +129,8 @@ export async function startHubProcess(secret: string, controlToken: string, seam
   if (seams.agentBuildDir === undefined) env.JAKE_AGENT_UPDATE = "off";
   else env.JAKE_AGENT_BUILD_DIR = seams.agentBuildDir;
   env.JAKE_AGENT_DOWNLOAD_URL = AGENT_DOWNLOAD_URL;
+  env.JAKE_DESKTOP_FEEDS = seams.desktopFeeds?.join(",") ?? "off";
+  if (seams.desktopFeedIntervalMs !== undefined) env.JAKE_DESKTOP_FEED_INTERVAL_MS = String(seams.desktopFeedIntervalMs);
 
   const child = Bun.spawn([BINARY], { cwd: ROOT, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
   const stderr: string[] = [];

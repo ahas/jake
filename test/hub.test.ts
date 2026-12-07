@@ -602,6 +602,46 @@ describe("many agents", () => {
   });
 });
 
+describe("release notices", () => {
+  test("a new version a watched feed names reaches the agents that take release notices alone", async () => {
+    let named: string | null = "1.0.0";
+    let reads = 0;
+    const feed = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        reads += 1;
+        return named === null ? new Response("Not Found", { status: 404 }) : Response.json({ version: named });
+      },
+    });
+    try {
+      const hub = await launch({ desktopFeeds: [`http://127.0.0.1:${feed.port}/latest.json`], desktopFeedIntervalMs: 20 });
+      const app = await attach(hub.agentPort, ["transfer", "release"], "pc");
+      const installed = await attach(hub.agentPort, ["transfer"], "box");
+
+      // The version the feed named when the hub started is where it stands, never announced.
+      const settled = reads + 2;
+      await until(() => reads >= settled);
+      expect(app.received.some((f) => f.type === "release")).toBe(false);
+
+      named = "1.1.0-0.nightly.20261207.3";
+      const notice = await app.waitFor((f) => f.type === "release");
+      expect(notice).toEqual({ type: "release", v: V, version: "1.1.0-0.nightly.20261207.3" });
+
+      // A feed that empties announces nothing, and its next release is announced as any other.
+      named = null;
+      const emptied = reads + 2;
+      await until(() => reads >= emptied);
+      named = "1.1.0-0.nightly.20261207.4";
+      await app.waitFor((f) => f.type === "release" && f.version === "1.1.0-0.nightly.20261207.4");
+      expect(app.received.filter((f) => f.type === "release")).toHaveLength(2);
+      expect(installed.received.some((f) => f.type === "release")).toBe(false);
+    } finally {
+      feed.stop(true);
+    }
+  });
+});
+
 describe("exec streaming", () => {
   test("streams a command's output through to an SSE reader in order", async () => {
     const hub = await launch();

@@ -16,6 +16,7 @@ mod core;
 mod credential;
 mod exec;
 mod link;
+mod releases;
 mod revoked;
 mod timed_names;
 mod up;
@@ -79,6 +80,10 @@ async fn run() -> Result<(), String> {
       }
     }),
   });
+
+  if !config.desktop_feeds.is_empty() {
+    tokio::spawn(releases::watch(hub.clone(), config.desktop_feeds, config.desktop_feed_interval));
+  }
 
   let agent_listener = bind(&config.host, config.port).await?;
   let control_listener = bind("127.0.0.1", config.control_port).await?;

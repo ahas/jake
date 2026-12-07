@@ -63,6 +63,9 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
   the streams open, as a count through a second watch, which reads 0 while no connection stands. A port it listens
   on for streams back carries nothing until a connection comes in. The app reads it to tell when it is idle
   (「Updating quietly」).
+- **It passes on the hub's release notices where the caller asks for them:** its hello then offers `release`, and
+  each `release` frame the hub sends wakes a third watch the caller reads (docs/protocol.md, 「Release notices」;
+  「Updating quietly」). The `jake` executable asks for none.
 - **It says what it would launch for a command without launching it:** for an exec frame and a
   platform, the program, its arguments, the directory and the environment overlay. The crate's
   `exec-invocation` example prints that for a frame on standard input, which is how the hub's
@@ -585,14 +588,24 @@ processes and its network stay as they were.
   removes, the deb through its desktop entry's template, `bundle.linux.deb.desktopTemplate`, which the AppImage
   reads as well (「Opening from a link」).
 - **Updates go through Tauri's updater plugin with its signature check, quietly** (「Updating quietly」). The app
-  checks its channel's feed (「The update channel」) at start, every five minutes and when the channel changes, and
-  installs an update only once its signature verifies against the public key built into the app.
-- **A new version is noticed within minutes of its release.** Each check is one read of the feed's small JSON file,
-  and an update already kept is not downloaded again. Checks that fail in a row, the feed unreachable or the
-  download or its signature failing, double the wait before the next up to six hours, so a broken release is not
-  downloaded every five minutes; the first check that succeeds brings the wait back to five minutes. A feed that
-  answers with no release, as GitHub's does until a release is published there, is no failure: the app logs it once
-  and asks again five minutes later, so the first release is noticed as soon as any other.
+  checks its channel's feed (「The update channel」) at start, when the channel changes, when its hub announces a
+  release, and at the waits below, and installs an update only once its signature verifies against the public key
+  built into the app.
+- **The hub tells an attached app of a release at once.** The hub reads the remote controller's feed of each
+  channel every minute, the official GitHub ones unless its `JAKE_DESKTOP_FEEDS` names others (hub.env.example),
+  and sends each new version one names to every attached built-in agent as a `release` frame (docs/protocol.md,
+  「Release notices」), which the agent's hello asks for. The app then checks its own channel's feed at once, and the
+  download starts within a minute of the release. A hub that starts announces nothing already published, and a
+  release the app missed while not attached is found by the check it makes when the agent attaches again.
+- **Five-minute checks stand in while no hub can tell the app.** While its built-in agent is attached, the app
+  checks its feed by itself only every six hours, in case the hub's watch fails. While the agent is not attached,
+  the all-in-one always, the app checks every five minutes, and every change of the agent's link checks at once.
+  Each check is one read of the feed's small JSON file, and an update already kept is not downloaded again. Checks
+  that fail in a row, the feed unreachable or the download or its signature failing, double the wait before the next
+  from five minutes up to six hours, attached or not, so a broken release is not downloaded every five minutes; the
+  first check that succeeds brings the wait back. A feed that answers with no release, as GitHub's does until a
+  release is published there, is no failure: the app logs it once and asks again at the usual wait, so the first
+  release is noticed as soon as any other.
 - **The update key is the set maintainer's,** and its private half never stands in a repository of the set. Its
   public key is written into the updater's `pubkey` in the app's Tauri configuration, and the bundle makes updater
   artifacts, which a release build signs with the private key; a build that is handed no key fails rather than ship
@@ -616,7 +629,8 @@ processes and its network stay as they were.
 The app updates itself with no window, no prompt and no installer's progress: the person meets the new version the
 next time they look, and the tray says so.
 
-- **It is checked and downloaded in the background.** At each check an update above the running version is
+- **It is checked and downloaded in the background,** at the checks 「Distribution and updates」 gives, the hub's
+  announcement of a release among them. At each check an update above the running version is
   downloaded at once, its signature checked against the public key built into the app, and kept in the app's local
   data folder until it is installed; a newer update found meanwhile replaces it, and one whose signature does not
   verify is thrown away and asked for again at the next check.
