@@ -790,7 +790,8 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   }
   // It names the machine too, kept beside the instance where reading it starts a Windows program (docs/desktop.md,
   // 「Pairing」).
-  let machine = jake_agent::machine::fingerprint(&app.path().app_config_dir()?.join("agent-machine"));
+  let machine =
+    jake_agent::machine::fingerprint(&app.path().app_config_dir()?.join("agent-machine-fingerprint"));
   if let Some(reason) = &machine.unkept {
     log.warn("machine-not-kept", json!({ "reason": reason }));
   }

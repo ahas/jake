@@ -39,12 +39,32 @@ impl Host {
   }
 }
 
+/// A Windows PC's own ids: its `MachineGuid`, which every PC installed from one cloned Windows image carries alike,
+/// and its computer name, which tells such PCs apart on one network.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowsIds {
+  pub guid: String,
+  pub name: Option<String>,
+}
+
+impl WindowsIds {
+  /// The PC's fingerprint: the GUID and the name hashed together, the GUID alone where no name was read.
+  fn fingerprint(&self) -> Option<String> {
+    let guid = self.guid.trim();
+    match self.name.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+      Some(name) if !guid.is_empty() => hashed(&format!("{guid}:{name}")),
+      _ => hashed(guid),
+    }
+  }
+}
+
 /// What the machine's id is read from: the machine itself for the agent, a stand-in in a test.
 pub trait Sources {
-  /// The Windows `MachineGuid`, read in-process from the registry.
-  fn registry(&self) -> Option<String>;
-  /// The Windows host's `MachineGuid` read from WSL, which starts a Windows program through interop.
-  fn interop(&self) -> Option<String>;
+  /// The Windows ids, read in-process from the registry.
+  fn registry(&self) -> Option<WindowsIds>;
+  /// The Windows host's ids read from WSL, which starts a Windows program through interop; none where its
+  /// `MachineGuid` could not be read.
+  fn interop(&self) -> Option<WindowsIds>;
   /// What a file holds, or none where it cannot be read.
   fn file(&self, path: &Path) -> Option<String>;
 }
@@ -53,12 +73,12 @@ pub trait Sources {
 pub struct ThisMachine;
 
 impl Sources for ThisMachine {
-  fn registry(&self) -> Option<String> {
-    registry_guid()
+  fn registry(&self) -> Option<WindowsIds> {
+    registry_ids()
   }
 
-  fn interop(&self) -> Option<String> {
-    interop_guid()
+  fn interop(&self) -> Option<WindowsIds> {
+    interop_ids()
   }
 
   fn file(&self, path: &Path) -> Option<String> {
@@ -74,14 +94,15 @@ pub struct Reading {
   pub unkept: Option<String>,
 }
 
-/// This machine's fingerprint, kept at `kept` inside WSL so the host's id is read through interop at most once.
+/// This machine's fingerprint, kept at `kept` inside WSL so the host's ids are read through interop at most once.
 pub fn fingerprint(kept: &Path) -> Reading {
   read(Host::this(), kept, &ThisMachine)
 }
 
 /// The fingerprint `host` reads from `sources`. Inside WSL the fingerprint kept at `kept` comes first and starts
-/// nothing; with none kept the host's id is read through interop once and kept, and where interop gives none the
-/// distribution's own id stands in for this reading alone, kept nowhere.
+/// nothing; with none kept the host's ids are read through interop once and kept. Where interop gives the GUID but
+/// no computer name, the GUID alone stands in for this reading, kept nowhere, and where it gives nothing the
+/// distribution's own id does.
 pub fn read(host: Host, kept: &Path, sources: &dyn Sources) -> Reading {
   let linux = || {
     LINUX_IDS
@@ -90,7 +111,7 @@ pub fn read(host: Host, kept: &Path, sources: &dyn Sources) -> Reading {
   };
   match host {
     Host::Windows => Reading {
-      fingerprint: sources.registry().and_then(|id| hashed(&id)),
+      fingerprint: sources.registry().and_then(|ids| ids.fingerprint()),
       unkept: None,
     },
     Host::Linux => Reading {
@@ -104,17 +125,29 @@ pub fn read(host: Host, kept: &Path, sources: &dyn Sources) -> Reading {
           unkept: None,
         };
       }
-      match sources.interop().and_then(|id| hashed(&id)) {
-        Some(fingerprint) => Reading {
-          unkept: keep(kept, &fingerprint).err(),
-          fingerprint: Some(fingerprint),
+      match sources.interop() {
+        Some(ids) if ids.name.is_none() => Reading {
+          fingerprint: ids.fingerprint(),
+          unkept: Some("the Windows host's computer name could not be read through interop".to_owned()),
         },
-        None => Reading {
-          fingerprint: linux(),
-          unkept: Some("the Windows host's machine id could not be read through interop".to_owned()),
+        Some(ids) => match ids.fingerprint() {
+          Some(fingerprint) => Reading {
+            unkept: keep(kept, &fingerprint).err(),
+            fingerprint: Some(fingerprint),
+          },
+          None => unread_host(linux()),
         },
+        None => unread_host(linux()),
       }
     }
+  }
+}
+
+// A WSL reading whose host gave no id: the distribution's own stands in, kept nowhere.
+fn unread_host(linux: Option<String>) -> Reading {
+  Reading {
+    fingerprint: linux,
+    unkept: Some("the Windows host's machine id could not be read through interop".to_owned()),
   }
 }
 
@@ -155,13 +188,26 @@ fn keep(path: &Path, fingerprint: &str) -> Result<(), String> {
   }
 }
 
+/// Where the Windows ids stand in the registry, under `HKLM`: the key and the value of each.
+const GUID_AT: (&str, &str) = ("SOFTWARE\\Microsoft\\Cryptography", "MachineGuid");
+const NAME_AT: (&str, &str) =
+  ("SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName", "ComputerName");
+
 #[cfg(windows)]
-fn registry_guid() -> Option<String> {
+fn registry_ids() -> Option<WindowsIds> {
+  Some(WindowsIds {
+    guid: registry_value(GUID_AT)?,
+    name: registry_value(NAME_AT),
+  })
+}
+
+#[cfg(windows)]
+fn registry_value((key, value): (&str, &str)) -> Option<String> {
   use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6464KEY, RegGetValueW,
   };
   let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-  let (key, value) = (wide("SOFTWARE\\Microsoft\\Cryptography"), wide("MachineGuid"));
+  let (key, value) = (wide(key), wide(value));
   let mut buffer = [0u16; 128];
   let mut size = u32::try_from(std::mem::size_of_val(&buffer)).ok()?;
   // SAFETY: the key and value names are NUL-terminated wide strings that outlive the call, and the buffer's
@@ -185,18 +231,26 @@ fn registry_guid() -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn registry_guid() -> Option<String> {
+fn registry_ids() -> Option<WindowsIds> {
   None
 }
 
-/// The Windows host's `MachineGuid` from WSL: one start of `reg.exe`, only where interop's handler is registered.
-fn interop_guid() -> Option<String> {
+/// The Windows host's ids from WSL: one start of `reg.exe` for each, only where interop's handler is registered.
+fn interop_ids() -> Option<WindowsIds> {
   if !interop_registered() {
     return None;
   }
   let reg = reg_exe()?;
+  Some(WindowsIds {
+    guid: interop_value(&reg, GUID_AT)?,
+    name: interop_value(&reg, NAME_AT),
+  })
+}
+
+/// One value `reg.exe` reads from `HKLM`, given `INTEROP_WAIT` to answer.
+fn interop_value(reg: &Path, (key, value): (&str, &str)) -> Option<String> {
   let mut child = std::process::Command::new(reg)
-    .args(["query", "HKLM\\SOFTWARE\\Microsoft\\Cryptography", "/v", "MachineGuid"])
+    .args(["query", &format!("HKLM\\{key}"), "/v", value])
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::piped())
     .stderr(std::process::Stdio::null())
@@ -216,14 +270,14 @@ fn interop_guid() -> Option<String> {
   }
   let mut out = String::new();
   std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
-  guid_in_reg_output(&out)
+  value_in_reg_output(&out, value)
 }
 
-/// The value `reg.exe query ... /v MachineGuid` printed, from its line naming the value.
-fn guid_in_reg_output(output: &str) -> Option<String> {
+/// The value `reg.exe query ... /v <value>` printed, from its line naming the value.
+fn value_in_reg_output(output: &str, value: &str) -> Option<String> {
   output
     .lines()
-    .find(|line| line.trim_start().starts_with("MachineGuid"))
+    .find(|line| line.split_whitespace().next() == Some(value))
     .and_then(|line| line.split_whitespace().last())
     .map(str::to_owned)
 }
@@ -256,20 +310,20 @@ mod tests {
   /// Stand-in sources: the ids they hold, and how many interop reads were asked of them.
   #[derive(Default)]
   struct Stand {
-    registry: Option<&'static str>,
-    interop: Option<&'static str>,
+    registry: Option<WindowsIds>,
+    interop: Option<WindowsIds>,
     files: HashMap<PathBuf, String>,
     interop_reads: Cell<usize>,
   }
 
   impl Sources for Stand {
-    fn registry(&self) -> Option<String> {
-      self.registry.map(str::to_owned)
+    fn registry(&self) -> Option<WindowsIds> {
+      self.registry.clone()
     }
 
-    fn interop(&self) -> Option<String> {
+    fn interop(&self) -> Option<WindowsIds> {
       self.interop_reads.set(self.interop_reads.get() + 1);
-      self.interop.map(str::to_owned)
+      self.interop.clone()
     }
 
     // The stand-in's own files, and the test's kept file under the temporary folder; never the machine's own ids.
@@ -305,6 +359,27 @@ mod tests {
 
   const GUID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
+  /// A PC installed from the image whose `MachineGuid` is `GUID`, under the computer name given.
+  fn pc(name: &str) -> Option<WindowsIds> {
+    Some(WindowsIds {
+      guid: GUID.to_owned(),
+      name: Some(name.to_owned()),
+    })
+  }
+
+  fn windows(ids: Option<WindowsIds>) -> Option<String> {
+    let folder = Folder::new("windows");
+    read(
+      Host::Windows,
+      &folder.kept(),
+      &Stand {
+        registry: ids,
+        ..Stand::default()
+      },
+    )
+    .fingerprint
+  }
+
   #[test]
   fn the_fingerprint_is_a_short_hash_of_the_trimmed_lowercased_id_never_the_id() {
     let fingerprint = hashed(GUID).unwrap();
@@ -316,26 +391,31 @@ mod tests {
   }
 
   #[test]
+  fn pcs_cloned_from_one_image_are_told_apart_by_their_computer_names() {
+    let team_lead = windows(pc("PC-0067"));
+    assert!(team_lead.is_some());
+    assert_ne!(team_lead, windows(pc("PC-0070")));
+    assert_eq!(team_lead, windows(pc(" pc-0067\r\n")));
+    // A name that could not be read leaves the GUID alone, as an agent of an earlier build named it.
+    let unnamed = WindowsIds {
+      guid: GUID.to_owned(),
+      name: None,
+    };
+    assert_eq!(windows(Some(unnamed)), hashed(GUID));
+  }
+
+  #[test]
   fn a_wsl_agent_and_a_windows_agent_of_one_pc_name_one_machine() {
     let folder = Folder::new("one-pc");
-    let windows = read(
-      Host::Windows,
-      &folder.kept(),
-      &Stand {
-        registry: Some(GUID),
-        ..Stand::default()
-      },
-    );
     let wsl = read(
       Host::Wsl,
       &folder.kept(),
       &Stand {
-        interop: Some(GUID),
+        interop: pc("PC-0067"),
         ..Stand::default()
       },
     );
-    assert_eq!(windows.fingerprint, hashed(GUID));
-    assert_eq!(wsl.fingerprint, windows.fingerprint);
+    assert_eq!(wsl.fingerprint, windows(pc("PC-0067")));
     assert_eq!(wsl.unkept, None);
   }
 
@@ -343,20 +423,43 @@ mod tests {
   fn inside_wsl_the_host_is_asked_once_and_every_later_start_reads_the_kept_fingerprint() {
     let folder = Folder::new("kept");
     let first = Stand {
-      interop: Some(GUID),
+      interop: pc("PC-0067"),
       ..Stand::default()
     };
     let read_first = read(Host::Wsl, &folder.kept(), &first);
     assert_eq!(first.interop_reads.get(), 1);
-    assert_eq!(std::fs::read_to_string(folder.kept()).ok(), hashed(GUID));
+    assert_eq!(std::fs::read_to_string(folder.kept()).ok(), read_first.fingerprint);
 
     let later = Stand {
-      interop: Some("another-id"),
+      interop: pc("PC-0070"),
       ..Stand::default()
     };
     let read_later = read(Host::Wsl, &folder.kept(), &later);
     assert_eq!(later.interop_reads.get(), 0, "a kept fingerprint starts nothing");
     assert_eq!(read_later.fingerprint, read_first.fingerprint);
+  }
+
+  #[test]
+  fn inside_wsl_a_host_whose_name_is_unread_is_named_by_its_guid_for_that_start_alone() {
+    let folder = Folder::new("unnamed");
+    let unnamed = Stand {
+      interop: Some(WindowsIds {
+        guid: GUID.to_owned(),
+        name: None,
+      }),
+      ..Stand::default()
+    };
+    let reading = read(Host::Wsl, &folder.kept(), &unnamed);
+    assert_eq!(reading.fingerprint, hashed(GUID));
+    assert!(reading.unkept.is_some_and(|reason| reason.contains("computer name")));
+    assert!(!folder.kept().exists());
+
+    let named = Stand {
+      interop: pc("PC-0067"),
+      ..Stand::default()
+    };
+    assert_eq!(read(Host::Wsl, &folder.kept(), &named).fingerprint, windows(pc("PC-0067")));
+    assert!(folder.kept().exists());
   }
 
   #[test]
@@ -373,11 +476,12 @@ mod tests {
 
     // A later start that reaches interop keeps the host's.
     let reached = Stand {
-      interop: Some(GUID),
+      interop: pc("PC-0067"),
       ..Stand::default()
     };
-    assert_eq!(read(Host::Wsl, &folder.kept(), &reached).fingerprint, hashed(GUID));
-    assert_eq!(std::fs::read_to_string(folder.kept()).ok(), hashed(GUID));
+    let host = windows(pc("PC-0067"));
+    assert_eq!(read(Host::Wsl, &folder.kept(), &reached).fingerprint, host);
+    assert_eq!(std::fs::read_to_string(folder.kept()).ok(), host);
   }
 
   #[test]
@@ -386,12 +490,13 @@ mod tests {
     std::fs::create_dir_all(folder.kept().parent().unwrap()).unwrap();
     std::fs::write(folder.kept(), "not a fingerprint").unwrap();
     let stand = Stand {
-      interop: Some(GUID),
+      interop: pc("PC-0067"),
       ..Stand::default()
     };
-    assert_eq!(read(Host::Wsl, &folder.kept(), &stand).fingerprint, hashed(GUID));
+    let host = windows(pc("PC-0067"));
+    assert_eq!(read(Host::Wsl, &folder.kept(), &stand).fingerprint, host);
     assert_eq!(stand.interop_reads.get(), 1);
-    assert_eq!(std::fs::read_to_string(folder.kept()).ok(), hashed(GUID));
+    assert_eq!(std::fs::read_to_string(folder.kept()).ok(), host);
   }
 
   #[test]
@@ -399,7 +504,7 @@ mod tests {
     let folder = Folder::new("linux");
     let dbus = Stand {
       files: HashMap::from([(PathBuf::from("/var/lib/dbus/machine-id"), "d-bus-id".to_owned())]),
-      interop: Some(GUID),
+      interop: pc("PC-0067"),
       ..Stand::default()
     };
     assert_eq!(read(Host::Linux, &folder.kept(), &dbus).fingerprint, hashed("d-bus-id"));
@@ -425,11 +530,13 @@ mod tests {
   }
 
   #[test]
-  fn the_guid_is_read_from_the_line_reg_prints_for_the_value() {
-    let output = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\r\n\r\n";
-    assert_eq!(guid_in_reg_output(output).as_deref(), Some(GUID));
+  fn each_value_is_read_from_the_line_reg_prints_for_it() {
+    let guid = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Cryptography\r\n    MachineGuid    REG_SZ    0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0\r\n\r\n";
+    assert_eq!(value_in_reg_output(guid, "MachineGuid").as_deref(), Some(GUID));
+    let name = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName\r\n    ComputerName    REG_SZ    PC-0067\r\n\r\n";
+    assert_eq!(value_in_reg_output(name, "ComputerName").as_deref(), Some("PC-0067"));
     assert_eq!(
-      guid_in_reg_output("ERROR: The system was unable to find the specified registry key"),
+      value_in_reg_output("ERROR: The system was unable to find the specified registry key", "MachineGuid"),
       None
     );
   }

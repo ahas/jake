@@ -158,8 +158,9 @@ flowchart TD
   its config directory beside `settings.json`, so the hub tells it from an installed agent of the same
   name (「One agent per name」). Where the file cannot be written the app makes an id for this run alone.
 - **Its hello names the machine** by the same fingerprint an installed agent on the machine reports,
-  read as the app starts: from the registry on Windows, from the machine id on Linux, and inside WSL
-  from the Windows host's id, kept once read in `agent-machine` beside `agent-instance`.
+  read as the app starts: from the registry's `MachineGuid` and computer name on Windows, so two PCs
+  cloned from one image are two machines, from the machine id on Linux, and inside WSL from the Windows
+  host's ids, kept once read in `agent-machine-fingerprint` beside `agent-instance`.
 - **A pairing that fails is offered again,** by a button on the local page; the app never asks the
   console for pairings in a loop of its own.
 

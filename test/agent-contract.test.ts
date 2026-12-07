@@ -304,7 +304,7 @@ function wslAgent(hubUrl: string, powershell: string): AgentProcess {
   const home = tempDir();
   const data = join(home, ".local", "share", "jake");
   mkdirSync(data, { recursive: true });
-  writeFileSync(join(data, "machine"), "f".repeat(32));
+  writeFileSync(join(data, "machine-fingerprint"), "f".repeat(32));
   return agent(hubUrl, { JAKE_WSL: "1", JAKE_WINDOWS_POWERSHELL: powershell }, home);
 }
 

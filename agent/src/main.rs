@@ -101,7 +101,8 @@ impl Start {
   /// This machine's fingerprint, kept in the data directory where reading it starts a Windows program
   /// (docs/architecture.md, 「The machine's fingerprint」).
   fn machine(&self) -> Option<String> {
-    let path = PathBuf::from(Platform::HOST.join(&Platform::HOST.data_dir(&self.env), &["machine"]));
+    let path =
+      PathBuf::from(Platform::HOST.join(&Platform::HOST.data_dir(&self.env), &["machine-fingerprint"]));
     let reading = machine::fingerprint(&path);
     if let Some(reason) = reading.unkept {
       self.log.warn("machine-not-kept", json!({ "reason": reason }));

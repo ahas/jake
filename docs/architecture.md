@@ -169,23 +169,29 @@ main-host. This document is the canonical statement of how the pieces fit; the c
 
 - The machine a hello names is the first 32 hex digits of SHA-256 over the prefix `jake-machine:` and
   the machine's own id, trimmed and lowercased; the raw id never leaves the machine.
-- **On Windows** the id is the `MachineGuid` value under `HKLM\SOFTWARE\Microsoft\Cryptography`, read
-  through the registry in-process, with no program started.
+- **On Windows** the id is the `MachineGuid` value under `HKLM\SOFTWARE\Microsoft\Cryptography` joined
+  with a colon to the computer name, the `ComputerName` value under
+  `HKLM\SYSTEM\CurrentControlSet\Control\ComputerName\ActiveComputerName`, both read through the registry
+  in-process, with no program started. PCs installed from one cloned Windows image carry the image's
+  `MachineGuid` alike, and their computer names, which one network needs to differ, tell them apart; the
+  `MachineGuid` alone names a PC whose computer name cannot be read.
 - **On Linux** it is `/etc/machine-id`, else `/var/lib/dbus/machine-id`.
-- **Inside WSL** it is the Windows host's `MachineGuid`, so a WSL agent and a Windows agent of one PC
-  name one machine. Reading it from Linux starts a Windows program through interop, and every interop
-  start costs Windows dearly, so it is read at most once per agent start and kept, as the fingerprint,
-  in the file `machine` in the agent's data directory; every later start reads that file and starts
-  nothing. Interop is tried only where its handler is registered. Where it cannot be reached and no
-  file stands, the distribution's own machine id stands in for that start and nothing is kept, so a
-  later start that reaches interop still keeps the host's. The agent's systemd service may have no
+- **Inside WSL** it is the Windows host's id, read as on Windows, so a WSL agent and a Windows agent of
+  one PC name one machine. Reading it from Linux starts a Windows program through interop, `reg.exe` once
+  for each of the two values, and every interop start costs Windows dearly, so it is read at most once
+  per agent start and kept, as the fingerprint, in the file `machine-fingerprint` in the agent's data
+  directory; every later start reads that file and starts nothing, so a PC renamed later keeps the name
+  it was first read under until that file goes with its install. Interop is tried only where its handler
+  is registered. Where it gives the `MachineGuid` but no computer name, the `MachineGuid` alone stands in
+  for that start, and where it cannot be reached at all the distribution's own machine id does; either
+  way nothing is kept, so a later start that reads both still keeps the host's. The agent's systemd service may have no
   interop, so the install, run from a WSL shell that has it, keeps the file first (docs/install.md,
   「One Jake per machine」). `JAKE_WSL`, where it speaks, is the host's own word ahead of the kernel's:
   a host named `0` reads its Linux ids and starts no Windows program at all, and one named `1` is read
   as this bullet describes even where its kernel says nothing of WSL.
 - The installed agent sends its fingerprint in every hello of its run; the uninstaller's leave notice
   sends none, so a leave is never refused for the machine. The desktop app's built-in agent reads the
-  same way, keeping its file, `agent-machine`, beside its instance in the app's config directory.
+  same way, keeping its file, `agent-machine-fingerprint`, beside its instance in the app's config directory.
 
 ## Configuration and secrets
 
