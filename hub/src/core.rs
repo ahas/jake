@@ -1905,6 +1905,39 @@ mod tests {
     assert_eq!(reject.as_deref(), Some(NAME_HELD_REASON));
   }
 
+  // A build that reads the machine anew, as one that tells PCs cloned from one Windows image apart does, brings a
+  // fingerprint of another recipe: the paired agent's redial under its own name and instance replaces its
+  // connection on the new fingerprint, nothing holds that one against it, and the agent of a cloned PC it held
+  // off attaches beside it (docs/architecture.md, 「The machine's fingerprint」).
+  #[tokio::test]
+  async fn a_redial_bringing_a_new_fingerprint_reattaches_and_lets_the_cloned_pc_beside_it() {
+    let hub = hub(CAP);
+    let (first, mut first_queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
+    hub.on_message(&first, &built_in_hello("u70", "app-70", "cloned"));
+    while first_queue.try_recv().is_ok() {}
+    let (refused, mut refused_queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
+    hub.on_message(&refused, &built_in_hello("u67", "app-67", "cloned"));
+    assert_eq!(kinds(&queued(&mut refused_queue)), ["reject"]);
+
+    let (updated, mut updated_queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
+    hub.on_message(&updated, &built_in_hello("u70", "app-70", "pc-70"));
+    assert_eq!(kinds(&queued(&mut updated_queue)), ["welcome"]);
+    assert_eq!(closed_with(&mut first_queue), Some(CLOSE_HUB_INITIATED));
+
+    let (beside, mut beside_queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
+    hub.on_message(&beside, &built_in_hello("u67", "app-67", "pc-67"));
+    assert_eq!(kinds(&queued(&mut beside_queue)), ["welcome"]);
+    assert_eq!(closed_with(&mut updated_queue), None);
+    let status = hub.status(&Reach::All);
+    let machines: Vec<(&str, &Value)> = status["agents"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|agent| (agent["name"].as_str().unwrap(), &agent["machine"]))
+      .collect();
+    assert_eq!(machines, [("u67", &json!("pc-67")), ("u70", &json!("pc-70"))]);
+  }
+
   #[tokio::test]
   async fn a_hello_naming_no_machine_or_another_machine_attaches_beside_the_holder() {
     let hub = hub(CAP);
