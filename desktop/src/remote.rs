@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use jake_agent::Log;
+use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -17,11 +18,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
 
 use crate::channel::{Channel, Feeds};
-use crate::controller::{Controller, show_console};
+use crate::controller::{Controller, show_console, show_page};
+use crate::desk::{Desk, Told};
 use crate::follow::follow;
 use crate::link::{Invitation, Invited};
 use crate::navigation::Navigation;
-use crate::pairing::Console;
+use crate::pairing::{Console, Pc};
 use crate::settings::{Change, Key, SettingsFile, SettingsView, Switch, Switches};
 use crate::sign_in::{Alignment, Registration};
 use crate::status::{AgentState, Status, View};
@@ -38,6 +40,8 @@ const TRAY: &str = "tray";
 struct Shared {
   /// The console the app runs on, none while the settings name no server.
   console: Option<Arc<Console>>,
+  /// The account signed in on the app's window and the PC's pairing, none while the settings name no server.
+  desk: Option<Arc<Desk>>,
   log: Log,
   status: watch::Sender<Status>,
   retries: mpsc::Sender<()>,
@@ -144,15 +148,59 @@ async fn set_console(app: AppHandle, address: String) -> Result<bool, String> {
   change_console(&app, &address).await
 }
 
-/// Pair again, or look again for an installed agent or a credential store.
+/// Look again for an installed agent or a credential store.
 #[tauri::command]
 fn retry(shared: State<'_, Shared>) {
   let _ = shared.retries.try_send(());
 }
 
+/// Sign in on the console again from the bundled page, or with another account, which signs the account signed in out
+/// first; the console then tells the app who signed in, which connects the PC for them (docs/desktop.md, 「Signing in
+/// on the app」).
+#[tauri::command]
+async fn sign_in(app: AppHandle, shared: State<'_, Shared>, other: bool) -> Result<(), ()> {
+  if let Some(console) = &shared.console {
+    let page = navigation::login_page(console.base(), other);
+    show_page(console, &page, &MainWindow(app), &shared.status, &shared.log).await;
+  }
+  Ok(())
+}
+
+/// What the app answers the console of the PC's pairing: the code the console approves for the account signing in or
+/// signed in, none where it needs none.
+#[derive(Serialize)]
+struct PairingAnswer {
+  pairing: Option<String>,
+}
+
+/// The code of the PC's open pairing, a pairing asked where none is open, which the sign-in on the app's window carries
+/// so the PC connects for the account that signs in (docs/desktop.md, 「Signing in on the app」); none where the
+/// console cannot be asked.
+#[tauri::command]
+async fn desktop_pairing(shared: State<'_, Shared>) -> Result<PairingAnswer, ()> {
+  let pairing = match &shared.desk {
+    Some(desk) => desk.code().await.ok(),
+    None => None,
+  };
+  Ok(PairingAnswer { pairing })
+}
+
+/// The console says who is signed in on the app's window, by the account's user id, none once nobody is: the PC is
+/// served for that account, and nobody signed in serves none. For an account whose machine the app does not keep, the
+/// answer is the code the console approves for it (docs/desktop.md, 「Signing in on the app」).
+#[tauri::command]
+async fn desktop_session(shared: State<'_, Shared>, account: Option<String>) -> Result<PairingAnswer, ()> {
+  let account = account.filter(|account| !account.is_empty());
+  let pairing = match &shared.desk {
+    Some(desk) => desk.tell(account).await,
+    None => None,
+  };
+  Ok(PairingAnswer { pairing })
+}
+
 /// Connect this PC to the server again, from the console's sign-in page in the app's window: the credential paired
-/// with the server forgotten and the app started again on it, which pairs anew and shows a code (docs/desktop.md,
-/// 「Connecting this PC again」).
+/// with the server forgotten and the app started again on it, which connects the PC once an account signs in on it
+/// (docs/desktop.md, 「Connecting this PC again」).
 #[tauri::command]
 async fn reconnect(app: AppHandle) -> Result<(), String> {
   reconnect_here(&app, None).await
@@ -254,7 +302,7 @@ async fn move_to(app: &AppHandle, console: Url, invitation: Option<&Invitation>)
 
 /// Connect this PC to the server it runs on again (docs/desktop.md, 「Connecting this PC again」): the credential paired
 /// with it forgotten, an invitation a link carried kept for the new start, which pairs with it at once, and the app
-/// started again on the same server, which pairs anew where no invitation came, showing its code.
+/// started again on the same server, which connects the PC once an account signs in on it.
 async fn reconnect_here(app: &AppHandle, invitation: Option<&Invitation>) -> Result<(), String> {
   let shared = app.state::<Shared>();
   let Some(console) = shared.console.as_ref().map(|console| console.base().clone()) else {
@@ -374,18 +422,19 @@ fn authority(server: &Url) -> String {
   }
 }
 
-/// Hand an invitation for the server the app runs on to the course: a pairing open or opening is approved with
-/// it, and a course stopped on a failed pairing pairs again; whether it was handed. A machine already paired has
-/// nothing to pair, and its caller asks whether to connect this PC again for the invitation.
+/// Hand an invitation for the server the app runs on to the course, which approves the PC's pairing with it; whether
+/// it was handed. A machine serving has nothing to pair, and its caller asks whether to connect this PC again for the
+/// invitation.
 fn hand_to_course(shared: &Shared, invitation: Invitation) -> bool {
   let agent = shared.status.borrow().agent.clone();
   match agent {
-    AgentState::Starting | AgentState::Pairing { .. } | AgentState::PairingFailed(_) => {
+    AgentState::Starting
+    | AgentState::SignedOut
+    | AgentState::Joining
+    | AgentState::PairingFailed(_)
+    | AgentState::Removed => {
       shared.log.info("invitation-handed", json!({ "server": invitation.server.as_str() }));
       shared.invitations.send_replace(Some(Invited::new(invitation.invite)));
-      if matches!(agent, AgentState::PairingFailed(_)) {
-        let _ = shared.retries.try_send(());
-      }
       true
     }
     state => {
@@ -519,7 +568,8 @@ fn quit(app: &AppHandle) {
   });
 }
 
-/// Whether the app is quiet enough to be replaced: no window shown, no pairing open and nothing the agent carries.
+/// Whether the app is quiet enough to be replaced: no window shown, the PC not being connected and nothing the agent
+/// carries.
 fn idle(app: &AppHandle) -> bool {
   let Some(shared) = app.try_state::<Shared>() else {
     return false;
@@ -527,8 +577,8 @@ fn idle(app: &AppHandle) -> bool {
   let hidden = app
     .get_webview_window(MAIN_WINDOW)
     .is_none_or(|window| !window.is_visible().unwrap_or(true));
-  let pairing = matches!(shared.status.borrow().agent, AgentState::Pairing { .. });
-  hidden && !pairing && *shared.carrying.borrow() == 0
+  let joining = matches!(shared.status.borrow().agent, AgentState::Joining);
+  hidden && !joining && *shared.carrying.borrow() == 0
 }
 
 /// Act on an item of the tray's menu.
@@ -757,22 +807,47 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   tauri::async_runtime::spawn(follow(switches.subscribe(), status.subscribe(), awake::wanted, awake));
   tauri::async_runtime::spawn(awake::hold(staying_awake, log.clone()));
 
-  // The window's title and the tray's tooltip follow the status, and a pairing, which needs the
-  // person, shows the window.
+  // The built-in agent's hello names the app's own instance, kept beside the settings (docs/desktop.md, 「Signing in on
+  // the app」).
+  let (instance, unkept) =
+    jake_agent::instance::kept_at(&app.path().app_config_dir()?.join("agent-instance"));
+  if let Some(reason) = unkept {
+    log.warn("instance-not-kept", json!({ "reason": reason }));
+  }
+  // It names the machine too, kept beside the instance where reading it starts a Windows program (docs/desktop.md,
+  // 「Signing in on the app」).
+  let machine =
+    jake_agent::machine::fingerprint(&app.path().app_config_dir()?.join("agent-machine-fingerprint"));
+  if let Some(reason) = &machine.unkept {
+    log.warn("machine-not-kept", json!({ "reason": reason }));
+  }
+
+  // The PC's pairing is asked with its fingerprint and its computer name, which its node is shown by (docs/desktop.md,
+  // 「Signing in on the app」).
+  let pc = Pc {
+    machine: machine.fingerprint.clone(),
+    computer: jake_agent::machine::computer_name(),
+  };
+  let desk = console.clone().map(|console| {
+    let vault = Arc::new(Vault::for_console(console.base()));
+    (Desk::new(console, vault.clone(), pc, log.clone()), vault)
+  });
+
+  // The tray's tooltip follows the status, and the console saying nobody is signed in shows the window, since the PC
+  // connects only once somebody signs in on it.
   let mut shown = status.subscribe();
   let handle = app.handle().clone();
+  let saying = desk.as_ref().map(|(desk, _)| desk.told());
   tauri::async_runtime::spawn(async move {
-    let mut pairing = false;
+    let mut signed_out = false;
     loop {
       let now = shown.borrow_and_update().clone();
-      let pairs = matches!(now.agent, AgentState::Pairing { .. });
-      if pairs && !pairing {
+      let out = now.agent == AgentState::SignedOut
+        && saying.as_ref().is_some_and(|told| *told.borrow() == Told::SignedOut);
+      if out && !signed_out {
         reveal(&handle);
       }
-      pairing = pairs;
-      if let Some(window) = handle.get_webview_window(MAIN_WINDOW) {
-        let _ = window.set_title(&now.title());
-      }
+      signed_out = out;
       if let Some(tray) = handle.tray_by_id(TRAY) {
         let _ = tray.set_tooltip(Some(now.tooltip()));
       }
@@ -782,28 +857,14 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
     }
   });
 
-  // The built-in agent's hello names the app's own instance, kept beside the settings (docs/desktop.md, 「Pairing」).
-  let (instance, unkept) =
-    jake_agent::instance::kept_at(&app.path().app_config_dir()?.join("agent-instance"));
-  if let Some(reason) = unkept {
-    log.warn("instance-not-kept", json!({ "reason": reason }));
-  }
-  // It names the machine too, kept beside the instance where reading it starts a Windows program (docs/desktop.md,
-  // 「Pairing」).
-  let machine =
-    jake_agent::machine::fingerprint(&app.path().app_config_dir()?.join("agent-machine-fingerprint"));
-  if let Some(reason) = &machine.unkept {
-    log.warn("machine-not-kept", json!({ "reason": reason }));
-  }
-
   // The course runs on a named server alone; with none, the bundled page asks for one and the app starts
   // again on it.
-  let course = console.clone().map(|console| {
-    let vault = Arc::new(Vault::for_console(console.base()));
+  let course = console.clone().zip(desk.clone()).map(|(console, (desk, vault))| {
     tauri::async_runtime::spawn(
       Controller {
         console,
         vault,
+        desk,
         log: log.clone(),
         window: Arc::new(MainWindow(app.handle().clone())),
         status: status.clone(),
@@ -848,6 +909,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   };
   app.manage(Shared {
     console,
+    desk: desk.map(|(desk, _)| desk),
     log,
     status,
     retries,
@@ -918,11 +980,14 @@ pub fn main() {
       status,
       console,
       retry,
+      sign_in,
       switch_agent,
       settings,
       change_setting,
       set_console,
-      reconnect
+      reconnect,
+      desktop_pairing,
+      desktop_session
     ])
     .setup(move |app| setup(app, updates))
     .build(context)

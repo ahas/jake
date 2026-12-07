@@ -1,4 +1,5 @@
-// The console's device pairing as the app's Rust side speaks it: ask, show the approval page, poll.
+// The console's device pairing as the app's Rust side speaks it: ask for the PC, then read until the sign-in on the
+// app approves it.
 
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use tokio::time::{Instant, sleep};
 use url::Url;
 
 /// How long a pairing lives on the console's side.
-const PAIRING_LIFETIME: Duration = Duration::from_secs(10 * 60);
+pub const PAIRING_LIFETIME: Duration = Duration::from_secs(10 * 60);
 /// How long past the lifetime the app keeps polling, for a clock that runs a little apart.
 const LIFETIME_MARGIN: Duration = Duration::from_secs(30);
 /// How long one request to the console may take.
@@ -16,13 +17,27 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// The shortest pause between polls, whatever the console asks for.
 const POLL_FLOOR: Duration = Duration::from_secs(1);
 
-/// The machine a pairing was approved for: its name, its own credential and the hub it dials.
+/// The machine a pairing was approved for: the account that approved it, its name, its own credential and the hub it
+/// dials. A machine kept before the console named the account reads with none.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Machine {
+  #[serde(default)]
+  pub user: Option<String>,
   pub node: String,
   pub credential: String,
   pub hub_url: String,
+}
+
+/// The PC a pairing is asked for: its machine fingerprint, which tells one account's PCs apart, and its computer name,
+/// which its node is shown by (docs/desktop.md, 「Signing in on the app」).
+#[derive(Clone, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Pc {
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub machine: Option<String>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub computer: Option<String>,
 }
 
 impl Machine {
@@ -46,11 +61,10 @@ impl Machine {
   }
 }
 
-/// A pairing the console opened: what the app keeps, and what it shows.
+/// A pairing the console opened: the id the app reads it by, and the code the console approves it by.
 pub struct Pairing {
   pub id: String,
   pub code: String,
-  pub approve_url: Url,
   pub poll_after: Duration,
 }
 
@@ -76,7 +90,6 @@ enum Poll {
 struct Opened {
   pairing: String,
   code: String,
-  approve_url: String,
   poll_after_seconds: u64,
 }
 
@@ -92,7 +105,7 @@ impl Console {
     Self::with_poll_floor(base, POLL_FLOOR)
   }
 
-  fn with_poll_floor(base: Url, poll_floor: Duration) -> Self {
+  pub(crate) fn with_poll_floor(base: Url, poll_floor: Duration) -> Self {
     let http = reqwest::Client::builder()
       .timeout(REQUEST_TIMEOUT)
       .user_agent(format!("jake-desktop/{}", crate::VERSION))
@@ -145,11 +158,8 @@ impl Console {
     }
   }
 
-  /// Ask for a pairing, hand it to `shown` once it is open, and poll it until it is approved, refused
-  /// or expired.
-  pub async fn pair(&self, shown: impl FnOnce(&Pairing)) -> Result<Machine, PairingError> {
-    let pairing = self.open().await?;
-    shown(&pairing);
+  /// Read the open pairing until it is approved, refused or expired.
+  pub async fn wait(&self, pairing: &Pairing) -> Result<Machine, PairingError> {
     let deadline = Instant::now() + PAIRING_LIFETIME + LIFETIME_MARGIN;
     loop {
       sleep(pairing.poll_after).await;
@@ -203,22 +213,15 @@ impl Console {
       .expect("a relative path joins onto the console's address")
   }
 
-  async fn open(&self) -> Result<Pairing, PairingError> {
+  /// Ask the console for a pairing of the PC.
+  pub async fn open(&self, pc: &Pc) -> Result<Pairing, PairingError> {
     let unreachable = |error: reqwest::Error| PairingError::Unreachable(error.to_string());
-    let response = self.http.post(self.pairings()).send().await.map_err(unreachable)?;
+    let response = self.http.post(self.pairings()).json(pc).send().await.map_err(unreachable)?;
     let response = response.error_for_status().map_err(unreachable)?;
     let opened: Opened = response.json().await.map_err(|error| PairingError::Invalid(error.to_string()))?;
-    let approve_url = self
-      .base
-      .join(&opened.approve_url)
-      .map_err(|error| PairingError::Invalid(format!("the approval page's address: {error}")))?;
-    if approve_url.origin() != self.base.origin() {
-      return Err(PairingError::Invalid("the approval page is not on the console's origin".into()));
-    }
     Ok(Pairing {
       id: opened.pairing,
       code: opened.code,
-      approve_url,
       poll_after: Duration::from_secs(opened.poll_after_seconds).max(self.poll_floor),
     })
   }
@@ -259,7 +262,8 @@ mod tests {
   #[derive(Clone)]
   struct StandIn {
     approved: serde_json::Value,
-    approve_url: String,
+    /// The body of the last ask for a pairing.
+    asked: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
     /// The answers to the polls in order; the last one repeats.
     polls: Arc<Vec<Status>>,
     polled: Arc<AtomicUsize>,
@@ -268,8 +272,13 @@ mod tests {
   impl StandIn {
     fn approving(polls: &[Status]) -> Self {
       Self {
-        approved: json!({ "node": "u7", "credential": format!("u7.{MAC}"), "hubUrl": "wss://hub.example" }),
-        approve_url: "desktop/pair?code=K3-9Q".into(),
+        approved: json!({
+          "user": "7",
+          "node": "u7",
+          "credential": format!("u7.{MAC}"),
+          "hubUrl": "wss://hub.example",
+        }),
+        asked: Arc::default(),
         polls: Arc::new(polls.to_vec()),
         polled: Arc::new(AtomicUsize::new(0)),
       }
@@ -291,13 +300,25 @@ mod tests {
     }
   }
 
-  async fn open(State(stand_in): State<StandIn>) -> Json<serde_json::Value> {
-    Json(json!({
-      "pairing": "p-1",
-      "code": "K3-9Q",
-      "approveUrl": stand_in.approve_url,
-      "pollAfterSeconds": 0,
-    }))
+  async fn open(
+    State(stand_in): State<StandIn>,
+    Json(body): Json<serde_json::Value>,
+  ) -> Json<serde_json::Value> {
+    *stand_in.asked.lock().unwrap() = Some(body);
+    Json(json!({ "pairing": "p-1", "code": "K3-9Q", "pollAfterSeconds": 0 }))
+  }
+
+  fn pc() -> Pc {
+    Pc {
+      machine: Some("0f1e2d3c4b5a69788796a5b4c3d2e1f0".into()),
+      computer: Some("STUDY-PC".into()),
+    }
+  }
+
+  /// A pairing asked of `console` and read to its end.
+  async fn paired(console: &Console) -> Result<Machine, PairingError> {
+    let pairing = console.open(&pc()).await?;
+    console.wait(&pairing).await
   }
 
   async fn poll(State(stand_in): State<StandIn>, Path(pairing): Path<String>) -> Response {
@@ -310,25 +331,35 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn an_approved_pairing_yields_the_machine_after_the_waiting_polls() {
+  async fn a_pairing_asked_for_the_pc_yields_the_approving_accounts_machine_after_the_waiting_polls() {
     let stand_in = StandIn::approving(&[Status::ACCEPTED, Status::ACCEPTED, Status::OK]);
-    let polled = stand_in.polled.clone();
+    let (polled, asked) = (stand_in.polled.clone(), stand_in.asked.clone());
     let console = stand_in.serve().await;
-    let mut shown = None;
 
-    let machine = console
-      .pair(|pairing| shown = Some((pairing.code.clone(), pairing.approve_url.clone())))
-      .await
-      .unwrap();
+    let pairing = console.open(&pc()).await.unwrap();
+    assert_eq!(pairing.code, "K3-9Q");
+    assert_eq!(
+      asked.lock().unwrap().take(),
+      Some(json!({ "machine": "0f1e2d3c4b5a69788796a5b4c3d2e1f0", "computer": "STUDY-PC" }))
+    );
+    let machine = console.wait(&pairing).await.unwrap();
 
+    assert_eq!(machine.user.as_deref(), Some("7"));
     assert_eq!(machine.node, "u7");
     assert_eq!(machine.credential, format!("u7.{MAC}"));
     assert_eq!(machine.hub_url, "wss://hub.example");
     assert_eq!(polled.load(Ordering::SeqCst), 3);
-    let (code, approve_url) = shown.unwrap();
-    assert_eq!(code, "K3-9Q");
-    assert_eq!(approve_url.path(), "/bmo/desktop/pair");
-    assert_eq!(approve_url.query(), Some("code=K3-9Q"));
+
+    console.open(&Pc::default()).await.unwrap();
+    assert_eq!(asked.lock().unwrap().take(), Some(json!({})));
+  }
+
+  #[test]
+  fn a_machine_kept_before_the_console_named_the_account_reads_with_none() {
+    let kept = format!(r#"{{"node":"u7","credential":"u7.{MAC}","hubUrl":"wss://hub.example"}}"#);
+    let machine: Machine = serde_json::from_str(&kept).unwrap();
+    assert_eq!(machine.user, None);
+    assert_eq!(machine.node, "u7");
   }
 
   const INVITE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -372,7 +403,7 @@ mod tests {
   async fn an_expired_refused_or_already_read_pairing_yields_nothing() {
     for status in [Status::GONE, Status::NOT_FOUND] {
       let console = StandIn::approving(&[Status::ACCEPTED, status]).serve().await;
-      assert_eq!(console.pair(|_| {}).await.err(), Some(PairingError::Gone));
+      assert_eq!(paired(&console).await.err(), Some(PairingError::Gone));
     }
   }
 
@@ -381,17 +412,7 @@ mod tests {
     let mut stand_in = StandIn::approving(&[Status::OK]);
     stand_in.approved["credential"] = json!(format!("u8.{MAC}"));
     let console = stand_in.serve().await;
-    assert!(matches!(console.pair(|_| {}).await, Err(PairingError::Invalid(_))));
-  }
-
-  #[tokio::test]
-  async fn an_approval_page_off_the_consoles_origin_is_refused_before_it_is_shown() {
-    let mut stand_in = StandIn::approving(&[Status::OK]);
-    stand_in.approve_url = "https://elsewhere.example/desktop/pair?code=K3-9Q".into();
-    let console = stand_in.serve().await;
-    let mut shown = false;
-    assert!(matches!(console.pair(|_| shown = true).await, Err(PairingError::Invalid(_))));
-    assert!(!shown);
+    assert!(matches!(paired(&console).await, Err(PairingError::Invalid(_))));
   }
 
   #[tokio::test]
@@ -439,6 +460,7 @@ mod tests {
   #[test]
   fn a_hub_address_that_is_not_a_websocket_is_refused() {
     let machine = Machine {
+      user: Some("7".into()),
       node: "u7".into(),
       credential: format!("u7.{MAC}"),
       hub_url: "https://hub.example".into(),

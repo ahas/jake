@@ -188,6 +188,29 @@ fn keep(path: &Path, fingerprint: &str) -> Result<(), String> {
   }
 }
 
+/// The machine's computer name, the name a person knows the PC by and its node is shown by: on Windows the active
+/// computer name, elsewhere the host name; none where it cannot be read or is empty.
+pub fn computer_name() -> Option<String> {
+  #[cfg(windows)]
+  let name = registry_value(NAME_AT);
+  #[cfg(unix)]
+  let name = host_name();
+  #[cfg(not(any(windows, unix)))]
+  let name = None;
+  name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty())
+}
+
+#[cfg(unix)]
+fn host_name() -> Option<String> {
+  let mut buffer = [0u8; 256];
+  // SAFETY: the buffer outlives the call and its length is passed with it, which the call writes no further than.
+  if unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) } != 0 {
+    return None;
+  }
+  let end = buffer.iter().position(|byte| *byte == 0).unwrap_or(buffer.len());
+  Some(String::from_utf8_lossy(&buffer[..end]).into_owned())
+}
+
 /// Where the Windows ids stand in the registry, under `HKLM`: the key and the value of each.
 const GUID_AT: (&str, &str) = ("SOFTWARE\\Microsoft\\Cryptography", "MachineGuid");
 const NAME_AT: (&str, &str) =
@@ -539,5 +562,12 @@ mod tests {
       value_in_reg_output("ERROR: The system was unable to find the specified registry key", "MachineGuid"),
       None
     );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn the_computer_name_is_the_host_name_as_the_system_gives_it() {
+    let name = computer_name().expect("the test host has a host name");
+    assert!(!name.is_empty() && !name.contains('\0') && name == name.trim(), "{name:?}");
   }
 }

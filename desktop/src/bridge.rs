@@ -7,19 +7,20 @@ use url::Url;
 pub const CAPABILITY: &str = "console";
 
 /// Everything the console's pages may call (docs/desktop.md, 「The window and what the console may call」):
-/// read the settings, change one, connect this PC again, and the window's own commands for the frame the console
-/// draws.
-pub const PERMISSIONS: [&str; 10] = [
+/// read the settings, change one, connect this PC again, ask the PC's pairing and say who is signed in, and the
+/// window's own commands for the frame the console draws.
+pub const PERMISSIONS: [&str; 11] = [
   "allow-settings",
   "allow-change-setting",
   "allow-reconnect",
+  "allow-desktop-pairing",
+  "allow-desktop-session",
   "core:window:allow-minimize",
   "core:window:allow-toggle-maximize",
   "core:window:allow-internal-toggle-maximize",
   "core:window:allow-close",
   "core:window:allow-start-dragging",
   "core:window:allow-is-maximized",
-  "core:window:allow-title",
 ];
 
 /// The capability for the console at `console`, in the window named `window`: remote pages of the
@@ -71,7 +72,7 @@ mod tests {
       // What the webview hands the app for any page of the console: its origin.
       "https://console.example/",
       "https://console.example/bmo/rooms/7?settings=desktop",
-      "https://console.example/bmo/desktop/pair?code=K3&in=app#top",
+      "https://console.example/bmo/login?account=other#top",
     ] {
       assert!(matches(&console, inside), "{inside}");
     }
@@ -117,9 +118,18 @@ mod tests {
   }
 
   #[test]
-  fn the_bridge_grants_the_settings_connecting_again_and_the_frame_alone() {
+  fn the_bridge_grants_the_settings_connecting_the_pc_and_the_frame_alone() {
     let own: Vec<&str> = PERMISSIONS.iter().copied().filter(|one| !one.starts_with("core:")).collect();
-    assert_eq!(own, ["allow-settings", "allow-change-setting", "allow-reconnect"]);
+    assert_eq!(
+      own,
+      [
+        "allow-settings",
+        "allow-change-setting",
+        "allow-reconnect",
+        "allow-desktop-pairing",
+        "allow-desktop-session"
+      ]
+    );
     assert!(
       PERMISSIONS
         .iter()

@@ -1,4 +1,5 @@
-// The app's course: the credential, pairing, the one-name check, and the supervised agent, in turn.
+// The app's course: the credential, the account signed in on the app's window, the one-name check, and the
+// supervised agent, in turn.
 
 use std::sync::Arc;
 
@@ -7,8 +8,9 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
+use crate::desk::{Desk, Told, failure_of};
 use crate::link::Invited;
-use crate::pairing::{Console, Machine, PairingError};
+use crate::pairing::{Console, Machine};
 use crate::pause::serve_unpaused;
 use crate::settings::{Switch, Switches};
 use crate::status::{AgentState, ConsoleState, PairingFailure, Status};
@@ -29,13 +31,15 @@ pub trait Window: Send + Sync + 'static {
 pub struct Controller<W: Window> {
   pub console: Arc<Console>,
   pub vault: Arc<Vault>,
+  /// The account signed in on the app's window and the PC's pairing (docs/desktop.md, 「Signing in on the app」).
+  pub desk: Arc<Desk>,
   pub log: Log,
   pub window: Arc<W>,
   pub status: watch::Sender<Status>,
   pub quit: watch::Receiver<bool>,
   /// Whether the agent is paused while the session is locked.
   pub paused: watch::Receiver<bool>,
-  /// The page's asks to try again: pair again, or look again.
+  /// The page's asks to look again.
   pub retries: mpsc::Receiver<()>,
   /// The app's settings, whose use of an installed Jake agent decides whether the built-in one serves.
   pub switches: watch::Receiver<Switches>,
@@ -45,7 +49,7 @@ pub struct Controller<W: Window> {
   pub instance: String,
   /// This machine's fingerprint, which the built-in agent's hello names; none where it could not be read.
   pub machine: Option<String>,
-  /// An invitation a link handed over, which approves the next pairing in place of the person (docs/desktop.md,
+  /// An invitation a link handed over, which approves the PC's pairing in place of a sign-in (docs/desktop.md,
   /// 「Opening from a link」).
   pub invitations: watch::Sender<Option<Invited>>,
   /// Where the built-in agent tells the app's updates whether it stands attached and of each release the hub
@@ -62,23 +66,57 @@ const AGENT_PREFIX: &str = "desktop-";
 /// How long a state another agent holds the built-in one off in stands before the course looks again by itself.
 const LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// What the course hears of the console while it runs: who is signed in, and how the last pairing ended.
+struct Heard {
+  told: watch::Receiver<Told>,
+  outcomes: watch::Receiver<Option<PairingFailure>>,
+  /// Why the last pairing gave the account signed in no machine, until the console names somebody again.
+  failure: Option<PairingFailure>,
+}
+
+impl Heard {
+  /// Resolves once the console names who is signed in, or a pairing ends.
+  async fn news(&mut self) {
+    tokio::select! {
+      () = changed(&mut self.told) => self.failure = None,
+      () = changed(&mut self.outcomes) => self.failure = *self.outcomes.borrow_and_update(),
+    }
+  }
+}
+
+/// How a served machine stopped: the state it stopped in, none once the app quits; or the course goes on, since the
+/// account signed in or the machine kept changed.
+enum Served {
+  Held(Option<AgentState>),
+  Changed,
+}
+
 impl<W: Window> Controller<W> {
-  /// Run the course until the app quits; a state that needs the person waits for the page's ask.
+  /// Run the course until the app quits; a state that needs the person waits for the page's ask or the console's word.
   pub async fn run(mut self) {
     let mut quit = self.quit.clone();
-    // The console is shown before a pairing can open its approval page, so nothing replaces that page.
+    // Taken out, so the page's asks are read while the invitations borrow the rest.
+    let mut retries = std::mem::replace(&mut self.retries, mpsc::channel(1).1);
     show_console(&self.console, self.window.as_ref(), &self.status, &self.log).await;
+    let mut heard = Heard {
+      told: self.desk.told(),
+      outcomes: self.desk.outcomes(),
+      failure: None,
+    };
+    let invitations = self.approve_by_invitation();
+    tokio::pin!(invitations);
     // The state the last pass stopped in, so a look the app takes by itself that finds the same state leaves
     // whatever the window shows, the console the person opened among it.
     let mut last: Option<AgentState> = None;
     loop {
       let held = {
-        let course = self.course();
+        let course = self.course(&mut heard);
         tokio::pin!(course);
         tokio::select! {
           held = &mut course => held,
+          never = &mut invitations => match never {},
           () = quitting(&mut quit) => {
-            // A serving agent sees the quit too and closes its connection; a pairing is simply dropped.
+            // A serving agent sees the quit too and closes its connection.
             let _ = tokio::time::timeout(QUIT_GRACE, course).await;
             return;
           }
@@ -111,30 +149,75 @@ impl<W: Window> Controller<W> {
       let turned =
         until(&mut switches, |switches| switches.on(Switch::UseInstalledAgent) != using_installed);
       tokio::select! {
-        retry = self.retries.recv() => if retry.is_none() { return },
+        retry = retries.recv() => if retry.is_none() { return },
         () = again => {}
         () = turned => {}
+        () = heard.news() => {}
+        never = &mut invitations => match never {},
         () = quitting(&mut quit) => return,
       }
     }
   }
 
-  /// One pass: the state it stopped in for the person to act on, or none once the agent stopped
-  /// because the app quits.
-  async fn course(&self) -> Option<AgentState> {
+  /// One pass: the machine kept served while it fits the account signed in, the course going on as that account or
+  /// the machine kept changes; the state it stopped in for the person or the console, or none once the app quits.
+  async fn course(&self, heard: &mut Heard) -> Option<AgentState> {
     self.set_agent(AgentState::Starting);
-    let machine = match self.machine().await {
-      Ok(machine) => machine,
-      Err(state) => return Some(state),
-    };
+    loop {
+      let kept = match self.kept().await {
+        Ok(kept) => kept,
+        Err(state) => return Some(state),
+      };
+      let told = heard.told.borrow_and_update().clone();
+      let machine = match kept {
+        Some(machine) if told.fits(machine.user.as_deref()) => machine,
+        _ => {
+          return Some(match told {
+            Told::Account(_) => heard.failure.map_or(AgentState::Joining, AgentState::PairingFailed),
+            Told::Unknown | Told::SignedOut => AgentState::SignedOut,
+          });
+        }
+      };
+      match self.serve_while_fitting(&machine, heard).await {
+        Served::Held(state) => return state,
+        Served::Changed => self.set_agent(AgentState::Starting),
+      }
+    }
+  }
+
+  /// The machine served until it stops of itself, the app quits, the account signed in no longer fits it, or a
+  /// pairing keeps another machine.
+  async fn serve_while_fitting(&self, machine: &Machine, heard: &mut Heard) -> Served {
+    let (leave, mut leaving) = watch::channel(false);
     let (mut paused, mut quit) = (self.paused.clone(), self.quit.clone());
     let pause = || {
       self.log.info("built-in-agent-paused", json!({ "agent": machine.node }));
       self.set_agent(AgentState::Paused);
     };
-    serve_unpaused(|stop| self.held_or_serve(&machine, stop), &mut paused, &mut quit, pause)
-      .await
-      .flatten()
+    let serving =
+      serve_unpaused(|stop| self.held_or_serve(machine, stop), &mut paused, &mut leaving, pause);
+    tokio::pin!(serving);
+    let changed = loop {
+      tokio::select! {
+        held = &mut serving => return Served::Held(held.flatten()),
+        () = quitting(&mut quit) => break false,
+        () = heard.news() => {
+          let fits = heard.told.borrow().fits(machine.user.as_deref());
+          let another = heard.failure.is_none() && self.kept().await.ok().flatten().as_ref() != Some(machine);
+          if !fits || another {
+            break true;
+          }
+        }
+      }
+    };
+    leave.send_replace(true);
+    let _ = serving.await;
+    if changed {
+      self.log.info("built-in-agent-left", json!({ "agent": machine.node }));
+      Served::Changed
+    } else {
+      Served::Held(None)
+    }
   }
 
   /// The machine's agent served until `stop`, or the state it was held off in; none once stopped. While the settings
@@ -192,79 +275,23 @@ impl<W: Window> Controller<W> {
     }
   }
 
-  /// The machine kept in the store, or one a new pairing yields and the store keeps.
-  async fn machine(&self) -> Result<Machine, AgentState> {
+  /// The machine kept in the store, none where none is; the state a store that cannot keep one leaves the course in.
+  async fn kept(&self) -> Result<Option<Machine>, AgentState> {
     let vault = self.vault.clone();
     let kept = tokio::task::spawn_blocking(move || vault.load())
       .await
       .unwrap_or_else(|error| Err(NoStore(error.to_string())));
-    match kept {
-      Ok(Some(machine)) => return Ok(machine),
-      Ok(None) => {}
-      Err(NoStore(reason)) => {
-        self.log.warn("no-credential-store", json!({ "reason": reason }));
-        return Err(AgentState::NoStore(reason));
-      }
-    }
-    let (opened, opening) = watch::channel(None);
-    let pairing = self.console.pair(|pairing| {
-      self.log.info("pairing-opened", json!({ "code": pairing.code }));
-      self.set_agent(AgentState::Pairing {
-        code: pairing.code.clone(),
-        approve_url: pairing.approve_url.clone(),
-      });
-      // Holding an invitation, the app approves the pairing itself, and shows the approval page only if the
-      // invitation is refused.
-      let invited = self.invitations.borrow().as_ref().is_some_and(|invited| invited.fresh().is_some());
-      if !invited {
-        self.window.open(&pairing.approve_url);
-      }
-      opened.send_replace(Some((pairing.code.clone(), pairing.approve_url.clone())));
-    });
-    let paired = tokio::select! {
-      paired = pairing => paired,
-      never = self.approve_by_invitation(opening) => match never {},
-    };
-    let machine = match paired {
-      Ok(machine) => machine,
-      Err(error) => {
-        self.log.warn("pairing-failed", json!({ "reason": format!("{error:?}") }));
-        return Err(AgentState::PairingFailed(match error {
-          PairingError::Unreachable(_) => PairingFailure::ConsoleUnreachable,
-          PairingError::Gone => PairingFailure::Gone,
-          PairingError::Invalid(_) => PairingFailure::Invalid,
-        }));
-      }
-    };
-    self.log.info("paired", json!({ "agent": machine.node }));
-    self.set_agent(AgentState::Starting);
-    let vault = self.vault.clone();
-    let kept = machine.clone();
-    let stored = tokio::task::spawn_blocking(move || vault.keep(&kept))
-      .await
-      .unwrap_or_else(|error| Err(NoStore(error.to_string())));
-    show_console(&self.console, self.window.as_ref(), &self.status, &self.log).await;
-    match stored {
-      Ok(()) => Ok(machine),
-      Err(NoStore(reason)) => {
-        self.log.warn("credential-not-kept", json!({ "reason": reason }));
-        Err(AgentState::PairingFailed(PairingFailure::NotKept))
-      }
-    }
+    kept.map_err(|NoStore(reason)| {
+      self.log.warn("no-credential-store", json!({ "reason": reason }));
+      AgentState::NoStore(reason)
+    })
   }
 
-  /// Approve the pairing once it opens with each fresh invitation handed over while it is open, each used once;
-  /// one refused opens the approval page and tells the person the console's reason. It runs until the pairing ends
-  /// and drops it.
-  async fn approve_by_invitation(
-    &self,
-    mut opening: watch::Receiver<Option<(String, Url)>>,
-  ) -> std::convert::Infallible {
+  /// Approve the PC's pairing with each fresh invitation a link hands over, each used once, for as long as the course
+  /// runs (docs/desktop.md, 「Opening from a link」); one refused shows the console and tells the person the console's
+  /// reason, the sign-in on the app connecting the PC in its place.
+  async fn approve_by_invitation(&self) -> std::convert::Infallible {
     let mut handed = self.invitations.subscribe();
-    let opened = opening.wait_for(Option::is_some).await.ok().and_then(|opened| opened.clone());
-    let Some((code, approve_url)) = opened else {
-      return std::future::pending().await;
-    };
     loop {
       // Taking one tells the watch, and taking none leaves it quiet, so the wait below sees only a new hand-over.
       let mut taken = None;
@@ -274,14 +301,21 @@ impl<W: Window> Controller<W> {
       });
       let invite = taken.and_then(|invited| invited.fresh().map(str::to_owned));
       if let Some(invite) = invite {
-        match self.console.approve(&invite, &code).await {
-          Ok(()) => self.log.info("pairing-approved-by-invitation", json!({ "code": code })),
+        let approved = match self.desk.code().await {
+          Ok(code) => self.console.approve(&invite, &code).await,
+          Err(error) => {
+            self.log.warn("invitation-not-asked", json!({ "reason": format!("{error:?}") }));
+            Err(failure_of(&error).reason().to_owned())
+          }
+        };
+        match approved {
+          Ok(()) => self.log.info("pairing-approved-by-invitation", json!({})),
           Err(reason) => {
-            self.log.warn("invitation-refused", json!({ "code": code, "reason": reason }));
-            self.window.open(&approve_url);
-            self.window.tell(format!(
-              "초대로 이 기기를 연결하지 못했습니다.\n{reason}\n열린 승인 페이지에서 로그인해 연결해 주세요."
-            ));
+            self.log.warn("invitation-refused", json!({ "reason": reason }));
+            show_console(&self.console, self.window.as_ref(), &self.status, &self.log).await;
+            self
+              .window
+              .tell(format!("초대로 이 PC를 연결하지 못했습니다.\n{reason}\n{}", PairingFailure::AGAIN));
           }
         }
       }
@@ -396,10 +430,20 @@ async fn until<T>(watch: &mut watch::Receiver<T>, holds: impl FnMut(&T) -> bool)
   }
 }
 
-/// Show the console if it answers, the bundled page with the reason if it does not; while a pairing
-/// is open, the console's page is its approval page.
+/// Show the console if it answers, the bundled page with the reason if it does not.
 pub async fn show_console<W: Window>(
   console: &Console,
+  window: &W,
+  status: &watch::Sender<Status>,
+  log: &Log,
+) {
+  show_page(console, console.base(), window, status, log).await;
+}
+
+/// Show the console's page at `page` if the console answers, the bundled page with the reason if it does not.
+pub async fn show_page<W: Window>(
+  console: &Console,
+  page: &Url,
   window: &W,
   status: &watch::Sender<Status>,
   log: &Log,
@@ -407,11 +451,7 @@ pub async fn show_console<W: Window>(
   status.send_modify(|status| status.console = ConsoleState::Checking);
   match console.reachable().await {
     Ok(()) => {
-      let page = match &status.borrow().agent {
-        AgentState::Pairing { approve_url, .. } => approve_url.clone(),
-        _ => console.base().clone(),
-      };
-      window.open(&page);
+      window.open(page);
       status.send_modify(|status| status.console = ConsoleState::Shown);
     }
     Err(reason) => {
@@ -419,6 +459,13 @@ pub async fn show_console<W: Window>(
       window.open_local();
       status.send_modify(|status| status.console = ConsoleState::Unreachable(reason));
     }
+  }
+}
+
+/// Resolves once the watch changes; a watch whose sender is gone never changes again.
+async fn changed<T>(watch: &mut watch::Receiver<T>) {
+  if watch.changed().await.is_err() {
+    std::future::pending::<()>().await;
   }
 }
 

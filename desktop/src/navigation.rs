@@ -47,6 +47,16 @@ pub fn server_page() -> Url {
   page
 }
 
+/// The console's sign-in page, for another account the one that signs the account signed in out first
+/// (docs/desktop.md, 「Signing in on the app」).
+pub fn login_page(console: &Url, other: bool) -> Url {
+  let mut page = console.join("login").expect("a relative path joins onto the console's address");
+  if other {
+    page.set_query(Some("account=other"));
+  }
+  page
+}
+
 fn is_local(url: &Url) -> bool {
   let local = local_page();
   url.scheme() == local.scheme() && url.host_str() == local.host_str()
@@ -65,7 +75,7 @@ mod tests {
     let console = url("https://console.example/bmo/");
     let console = Some(&console);
     assert_eq!(
-      decide(&url("https://console.example/bmo/desktop/pair?code=K3"), console),
+      decide(&url("https://console.example/bmo/rooms/7?settings=desktop"), console),
       Navigation::Stay
     );
     assert_eq!(decide(&url("https://console.example/bmo/"), console), Navigation::Stay);
@@ -75,6 +85,14 @@ mod tests {
     assert_eq!(decide(&url("https://other.example/"), console), Navigation::Browser);
     assert_eq!(decide(&url("http://console.example/bmo/"), console), Navigation::Browser);
     assert_eq!(decide(&url("file:///etc/passwd"), console), Navigation::Refuse);
+  }
+
+  #[test]
+  fn the_sign_in_page_stands_under_the_consoles_address_and_asks_for_another_account_when_told() {
+    let console = url("https://console.example/bmo/");
+    assert_eq!(login_page(&console, false).as_str(), "https://console.example/bmo/login");
+    assert_eq!(login_page(&console, true).as_str(), "https://console.example/bmo/login?account=other");
+    assert_eq!(decide(&login_page(&console, true), Some(&console)), Navigation::Stay);
   }
 
   #[test]

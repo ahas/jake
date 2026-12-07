@@ -108,43 +108,40 @@ hub its machines attach to. The app reaches all three through the console's addr
 
 ## Pairing
 
-The app never asks for the shared secret and never shows a credential. It obtains the person's own
-machine credential, `<name>.<mac>` (docs/architecture.md, 「Configuration and secrets」), through the
-console's device pairing, which the account service mints for the machine the signed-in person's
-account is bound to.
+The app never asks for the shared secret and never shows a credential. It obtains a machine credential,
+`<name>.<mac>` (docs/architecture.md, 「Configuration and secrets」), through the console's device pairing, approved
+by the sign-in on the app's own window: signing in there is all the person does, with no code shown or typed and
+nothing confirmed.
 
 ```mermaid
 flowchart TD
-  A[App starts with no credential] --> B[Rust side asks the console for a pairing]
-  B --> C[Window opens the approval page]
-  C --> D[Person signs in and approves]
-  B --> E[Rust side polls the pairing]
-  D --> E
-  E -->|approved| F[Credential into the OS store]
-  F --> G[Agent starts]
-  E -->|expired or refused| H[Local page offers to pair again]
+  A[Console page in the app's window] --> B[Page asks the app for its pairing code]
+  B --> C[Rust side asks the console for a pairing, naming the PC]
+  C --> D[Person signs in; the sign-in carries the code]
+  D --> E[Console approves the pairing for that account]
+  C --> F[Rust side reads the pairing]
+  E --> F
+  F -->|approved for the account signed in| G[Credential into the OS store]
+  G --> H[Agent starts]
+  F -->|expired or failed| I[Local page offers to sign in again]
 ```
 
 - **The contract with the console.** A pairing is asked for with an unauthenticated
-  `POST /api/desktop/pairings` under the console's address, answered with the pairing's id, a short
-  code, the approval page's address and how many seconds to wait between polls. The app polls
-  `GET /api/desktop/pairings/<pairing>`: 202 while waiting, 200 with the machine's name, its credential
-  and the hub's URL once approved, which is answered once only, and 410 once the pairing expired or was
-  refused. A pairing expires after ten minutes.
-- **The page never touches the credential.** The Rust side asks for the pairing and polls it over its
-  own HTTPS client; the window only shows the approval page, so the credential never passes through
-  the page's JavaScript.
-- **The code is shown on both sides.** The approval page shows the pairing's code, and the app shows
-  the same code at the head of its main window's title, as `연결 코드 <code> · BMO`, so the person can
-  see they are approving this app. Once the console answers, the main window shows the approval page
-  itself, so the title bar is the one place the app's copy of the code stays visible; the code leads
-  the title so a title cut short still shows it. The window has no native title bar, so the console
-  draws that title, read from the window, in the top bar it draws on a page with no shell of its own
-  (「The window's frame」); the operating system's taskbar shows it as well. The local page shows the
-  code too, but only while the console cannot be reached.
+  `POST /api/desktop/pairings` under the console's address, whose JSON body names the PC: `machine`, the machine
+  fingerprint the agent's hello names (below), and `computer`, the PC's computer name, each left out where it cannot
+  be read. It is answered with the pairing's id, a short code and how many seconds to wait between reads. The app
+  reads `GET /api/desktop/pairings/<pairing>`: 202 while waiting, 200 with the account it was approved for, the
+  machine's name, its credential and the hub's URL once approved, which is answered once only, and 410 once the
+  pairing expired. A pairing expires after ten minutes.
+- **The page never touches the credential.** The Rust side asks for the pairing and reads it over its own HTTPS
+  client; the page is handed the pairing's code alone, the console's own way to approve it, so the credential never
+  passes through the page's JavaScript.
+- **Each PC is its own node.** The console names each PC's machine by its fingerprint, so two PCs signed in on one
+  account attach as two nodes and never push each other off the hub, and shows each node by its PC's computer name
+  (bmo-web's `docs/accounts.md`, 「Desktop pairing」). The computer name is read from the registry on Windows and as
+  the host name elsewhere.
 - **The answer is checked before it is kept:** the credential must name the machine the answer names,
-  and the hub's URL must be a WebSocket address. An approval page outside the console's origin is
-  refused.
+  and the hub's URL must be a WebSocket address.
 - **The hub's address comes from the server, at pairing.** The approved answer carries the hub's URL,
   which the account service names from its own setting for the hub its machines attach to (bmo-web's
   `docs/boundary.md`, 「Desktop pairing」); the app keeps it with the credential and dials it. The build
@@ -161,19 +158,45 @@ flowchart TD
   read as the app starts: from the registry's `MachineGuid` and computer name on Windows, so two PCs
   cloned from one image are two machines, from the machine id on Linux, and inside WSL from the Windows
   host's ids, kept once read in `agent-machine-fingerprint` beside `agent-instance`.
-- **A pairing that fails is offered again,** by a button on the local page; the app never asks the
+- **A pairing that fails is offered again,** by the local page's 다시 로그인 and 다른 계정으로 로그인, which open the
+  console's sign-in page in the window, the second signing the account signed in out first; the app never asks the
   console for pairings in a loop of its own.
+
+## Signing in on the app
+
+The node stands for as long as the app is open and somebody is signed in on it, as that person's account. The
+console tells the app who is signed in, and the app serves the credential of that account alone.
+
+- **The console tells the app every change of who is signed in,** through the bridge's `desktop_session`, with the
+  account's id or none (「The window and what the console may call」): once its page has the bridge, at each sign-in
+  and at each sign-out. The app keeps what it was told for as long as it runs.
+- **An account with its credential kept is served at once.** Where the kept credential was approved for another
+  account, or none is kept, the app asks a pairing and answers its code, which the console approves for the account
+  signed in; the app keeps the approval only where it names that account, so a sign-in that changed meanwhile never
+  takes the PC for the wrong one. While it waits the local state reads as connecting this PC.
+- **The sign-in page asks the code before the person signs in,** through the bridge's `desktop_pairing`, and the
+  sign-in carries it, so the console approves the pairing as it makes the session. A code is reused while its pairing
+  has more than a minute left, and a fresh pairing asked past that.
+- **A sign-out stops the agent and detaches the node,** and the local page says that signing in connects the PC.
+  The credential is kept, so the same account signing in again attaches at once. Closing the app ends the node with
+  it, as the built-in agent runs only inside the app.
+- **Before the console has said anything** the app serves the credential it kept, so a start in the tray with no
+  window shown still attaches. A credential kept before the console named its account serves only until an account
+  is told; that account then pairs afresh.
+- **Every failure leaves a way to sign in.** A pairing that expired, a console that cannot be reached, a credential
+  that cannot be kept and a machine the hub removed each show the local page with 다시 로그인 and 다른 계정으로
+  로그인. The local page also offers 콘솔 열기, so no state leaves the person without the console's sign-in.
 
 ## Connecting this PC again
 
-An app paired once keeps its credential, so it pairs no more on that server, shows no code and takes no
-invitation; a PC passed to another person, or an app paired for someone else, would otherwise stand on the console's
-sign-in with no way to connect for the person now at it. Connecting this PC again is the way out.
+An app keeps its credential for the account last approved on it; a PC passed to another person is connected
+for them by their signing in (「Signing in on the app」). Connecting this PC again is the way out where the
+kept credential itself is the trouble.
 
 - **It forgets the credential paired with the server the app runs on and starts the app again on that same
-  server,** which then pairs as on a first start: the code shown in the window's title, the approval page, or an
-  invitation approved at once where one came (「Opening from a link」). The server stays as it is, and the machine the
-  old credential named is no longer this PC's.
+  server,** which then pairs as on a first start: for the account signed in on the window, or an invitation
+  approved at once where one came (「Opening from a link」). The server stays as it is, and the machine the old
+  credential named is no longer this PC's.
 - **It is reached three ways:** 이 PC 다시 연결 in the tray, which asks 「이 PC의 연결을 끊고 처음부터 다시
   연결할까요?」 first with the system's own Yes and No; the console's sign-in page in the app's window, through the
   bridge's `reconnect` (「The window and what the console may call」), the console asking first; and an invitation's
@@ -227,22 +250,24 @@ account's joining once, and the app accepts no other.
   takes the invitation only where it is not expired and names the server the app now runs on. The new start is
   given none of the link's arguments, so nothing but the file carries it. On Unix the file is readable by the
   person alone.
-- **Pairing bound to the invitation.** The app asks for a pairing as always (「Pairing」) and, holding an
-  invitation fresh within ten minutes of its link, does not show the approval page: it approves the pairing
-  itself, with an unauthenticated `POST /api/join/<invitation>/pair` under the console's address whose JSON body
-  names the pairing's `code`. The console answers 200 with the machine's name, and the app's own poll then
-  takes the credential as for any approved pairing. The invitation is used once and then dropped.
-- **A refused invitation falls back to the approval page.** The console refuses with a 4xx whose JSON body's
-  `message` is already in the person's words: the invitation's account already active, the pairing closed, the
-  invitation not found. The app then opens the approval page in its window as any pairing does, and shows that
-  message in a message box, so the person signs in and approves by hand.
+- **Pairing bound to the invitation.** Holding an invitation fresh within ten minutes of its link, the app
+  opens its pairing as always (「Pairing」) and approves it itself, with an unauthenticated
+  `POST /api/join/<invitation>/pair` under the console's address whose JSON body names the pairing's `code`. The
+  console answers 200 with the machine's name, and the app's own read then keeps the credential, approved for the
+  invitation's account. The invitation is used once and then dropped. The node attaches once that account signs in
+  on the window, as any account's does (「Signing in on the app」).
+- **A refused invitation falls back to the sign-in.** The console refuses with a 4xx whose JSON body's `message`
+  is already in the person's words: the invitation's account already active, the pairing closed, the invitation
+  not found. The app then shows the console in its window and that message in a message box, with the line that
+  signing in on the app connects the PC.
 
 ## The credential's storage
 
 - **The credential is kept in the operating system's credential store**, through the `keyring` crate:
   Windows Credential Manager, the Secret Service on Linux, the Keychain on macOS. One entry per server,
-  under the service `io.ahas.jake.desktop` and the console's origin as its account, holds the machine's
-  name, its credential and the hub's URL. Changing the server forgets the entry of the one before it.
+  under the service `io.ahas.jake.desktop` and the console's origin as its account, holds the account the
+  pairing was approved for, the machine's name, its credential and the hub's URL: one machine, of the account last
+  approved on this PC, which another account's approval replaces. Changing the server forgets the entry of the one before it.
 - **Where no store stands, nothing is kept.** On a Linux machine with no Secret Service, a headless one
   or a WSL distribution without a desktop session, the app says the credential cannot be kept, starts
   no pairing and runs no agent. It never writes the credential to a file.
@@ -257,9 +282,9 @@ account's joining once, and the app accepts no other.
   five minutes, and returns to one second once a run has lasted ten minutes. The state reads as
   restarting while it waits.
 - **A leave from the hub ends the built-in agent for good:** the app deletes the stored credential,
-  stops the agent and offers pairing again, since the hub has removed this machine.
-- **The state is shown** in the tray icon's tooltip and on the local page: starting, pairing, pairing
-  failed, no credential store, connecting, attached, refused by the hub, hub unreachable, restarting
+  stops the agent and offers to sign in again, since the hub has removed this machine.
+- **The state is shown** in the tray icon's tooltip and on the local page: starting, nobody signed in,
+  connecting this PC, connecting it failed, no credential store, connecting, attached, refused by the hub, hub unreachable, restarting
   after a fault, paused while the PC is locked, using the installed agent, another Jake serving this
   machine, switching to the built-in agent, given up to another agent of its name, and removed by the
   hub.
@@ -504,11 +529,11 @@ processes and its network stay as they were.
 - **The console's top bar is the window's drag region.** Pressed and dragged where nothing pressable
   stands, it moves the window, and a double press maximises or restores it, as the system's title bar
   does; the buttons, links and fields in it stay pressable. On a page with no shell of its own the
-  console draws a thin bar holding the window's title, the drag region and the controls, so every page
+  console draws a thin bar holding the console's name, the drag region and the controls, so every page
   can be moved and closed.
 - **The window is resized from every edge and corner.** An undecorated window keeps the edges Tauri
   gives it for resizing on Windows and Linux, and the macOS overlay keeps the system's own.
-- **The local page draws the same bar** for itself, the window's title at its left and the controls
+- **The local page draws the same bar** for itself, 「BMO」 at its left and the controls
   at its right where the app says the page draws them, since it fills the same frameless window.
 - **Closing from the drawn close is the window's close,** so it hides the window or quits as
   `closeToTray` says (「Closing the window」).
@@ -540,8 +565,8 @@ processes and its network stay as they were.
   browser. With no server named, the bundled page is the one page the window holds. Another site served beside the console on its host therefore never stands in the window,
   which is what keeps the bridge, granted to the console's origin, to the console's own pages.
 - **The bundled page** asks for the server's address (「The server」), says when the console cannot be
-  reached, shows the agent's state and the pairing code, and offers to try the console again, pair
-  again, or look again for an installed agent or a credential store.
+  reached, shows the agent's state, and offers to try the console again, open the console's sign-in page
+  for the same account or another one, or look again for an installed agent or a credential store.
 - **The console's pages get a narrow bridge, and nothing else.** The bridge is one capability the app
   adds as it starts, scoped to the main window and to remote pages of the configured `consoleUrl`'s
   origin, its scheme, host and port, so another site, another scheme or port and a page in another
@@ -550,7 +575,7 @@ processes and its network stay as they were.
   path. The scope follows the server the settings name, as the app read them at start: the capability
   is built from that address then, a change of server starts the app again so the new scope stands
   alone, and with no server named no remote page is given the bridge at all.
-- **The bridge holds three of the app's commands and the window's own controls:**
+- **The bridge holds five of the app's commands and the window's own controls:**
   - `settings` reads the settings: each switch the platform offers with its value, `updateChannel`,
     `stable`, `preview` or `nightly`, `consoleUrl`, the server the settings name (null while they name none), why
     the file cannot be changed where it cannot, and `windowControls`, `console` where the page draws the
@@ -566,21 +591,27 @@ processes and its network stay as they were.
   - `reconnect` connects this PC again (「Connecting this PC again」): the credential paired with the server
     forgotten and the app started again on it; it answers before the app starts again, and a refusal answers its
     reason, as 「Connecting this PC again」 says.
+  - `desktop_pairing` answers `{pairing}`, the code of the PC's open pairing, a pairing asked where none is open,
+    and null where the console could not be asked (「Signing in on the app」).
+  - `desktop_session` takes `account`, the id of the account signed in on the window or null where nobody is, and
+    answers `{pairing}`: the code the console approves for that account where the app keeps no credential of it,
+    else null (「Signing in on the app」).
   - The window's own commands for its frame: minimise, toggle maximise, close, start dragging, the
-    double press's maximise, whether it is maximised, and its title. Nothing else of the window, and
-    no other plugin's command.
+    double press's maximise and whether it is maximised. Nothing else of the window, and no other plugin's
+    command.
 - **Nothing more is given:** no shell, no file, no process, no opener, no other window, and none of
-  the bundled page's commands (the status, trying the console again, retrying). A newer command the
+  the bundled page's commands (the status, trying the console again, opening the sign-in page, looking again). A newer command the
   console wants is added to the bridge here and in the console's document together.
 - **The console tells the app apart by the bridge alone:** a page that can call `settings` and is
   answered runs in the app's window; anywhere else nothing answers, and the console draws nothing of
   the app. Nothing is guessed from the user agent.
 - **The bundled page has a capability of its own,** scoped to the main window and the app's own
-  origin: read the status, try the console again, retry, read the settings for `windowControls` and
+  origin: read the status, try the console again, open the console's sign-in page (`sign_in`, with `other` true
+  for another account), look again, read the settings for `windowControls` and
   `consoleUrl`, name the server (`set_console`, the address as entered, answered with whether the app
   now starts again on it), and the same window commands for its frame. Naming the server is the bundled
   page's alone among its commands that the console's bridge holds too, through `change_setting`.
-- **Pairing needs no hand-off from the page,** because the Rust side polls for the approval itself.
+- **Pairing hands the page the code alone,** because the Rust side reads the approval itself.
 - **The console is checked before it is shown:** the app asks the console's address over HTTPS first,
   and shows the bundled page with the reason when it does not answer.
 - **Pages the console shows of the app's own are opened in the app's frame:** the tray's 서버 변경

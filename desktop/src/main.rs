@@ -29,6 +29,8 @@ mod bridge;
 #[cfg(not(feature = "all-in-one"))]
 mod controller;
 #[cfg(not(feature = "all-in-one"))]
+mod desk;
+#[cfg(not(feature = "all-in-one"))]
 mod follow;
 #[cfg(not(feature = "all-in-one"))]
 mod link;

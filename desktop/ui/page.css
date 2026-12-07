@@ -187,13 +187,6 @@ h1 {
   margin: 0;
 }
 
-.code {
-  margin: 0;
-  font-size: 30px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-}
-
 /* The server's address, asked on first run and when the tray changes it. */
 .server {
   display: grid;

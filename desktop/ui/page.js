@@ -4,7 +4,12 @@
 const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
 const element = (id) => document.getElementById(id);
 
-const ACTION_WORDS = { pairAgain: "다시 연결", lookAgain: "다시 확인" };
+const ACTION_WORDS = { signIn: "다시 로그인", lookAgain: "다시 확인" };
+// What the action button asks: the console's sign-in page again, or a look at the agent again.
+const ACTIONS = {
+  signIn: { words: ACTION_WORDS.signIn, command: "sign_in", args: { other: false } },
+  lookAgain: { words: ACTION_WORDS.lookAgain, command: "retry" },
+};
 const REFRESH_MS = 1000;
 // Opened from the tray's change-server item, the page changes the server the app runs on.
 const CHANGING = new URLSearchParams(location.search).get("server") === "change";
@@ -22,16 +27,14 @@ function paragraphs(lines) {
 
 // The field takes the keyboard once, as the form first shows.
 let focused = false;
+// The action the state offers now, which the action button asks.
+let action = null;
 
 function render(view) {
   const asking = CHANGING || view.asksServer;
-  element("frame-title").textContent = view.title;
   element("mark").className = `mark ${CHANGING ? "idle" : view.tone}`;
   element("headline").textContent = CHANGING ? CHANGE_HEADLINE : view.headline;
   element("detail").replaceChildren(...paragraphs(CHANGING ? [CHANGE_DETAIL] : view.detail));
-  const code = element("code");
-  code.hidden = asking || !view.code;
-  code.textContent = view.code ?? "";
   const consoleDetail = element("console-detail");
   consoleDetail.hidden = asking || !view.consoleDetail;
   consoleDetail.textContent = view.consoleDetail ?? "";
@@ -42,10 +45,12 @@ function render(view) {
     focused = true;
     element("server-address").focus();
   }
+  action = ACTIONS[view.action] ?? null;
   const retry = element("retry");
-  retry.hidden = !view.action;
-  retry.textContent = view.action ? ACTION_WORDS[view.action] : "";
-  retry.className = view.action ? "primary" : "";
+  retry.hidden = !action;
+  retry.textContent = action?.words ?? "";
+  retry.className = action ? "primary" : "";
+  element("other-account").hidden = view.action !== "signIn";
   element("switch").hidden = !view.offersSwitch;
   element("console").textContent = view.consoleDetail ? "다시 시도" : "콘솔 열기";
   element("console").className = view.action ? "" : "primary";
@@ -60,13 +65,15 @@ async function refresh() {
 }
 
 // A button shows its spinner until the command it asked has answered.
-function wire(id, command) {
+function wire(id, ask) {
   const button = element(id);
   button.addEventListener("click", async () => {
     if (button.getAttribute("aria-busy") === "true") return;
+    const asked = typeof ask === "function" ? ask() : { command: ask };
+    if (!asked) return;
     button.setAttribute("aria-busy", "true");
     try {
-      await invoke(command);
+      await invoke(asked.command, asked.args);
     } finally {
       button.removeAttribute("aria-busy");
       await refresh();
@@ -75,7 +82,8 @@ function wire(id, command) {
 }
 
 wire("console", "console");
-wire("retry", "retry");
+wire("retry", () => action);
+wire("other-account", () => ({ command: "sign_in", args: { other: true } }));
 wire("switch", "switch_agent");
 wire("server-cancel", "console");
 
