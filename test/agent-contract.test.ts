@@ -300,12 +300,25 @@ function encodedScript(argv: string): string {
  * never started (docs/architecture.md, 「Running commands」). Its machine fingerprint stands kept, for the
  * same reason (docs/architecture.md, 「The machine's fingerprint」).
  */
-function wslAgent(hubUrl: string, powershell: string): AgentProcess {
-  const home = tempDir();
+function wslAgent(hubUrl: string, powershell: string, env: Record<string, string> = {}, home = tempDir()): AgentProcess {
   const data = join(home, ".local", "share", "jake");
   mkdirSync(data, { recursive: true });
   writeFileSync(join(data, "machine-fingerprint"), "f".repeat(32));
-  return agent(hubUrl, { JAKE_WSL: "1", JAKE_WINDOWS_POWERSHELL: powershell }, home);
+  return agent(hubUrl, { JAKE_WSL: "1", JAKE_WINDOWS_POWERSHELL: powershell, ...env }, home);
+}
+
+/**
+ * A stand-in for WSL's `wslpath` in a folder of its own, to stand first on the agent's PATH: `-u` maps a path on
+ * drive C to the same path under `<root>/c`, as WSL's mount would, and refuses every other drive as WSL refuses one
+ * it has no mount for.
+ */
+function standInWslpath(dir: string, root: string): string {
+  writeFileSync(
+    join(dir, "wslpath"),
+    `#!/bin/sh\ncase "$2" in\n  C:*) printf '%s\\n' "$2" | sed -e 's|^C:|${root}/c|' -e 's|\\\\|/|g' ;;\n  *) echo "wslpath: $2: no mount for that drive" >&2; exit 1 ;;\nesac\n`,
+    { mode: 0o755 },
+  );
+  return dir;
 }
 
 describe("a Linux host under WSL that reaches its Windows", () => {
@@ -341,6 +354,56 @@ describe("a Linux host under WSL that reaches its Windows", () => {
   test("keeps its own Linux shell for a command naming it", async () => {
     const result = await run(connection, "echo bash here");
     expect(result.stdout).toBe("bash here\n");
+  });
+});
+
+describe("a file sent to a Windows path on a Linux host under WSL that reaches its Windows", () => {
+  let connection: HubConnection;
+  let home: string;
+  let windows: string;
+
+  beforeAll(async () => {
+    const standIn = standInPowerShell(tempDir());
+    windows = tempDir();
+    home = tempDir();
+    const tools = standInWslpath(tempDir(), windows);
+    const hub = standInHub();
+    wslAgent(hub.url, standIn.file, { PATH: `${tools}:${process.env.PATH ?? ""}` }, home);
+    connection = await hub.welcomed(0);
+  });
+
+  function sent(id: string, path: string, content: Buffer): void {
+    connection.send({ type: "transfer-begin", id, direction: "upload", path, total: content.length, checksum: sha256(content) });
+    connection.send({ type: "transfer-chunk", id, seq: 0, chunk: { bytes: content.length, base64: content.toString("base64") } });
+    connection.send({ type: "transfer-end", id, total: content.length, checksum: sha256(content) });
+  }
+
+  test("lands where Windows reads that path, as wslpath maps it, and nowhere under the agent's own folder", async () => {
+    mkdirSync(join(windows, "c", "Users", "tester", "spool"), { recursive: true });
+    const content = Buffer.from("{\"script\":\"Write-Output 1\"}");
+    sent("w1", "C:\\Users\\tester\\spool\\run-1.json", content);
+    const end = await connection.next((f) => f.id === "w1", "the upload's answer");
+    expect(end).toMatchObject({ type: "transfer-end", total: content.length });
+    expect(readFileSync(join(windows, "c", "Users", "tester", "spool", "run-1.json"), "utf8")).toBe(content.toString());
+    expect(readdirSync(home).filter((name) => name.startsWith("C:"))).toEqual([]);
+  });
+
+  test("a Windows path wslpath cannot map fails, naming the path and wslpath's own reason", async () => {
+    const content = Buffer.from("x");
+    sent("w2", "D:\\nowhere\\run-2.json", content);
+    const answer = await connection.next((f) => f.id === "w2", "the mapping's error");
+    expect(answer).toMatchObject({ type: "error", code: "fs-error" });
+    expect(String(answer.message)).toContain("D:\\nowhere\\run-2.json is a Windows path this WSL host could not map");
+    expect(String(answer.message)).toContain("no mount for that drive");
+    expect(readdirSync(home).filter((name) => name.startsWith("D:") || name.endsWith(".part"))).toEqual([]);
+  });
+
+  test("a path of its own Linux stands as given", async () => {
+    const content = Buffer.from("linux");
+    const path = join(tempDir(), "own.bin");
+    sent("w3", path, content);
+    await connection.next((f) => f.id === "w3", "the upload's answer");
+    expect(readFileSync(path, "utf8")).toBe("linux");
   });
 });
 

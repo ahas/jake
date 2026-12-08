@@ -451,7 +451,12 @@ impl<'a> Session<'a> {
       stream,
       writer: writer(sink, frames, closed),
       close: Some(close),
-      transfers: Transfers::new(out.clone(), agent.config.max_payload_bytes, agent.log.clone()),
+      transfers: Transfers::new(
+        out.clone(),
+        agent.config.max_payload_bytes,
+        agent.log.clone(),
+        crate::transfer::maps_windows_paths(),
+      ),
       streams: Streams::new(
         out.clone(),
         agent.config.stream_ports.clone(),

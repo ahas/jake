@@ -53,8 +53,56 @@ pub struct Transfers {
   out: mpsc::Sender<Frame>,
   max_payload_bytes: usize,
   log: Log,
+  windows_paths: bool,
   uploads: HashMap<String, Upload>,
   downloads: HashMap<String, JoinHandle<()>>,
+}
+
+/// Whether this host takes a Windows path as the Windows file it names: a Linux host under WSL that offers
+/// Windows' PowerShell hands out that shell's paths, so a file sent to one of them must land where that shell
+/// reads it (docs/architecture.md, 「Moving files」).
+pub fn maps_windows_paths() -> bool {
+  crate::platform::Platform::HOST == crate::platform::Platform::Linux
+    && crate::exec::wsl_powershell().is_some()
+}
+
+/// Whether a path names a place on Windows: a drive's absolute path, as `C:\x` or `C:/x`, or a share's, as
+/// `\\host\x`. Only such a path is handed to `wslpath`; every other path stands as given.
+pub fn is_windows_absolute(path: &str) -> bool {
+  let bytes = path.as_bytes();
+  let drive = bytes.len() >= 3
+    && bytes[0].is_ascii_alphabetic()
+    && bytes[1] == b':'
+    && matches!(bytes[2], b'\\' | b'/');
+  drive || path.starts_with("\\\\")
+}
+
+/// Where a transfer's path stands on this host. On a host that maps Windows paths a Windows path is the same
+/// file reached through WSL's mount, as WSL's own `wslpath` maps it; any other path stands as given.
+async fn on_host(path: &str, windows_paths: bool) -> Result<PathBuf, Failure> {
+  if !windows_paths || !is_windows_absolute(path) {
+    return Ok(PathBuf::from(path));
+  }
+  let unmapped = |why: String| Failure {
+    code: "fs-error",
+    message: format!("{path} is a Windows path this WSL host could not map to its own: {why}"),
+  };
+  let output = tokio::process::Command::new("wslpath")
+    .args(["-u", path])
+    .stdin(std::process::Stdio::null())
+    .output()
+    .await
+    .map_err(|error| unmapped(format!("wslpath could not start: {error}")))?;
+  let mapped = String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']).to_owned();
+  if !output.status.success() || mapped.is_empty() {
+    let said = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    return Err(unmapped(if said.is_empty() {
+      format!("wslpath answered {}", output.status)
+    } else {
+      said
+    }));
+  }
+  Ok(PathBuf::from(mapped))
 }
 
 /// A temporary name beside the target, unique to this transfer, that a reader never takes for a file.
@@ -71,11 +119,14 @@ impl Transfers {
     self.uploads.len() + self.downloads.values().filter(|task| !task.is_finished()).count()
   }
 
-  pub fn new(out: mpsc::Sender<Frame>, max_payload_bytes: usize, log: Log) -> Self {
+  /// Every transfer of one connection; `windows_paths` says whether this host maps a Windows path to its own
+  /// (`maps_windows_paths`).
+  pub fn new(out: mpsc::Sender<Frame>, max_payload_bytes: usize, log: Log, windows_paths: bool) -> Self {
     Self {
       out,
       max_payload_bytes,
       log,
+      windows_paths,
       uploads: HashMap::new(),
       downloads: HashMap::new(),
     }
@@ -104,7 +155,10 @@ impl Transfers {
         )
         .await;
     }
-    let path = PathBuf::from(path);
+    let path = match on_host(&path, self.windows_paths).await {
+      Ok(path) => path,
+      Err(failure) => return self.fail(&id, failure).await,
+    };
     match direction {
       Direction::Upload => {
         let temp = temp_beside(&path, &id);
@@ -319,4 +373,25 @@ async fn download(id: String, path: PathBuf, out: mpsc::Sender<Frame>) {
     Err(error) => fail(Failure::io(&path, &error)),
   };
   let _ = out.send(last).await;
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_drive_or_share_path_is_windows_and_anything_else_is_not() {
+    for windows in ["C:\\Users\\tester\\run.json", "c:/Users/tester", "\\\\host\\share\\x"] {
+      assert!(is_windows_absolute(windows), "{windows}");
+    }
+    for other in ["/home/tester/run.json", "C:", "C:run.json", "run.json", "\\single", ""] {
+      assert!(!is_windows_absolute(other), "{other}");
+    }
+  }
+
+  #[tokio::test]
+  async fn a_host_that_maps_no_windows_paths_takes_a_windows_path_as_given() {
+    let path = on_host("C:\\Users\\tester\\run.json", false).await.ok();
+    assert_eq!(path, Some(PathBuf::from("C:\\Users\\tester\\run.json")));
+  }
 }

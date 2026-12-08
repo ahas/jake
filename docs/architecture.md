@@ -546,6 +546,11 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   the whole content. The content then streams as a run of chunk frames, each carrying the transfer's
   id, a sequence number that orders it, and its bytes. The transfer closes with a frame stating the
   total bytes sent and the checksum.
+- A Linux host under WSL that offers Windows' PowerShell takes a Windows path, a drive's or a share's, as the
+  Windows file it names: the agent maps it to its own through WSL's `wslpath` before it writes or reads, so a
+  file sent to a path that PowerShell answered is the file PowerShell then reads. A path `wslpath` cannot map
+  fails the transfer, naming the path and `wslpath`'s reason; any other path, and every path on any other host,
+  stands as given.
 - No chunk is large enough to be refused. Each side reads its own payload cap from configuration and
   the two are not negotiated on the wire, so a frame that exceeds the receiver's cap is dropped
   silently, the connection staying open — which would leave a gap no sequence number reveals.
