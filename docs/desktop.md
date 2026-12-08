@@ -193,8 +193,9 @@ run.
   로그인. The local page also offers 콘솔 열기, so no state leaves the person without the console's sign-in.
 - **No failure holds the window.** The local page opens by itself once for a kind of state that waits on the person;
   the same kind coming back, a pairing that fails again after the person went back to the console among it, leaves
-  the console shown, and only a state of another kind opens the page again. Each start begins on the console, and
-  its sign-in pairs afresh, so nothing an earlier run met carries into the next.
+  the console shown, and only a state of another kind, or any after a machine was served, opens the page again. The
+  tray's 콘솔 열기 and 서버 변경 stand in every state, and each start begins on the console, whose sign-in asks a
+  fresh pairing.
 
 ## Opening from a link
 

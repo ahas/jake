@@ -77,6 +77,8 @@ struct Heard {
   outcomes: watch::Receiver<Option<PairingFailure>>,
   /// Why the last pairing gave the account signed in no machine, until the console names somebody again.
   failure: Option<PairingFailure>,
+  /// Whether a pass served a machine since the run's loop last read it.
+  served: bool,
 }
 
 impl Heard {
@@ -107,6 +109,7 @@ impl<W: Window> Controller<W> {
       told: self.desk.told(),
       outcomes: self.desk.outcomes(),
       failure: None,
+      served: false,
     };
     let invitations = self.approve_by_invitation();
     tokio::pin!(invitations);
@@ -129,7 +132,8 @@ impl<W: Window> Controller<W> {
       };
       let by_itself = match held {
         Some(state) => {
-          let (opens, by_itself) = (opens_local(&mut last, &state), state.looks_again_by_itself());
+          let served = std::mem::take(&mut heard.served);
+          let (opens, by_itself) = (opens_local(&mut last, &state, served), state.looks_again_by_itself());
           self.set_agent(state);
           if opens {
             self.window.open_local();
@@ -177,6 +181,7 @@ impl<W: Window> Controller<W> {
           });
         }
       };
+      heard.served = true;
       match self.serve_while_fitting(&machine, heard).await {
         Served::Held(state) => return state,
         Served::Changed => self.set_agent(AgentState::Starting),
@@ -441,10 +446,17 @@ pub fn use_built_in(
 }
 
 /// Whether the local page opens by itself over the window for the state a pass stopped in: a state that waits on the
-/// person, unless the last pass stopped in one of its kind. A pairing that fails again after the person went back to
-/// the console so leaves the console to them, never covering it each time (docs/desktop.md, 「Signing in on the app」);
-/// a passing state, starting or joining, leaves the last kind as it is.
-fn opens_local(last: &mut Option<std::mem::Discriminant<AgentState>>, state: &AgentState) -> bool {
+/// person, unless the last pass stopped in one of its kind with no machine served since. A pairing that fails again
+/// after the person went back to the console so leaves the console to them, never covering it each time
+/// (docs/desktop.md, 「Signing in on the app」); a passing state, starting or joining, leaves the last kind as it is.
+fn opens_local(
+  last: &mut Option<std::mem::Discriminant<AgentState>>,
+  state: &AgentState,
+  served: bool,
+) -> bool {
+  if served {
+    *last = None;
+  }
   if matches!(state, AgentState::Starting | AgentState::Joining) {
     return false;
   }
@@ -549,18 +561,29 @@ mod tests {
     let mut last = None;
     let failed = AgentState::PairingFailed(PairingFailure::Gone);
 
-    assert!(opens_local(&mut last, &failed));
+    assert!(opens_local(&mut last, &failed, false));
     for again in [
       AgentState::Joining,
       failed.clone(),
       AgentState::Starting,
       AgentState::PairingFailed(PairingFailure::ConsoleUnreachable),
     ] {
-      assert!(!opens_local(&mut last, &again), "{again:?}");
+      assert!(!opens_local(&mut last, &again, false), "{again:?}");
     }
-    assert!(!opens_local(&mut last, &AgentState::SignedOut));
-    assert!(opens_local(&mut last, &failed));
-    assert!(opens_local(&mut last, &AgentState::Removed));
+    assert!(!opens_local(&mut last, &AgentState::SignedOut, false));
+    assert!(opens_local(&mut last, &failed, false));
+    assert!(opens_local(&mut last, &AgentState::Removed, false));
+    assert!(!opens_local(&mut last, &AgentState::Removed, false));
+  }
+
+  #[test]
+  fn a_failure_after_a_machine_was_served_covers_the_console_again() {
+    let mut last = None;
+    let failed = AgentState::PairingFailed(PairingFailure::Gone);
+
+    assert!(opens_local(&mut last, &failed, false));
+    assert!(!opens_local(&mut last, &AgentState::Joining, false));
+    assert!(opens_local(&mut last, &failed, true));
   }
 
   #[test]
