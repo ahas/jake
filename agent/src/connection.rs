@@ -455,7 +455,7 @@ impl<'a> Session<'a> {
         out.clone(),
         agent.config.max_payload_bytes,
         agent.log.clone(),
-        crate::transfer::maps_windows_paths(),
+        crate::transfer::maps_windows_paths,
       ),
       streams: Streams::new(
         out.clone(),

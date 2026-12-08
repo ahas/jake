@@ -53,7 +53,7 @@ pub struct Transfers {
   out: mpsc::Sender<Frame>,
   max_payload_bytes: usize,
   log: Log,
-  windows_paths: bool,
+  maps_windows_paths: fn() -> bool,
   uploads: HashMap<String, Upload>,
   downloads: HashMap<String, JoinHandle<()>>,
 }
@@ -77,18 +77,25 @@ pub fn is_windows_absolute(path: &str) -> bool {
   drive || path.starts_with("\\\\")
 }
 
-/// Where a transfer's path stands on this host. On a host that maps Windows paths a Windows path is the same
-/// file reached through WSL's mount, as WSL's own `wslpath` maps it; any other path stands as given.
-async fn on_host(path: &str, windows_paths: bool) -> Result<PathBuf, Failure> {
-  if !windows_paths || !is_windows_absolute(path) {
+/// Where a transfer's path stands on this host. On a host that maps Windows paths, asked of `maps` for each
+/// transfer as the shells are asked for each run, a Windows path is the same file reached through WSL's mount.
+/// Its folder is mapped by WSL's own `wslpath` and its name joined after, so a file not written yet maps as
+/// well as one that stands. Any other path stands as given.
+async fn on_host(path: &str, maps: fn() -> bool) -> Result<PathBuf, Failure> {
+  if !is_windows_absolute(path) || !maps() {
     return Ok(PathBuf::from(path));
   }
   let unmapped = |why: String| Failure {
     code: "fs-error",
     message: format!("{path} is a Windows path this WSL host could not map to its own: {why}"),
   };
+  let (folder, name) = match path.rfind(['\\', '/']) {
+    Some(2) => (&path[..3], &path[3..]),
+    Some(at) if at > 2 => (&path[..at], &path[at + 1..]),
+    _ => (path, ""),
+  };
   let output = tokio::process::Command::new("wslpath")
-    .args(["-u", path])
+    .args(["-u", folder])
     .stdin(std::process::Stdio::null())
     .output()
     .await
@@ -102,7 +109,8 @@ async fn on_host(path: &str, windows_paths: bool) -> Result<PathBuf, Failure> {
       said
     }));
   }
-  Ok(PathBuf::from(mapped))
+  let mapped = PathBuf::from(mapped);
+  Ok(if name.is_empty() { mapped } else { mapped.join(name) })
 }
 
 /// A temporary name beside the target, unique to this transfer, that a reader never takes for a file.
@@ -119,14 +127,19 @@ impl Transfers {
     self.uploads.len() + self.downloads.values().filter(|task| !task.is_finished()).count()
   }
 
-  /// Every transfer of one connection; `windows_paths` says whether this host maps a Windows path to its own
-  /// (`maps_windows_paths`).
-  pub fn new(out: mpsc::Sender<Frame>, max_payload_bytes: usize, log: Log, windows_paths: bool) -> Self {
+  /// Every transfer of one connection; `maps_windows_paths` says, for each transfer, whether this host maps a
+  /// Windows path to its own (the free function of that name).
+  pub fn new(
+    out: mpsc::Sender<Frame>,
+    max_payload_bytes: usize,
+    log: Log,
+    maps_windows_paths: fn() -> bool,
+  ) -> Self {
     Self {
       out,
       max_payload_bytes,
       log,
-      windows_paths,
+      maps_windows_paths,
       uploads: HashMap::new(),
       downloads: HashMap::new(),
     }
@@ -155,7 +168,7 @@ impl Transfers {
         )
         .await;
     }
-    let path = match on_host(&path, self.windows_paths).await {
+    let path = match on_host(&path, self.maps_windows_paths).await {
       Ok(path) => path,
       Err(failure) => return self.fail(&id, failure).await,
     };
@@ -391,7 +404,7 @@ mod tests {
 
   #[tokio::test]
   async fn a_host_that_maps_no_windows_paths_takes_a_windows_path_as_given() {
-    let path = on_host("C:\\Users\\tester\\run.json", false).await.ok();
+    let path = on_host("C:\\Users\\tester\\run.json", || false).await.ok();
     assert_eq!(path, Some(PathBuf::from("C:\\Users\\tester\\run.json")));
   }
 }

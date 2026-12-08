@@ -547,8 +547,9 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   id, a sequence number that orders it, and its bytes. The transfer closes with a frame stating the
   total bytes sent and the checksum.
 - A Linux host under WSL that offers Windows' PowerShell takes a Windows path, a drive's or a share's, as the
-  Windows file it names: the agent maps it to its own through WSL's `wslpath` before it writes or reads, so a
-  file sent to a path that PowerShell answered is the file PowerShell then reads. A path `wslpath` cannot map
+  Windows file it names: the agent maps its folder to its own through WSL's `wslpath` and joins the name, before
+  it writes or reads, so a file sent to a path that PowerShell answered is the file PowerShell then reads. Whether
+  the host offers that PowerShell is asked for each transfer, as for each run. A path `wslpath` cannot map
   fails the transfer, naming the path and `wslpath`'s reason; any other path, and every path on any other host,
   stands as given.
 - No chunk is large enough to be refused. Each side reads its own payload cap from configuration and
