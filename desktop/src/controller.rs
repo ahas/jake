@@ -110,9 +110,9 @@ impl<W: Window> Controller<W> {
     };
     let invitations = self.approve_by_invitation();
     tokio::pin!(invitations);
-    // The state the last pass stopped in, so a look the app takes by itself that finds the same state leaves
-    // whatever the window shows, the console the person opened among it.
-    let mut last: Option<AgentState> = None;
+    // The kind of state the last pass stopped in, so a look the app takes by itself, or a failure that comes back, finds
+    // the same kind and leaves whatever the window shows, the console the person opened among it.
+    let mut last = None;
     loop {
       let held = {
         let course = self.course(&mut heard);
@@ -129,11 +129,9 @@ impl<W: Window> Controller<W> {
       };
       let by_itself = match held {
         Some(state) => {
-          let (waits, by_itself) = (state.waits_on_person(), state.looks_again_by_itself());
-          let unchanged = last.as_ref() == Some(&state);
-          last = Some(state.clone());
+          let (opens, by_itself) = (opens_local(&mut last, &state), state.looks_again_by_itself());
           self.set_agent(state);
-          if waits && !unchanged {
+          if opens {
             self.window.open_local();
           }
           by_itself
@@ -442,6 +440,19 @@ pub fn use_built_in(
   }
 }
 
+/// Whether the local page opens by itself over the window for the state a pass stopped in: a state that waits on the
+/// person, unless the last pass stopped in one of its kind. A pairing that fails again after the person went back to
+/// the console so leaves the console to them, never covering it each time (docs/desktop.md, 「Signing in on the app」);
+/// a passing state, starting or joining, leaves the last kind as it is.
+fn opens_local(last: &mut Option<std::mem::Discriminant<AgentState>>, state: &AgentState) -> bool {
+  if matches!(state, AgentState::Starting | AgentState::Joining) {
+    return false;
+  }
+  let kind = std::mem::discriminant(state);
+  let repeated = last.replace(kind) == Some(kind);
+  state.waits_on_person() && !repeated
+}
+
 /// Whether the state a serving agent reports asks a fresh pairing: a refusal while the PC was not paired afresh since
 /// its last attach, which it then marks as paired afresh. An attach clears the mark.
 fn pairs_afresh(state: &AgentState, paired_afresh: &AtomicBool) -> bool {
@@ -531,6 +542,25 @@ mod tests {
     assert!(!pairs_afresh(&AgentState::Link(Link::Connecting), &paired_afresh));
     assert!(!pairs_afresh(&AgentState::Link(Link::Attached), &paired_afresh));
     assert!(pairs_afresh(&refused, &paired_afresh));
+  }
+
+  #[test]
+  fn a_failed_pairing_covers_the_console_once_however_often_it_fails_again() {
+    let mut last = None;
+    let failed = AgentState::PairingFailed(PairingFailure::Gone);
+
+    assert!(opens_local(&mut last, &failed));
+    for again in [
+      AgentState::Joining,
+      failed.clone(),
+      AgentState::Starting,
+      AgentState::PairingFailed(PairingFailure::ConsoleUnreachable),
+    ] {
+      assert!(!opens_local(&mut last, &again), "{again:?}");
+    }
+    assert!(!opens_local(&mut last, &AgentState::SignedOut));
+    assert!(opens_local(&mut last, &failed));
+    assert!(opens_local(&mut last, &AgentState::Removed));
   }
 
   #[test]

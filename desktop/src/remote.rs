@@ -198,14 +198,6 @@ async fn desktop_session(shared: State<'_, Shared>, account: Option<String>) -> 
   Ok(PairingAnswer { pairing })
 }
 
-/// Connect this PC to the server again, from the console's sign-in page in the app's window: the credential paired
-/// with the server forgotten and the app started again on it, which connects the PC once an account signs in on it
-/// (docs/desktop.md, 「Connecting this PC again」).
-#[tauri::command]
-async fn reconnect(app: AppHandle) -> Result<(), String> {
-  reconnect_here(&app, None).await
-}
-
 /// Leave the machine to the built-in agent from the state an installed agent held it off in: the settings' use of
 /// the installed agent is turned off, the installed agent left as it is (docs/desktop.md, 「One agent per name」).
 #[tauri::command]
@@ -312,27 +304,6 @@ async fn move_to(app: &AppHandle, console: Url, invitation: Option<&Invitation>)
   Ok(true)
 }
 
-/// Connect this PC to the server it runs on again (docs/desktop.md, 「Connecting this PC again」): an invitation a link
-/// carried kept for the new start, which pairs with it at once, and the app started again on the same server, whose
-/// new run holds no credential and connects the PC once an account signs in on it.
-async fn reconnect_here(app: &AppHandle, invitation: Option<&Invitation>) -> Result<(), String> {
-  let shared = app.state::<Shared>();
-  let Some(console) = shared.console.as_ref().map(|console| console.base().clone()) else {
-    return Err("연결할 BMO 서버가 아직 정해지지 않았습니다.".to_owned());
-  };
-  forget_kept(console.clone(), &shared.log).await;
-  if let Some(invitation) = invitation
-    && let Err(error) = link::keep_pending(&shared.config_dir, invitation, SystemTime::now())
-  {
-    shared.log.warn("invitation-not-kept", json!({ "error": error.to_string() }));
-  }
-  shared
-    .log
-    .info("reconnecting", json!({ "server": console.as_str(), "invited": invitation.is_some() }));
-  stop_then(app, restart);
-  Ok(())
-}
-
 /// Delete the credential an earlier app kept in the system's store for `console`, which no run reads any more
 /// (docs/desktop.md, 「The credential lives with the run」).
 async fn forget_kept(console: Url, log: &Log) {
@@ -341,13 +312,9 @@ async fn forget_kept(console: Url, log: &Log) {
   }
 }
 
-/// The question a link's invitation asks of an app already connected to its server: whether this PC leaves the
-/// account it is connected for and connects for the invitation's (docs/desktop.md, 「Opening from a link」).
-const RECONNECT_FOR_INVITATION: &str =
-  "이 PC는 이 BMO 서버에 이미 연결되어 있습니다.\n지금 연결을 끊고 이 초대의 계정으로 다시 연결할까요?";
-
-/// The question the tray's reconnect-this-PC item asks before it forgets this PC's connection.
-const RECONNECT_ASKED: &str = "이 PC의 연결을 끊고 처음부터 다시 연결할까요?\n다시 연결할 때까지 이 PC에서는 에이전트가 일하지 않습니다.";
+/// What a link's invitation is answered by in an app already connected to its server: the PC stays connected for the
+/// account signed in, and a sign-in on the app connects it for another (docs/desktop.md, 「Opening from a link」).
+const ALREADY_CONNECTED: &str = "이 PC는 이 BMO 서버에 이미 연결되어 있습니다.\n초대받은 계정으로 연결하려면 앱에서 그 계정으로 로그인합니다.";
 
 /// Start the app again with the arguments it was started with but a link, which the new start must not act on
 /// again: what it carries crosses in the pending file alone.
@@ -390,13 +357,9 @@ async fn open_link(app: AppHandle, link: String) {
   };
   let before = shared.console.as_ref().map(|console| console.base().clone());
   if before.as_ref() == Some(&invitation.server) {
-    // An app already connected to the server asks whether this PC connects for the invitation's account instead,
-    // never passing the link over unsaid.
-    if !hand_to_course(&shared, invitation.clone())
-      && message_box(&app, RECONNECT_FOR_INVITATION.to_owned(), Buttons::YesNo).await
-      && let Err(reason) = reconnect_here(&app, Some(&invitation)).await
-    {
-      message_box(&app, format!("다시 연결하지 못했습니다.\n{reason}"), Buttons::Ok).await;
+    // An app already connected to the server never passes the link over unsaid.
+    if !hand_to_course(&shared, invitation) {
+      message_box(&app, ALREADY_CONNECTED.to_owned(), Buttons::Ok).await;
     }
     return;
   }
@@ -436,8 +399,7 @@ fn authority(server: &Url) -> String {
 }
 
 /// Hand an invitation for the server the app runs on to the course, which approves the PC's pairing with it; whether
-/// it was handed. A machine serving has nothing to pair, and its caller asks whether to connect this PC again for the
-/// invitation.
+/// it was handed. A machine serving has nothing to pair, and its caller says the PC is connected already.
 fn hand_to_course(shared: &Shared, invitation: Invitation) -> bool {
   let agent = shared.status.borrow().agent.clone();
   match agent {
@@ -611,16 +573,6 @@ fn on_menu(app: &AppHandle, id: &str) {
       reveal(app);
       controller::Window::open(&MainWindow(app.clone()), &navigation::server_page());
     }
-    "reconnect" => {
-      let app = app.clone();
-      tauri::async_runtime::spawn(async move {
-        if message_box(&app, RECONNECT_ASKED.to_owned(), Buttons::YesNo).await
-          && let Err(reason) = reconnect_here(&app, None).await
-        {
-          message_box(&app, format!("다시 연결하지 못했습니다.\n{reason}"), Buttons::Ok).await;
-        }
-      });
-    }
     "autostart" => {
       let shared = app.state::<Shared>();
       let wanted = shared.autostart.is_checked().unwrap_or(false);
@@ -717,7 +669,6 @@ fn tray(app: &App, starting: bool, updated: Option<&str>) -> tauri::Result<Check
     .transpose()?;
   let open = MenuItem::with_id(app, "open", "콘솔 열기", true, None::<&str>)?;
   let server = MenuItem::with_id(app, "server", "서버 변경", true, None::<&str>)?;
-  let again = MenuItem::with_id(app, "reconnect", "이 PC 다시 연결", true, None::<&str>)?;
   let autostart =
     CheckMenuItem::with_id(app, "autostart", "로그인할 때 시작", true, starting, None::<&str>)?;
   let quit = MenuItem::with_id(app, "quit", "종료", true, None::<&str>)?;
@@ -727,7 +678,7 @@ fn tray(app: &App, starting: bool, updated: Option<&str>) -> tauri::Result<Check
   if let Some(updated) = &updated {
     items.extend([updated as &dyn IsMenuItem<Wry>, &after_update]);
   }
-  items.extend([&open as &dyn IsMenuItem<Wry>, &server, &again, &first, &autostart, &second, &quit]);
+  items.extend([&open as &dyn IsMenuItem<Wry>, &server, &first, &autostart, &second, &quit]);
   let menu = Menu::with_items(app, &items)?;
   let icon = app
     .default_window_icon()
@@ -1004,7 +955,6 @@ pub fn main() {
       settings,
       change_setting,
       set_console,
-      reconnect,
       desktop_pairing,
       desktop_session,
       update,

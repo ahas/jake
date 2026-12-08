@@ -32,7 +32,6 @@ fn main() {
         "settings",
         "change_setting",
         "set_console",
-        "reconnect",
         "desktop_pairing",
         "desktop_session",
         "update",

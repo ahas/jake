@@ -7,12 +7,11 @@ use url::Url;
 pub const CAPABILITY: &str = "console";
 
 /// Everything the console's pages may call (docs/desktop.md, 「The window and what the console may call」):
-/// read the settings, change one, connect this PC again, ask the PC's pairing and say who is signed in, read and
+/// read the settings, change one, ask the PC's pairing and say who is signed in, read and
 /// install the update its top bar offers, and the window's own commands for the frame the console draws.
-pub const PERMISSIONS: [&str; 13] = [
+pub const PERMISSIONS: [&str; 12] = [
   "allow-settings",
   "allow-change-setting",
-  "allow-reconnect",
   "allow-desktop-pairing",
   "allow-desktop-session",
   "allow-update",
@@ -127,7 +126,6 @@ mod tests {
       [
         "allow-settings",
         "allow-change-setting",
-        "allow-reconnect",
         "allow-desktop-pairing",
         "allow-desktop-session",
         "allow-update",
