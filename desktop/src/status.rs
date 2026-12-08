@@ -19,13 +19,11 @@ pub enum AgentState {
   Starting,
   /// The app names no server yet, so nothing runs until the person names one.
   NoServer,
-  /// No credential store stands on this machine, for the reason given.
-  NoStore(String),
   /// Nobody is signed in on the app's window, so no machine serves until somebody signs in (docs/desktop.md, 「Signing
   /// in on the app」).
   SignedOut,
-  /// An account is signed in whose machine the app does not keep yet: the console is approving the PC's pairing for
-  /// it.
+  /// An account is signed in whose machine the app does not hold yet: the console is approving the PC's pairing for
+  /// it with the account's session.
   Joining,
   /// A pairing gave no machine, for the reason given.
   PairingFailed(PairingFailure),
@@ -47,7 +45,8 @@ pub enum AgentState {
   },
   /// Another connection took this name at the hub, so the built-in agent gave it up.
   Yielded(String),
-  /// The hub sent a leave: the machine was removed and its credential forgotten.
+  /// The hub sent a leave again after the app paired afresh once: the machine was removed and its credential
+  /// forgotten.
   Removed,
 }
 
@@ -57,7 +56,6 @@ pub enum PairingFailure {
   ConsoleUnreachable,
   Gone,
   Invalid,
-  NotKept,
 }
 
 impl PairingFailure {
@@ -70,7 +68,6 @@ impl PairingFailure {
       Self::ConsoleUnreachable => "콘솔에 연결되지 않습니다.",
       Self::Gone => "로그인한 계정으로 연결 요청이 처리되지 않았습니다.",
       Self::Invalid => "콘솔의 응답이 올바르지 않습니다.",
-      Self::NotKept => "자격 증명을 저장하지 못했습니다.",
     }
   }
 }
@@ -108,7 +105,7 @@ pub enum Tone {
 pub enum Action {
   /// Sign in on the console again, or with another account, which connects the PC for the account signed in.
   SignIn,
-  /// Look again for an installed agent, or a credential store, and start the built-in agent if it may.
+  /// Look again for an installed agent, and start the built-in agent if it may.
   LookAgain,
 }
 
@@ -159,8 +156,7 @@ impl AgentState {
   pub fn waits_on_person(&self) -> bool {
     matches!(
       self,
-      Self::NoStore(_)
-        | Self::PairingFailed(_)
+      Self::PairingFailed(_)
         | Self::HeldOff(_)
         | Self::MachineHeld(_)
         | Self::SwitchFailed { .. }
@@ -189,15 +185,6 @@ impl AgentState {
         line("이 앱이 연결할 BMO 서버의 주소를 입력합니다."),
         Tone::Idle,
         None,
-      ),
-      Self::NoStore(_) => (
-        "자격 증명을 저장할 수 없습니다".into(),
-        vec![
-          "자격 증명 저장소가 없어 내장 에이전트를 켜지 않았습니다.".into(),
-          "자격 증명은 파일로 저장하지 않습니다.".into(),
-        ],
-        Tone::Attention,
-        Some(Action::LookAgain),
       ),
       Self::SignedOut => (
         "로그인하면 연결됩니다".into(),
@@ -324,7 +311,6 @@ mod tests {
   #[test]
   fn the_states_that_wait_on_the_person_are_those_the_page_offers_to_go_on_from() {
     let waiting = [
-      AgentState::NoStore("none".to_owned()),
       AgentState::PairingFailed(PairingFailure::Gone),
       AgentState::HeldOff("jake-wsl".to_owned()),
       AgentState::MachineHeld("jake-wsl".to_owned()),
@@ -363,11 +349,7 @@ mod tests {
         reason: "failed".to_owned(),
       },
     ];
-    let person = [
-      AgentState::NoStore("none".to_owned()),
-      AgentState::PairingFailed(PairingFailure::Gone),
-      AgentState::Removed,
-    ];
+    let person = [AgentState::PairingFailed(PairingFailure::Gone), AgentState::Removed];
     for state in held {
       assert!(state.looks_again_by_itself(), "{state:?}");
     }

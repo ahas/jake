@@ -148,7 +148,7 @@ async fn set_console(app: AppHandle, address: String) -> Result<bool, String> {
   change_console(&app, &address).await
 }
 
-/// Look again for an installed agent or a credential store.
+/// Look again for an installed agent.
 #[tauri::command]
 fn retry(shared: State<'_, Shared>) {
   let _ = shared.retries.try_send(());
@@ -300,10 +300,7 @@ async fn move_to(app: &AppHandle, console: Url, invitation: Option<&Invitation>)
     json!({ "from": before.as_ref().map(Url::as_str), "to": console.as_str() }),
   );
   if let Some(before) = before {
-    let forgotten = tokio::task::spawn_blocking(move || Vault::for_console(&before).forget()).await;
-    if let Ok(Err(vault::NoStore(reason))) = forgotten {
-      shared.log.warn("credential-not-forgotten", json!({ "reason": reason }));
-    }
+    forget_kept(before, &shared.log).await;
   }
   // An invitation that cannot be kept leaves the new start to pair as any first start does.
   if let Some(invitation) = invitation
@@ -315,22 +312,15 @@ async fn move_to(app: &AppHandle, console: Url, invitation: Option<&Invitation>)
   Ok(true)
 }
 
-/// Connect this PC to the server it runs on again (docs/desktop.md, 「Connecting this PC again」): the credential paired
-/// with it forgotten, an invitation a link carried kept for the new start, which pairs with it at once, and the app
-/// started again on the same server, which connects the PC once an account signs in on it.
+/// Connect this PC to the server it runs on again (docs/desktop.md, 「Connecting this PC again」): an invitation a link
+/// carried kept for the new start, which pairs with it at once, and the app started again on the same server, whose
+/// new run holds no credential and connects the PC once an account signs in on it.
 async fn reconnect_here(app: &AppHandle, invitation: Option<&Invitation>) -> Result<(), String> {
   let shared = app.state::<Shared>();
   let Some(console) = shared.console.as_ref().map(|console| console.base().clone()) else {
     return Err("연결할 BMO 서버가 아직 정해지지 않았습니다.".to_owned());
   };
-  let forgotten = tokio::task::spawn_blocking({
-    let console = console.clone();
-    move || Vault::for_console(&console).forget()
-  })
-  .await;
-  if let Ok(Err(vault::NoStore(reason))) = forgotten {
-    shared.log.warn("credential-not-forgotten", json!({ "reason": reason }));
-  }
+  forget_kept(console.clone(), &shared.log).await;
   if let Some(invitation) = invitation
     && let Err(error) = link::keep_pending(&shared.config_dir, invitation, SystemTime::now())
   {
@@ -341,6 +331,14 @@ async fn reconnect_here(app: &AppHandle, invitation: Option<&Invitation>) -> Res
     .info("reconnecting", json!({ "server": console.as_str(), "invited": invitation.is_some() }));
   stop_then(app, restart);
   Ok(())
+}
+
+/// Delete the credential an earlier app kept in the system's store for `console`, which no run reads any more
+/// (docs/desktop.md, 「The credential lives with the run」).
+async fn forget_kept(console: Url, log: &Log) {
+  if let Ok(Err(reason)) = tokio::task::spawn_blocking(move || vault::forget_kept(&console)).await {
+    log.warn("credential-not-forgotten", json!({ "reason": reason }));
+  }
 }
 
 /// The question a link's invitation asks of an app already connected to its server: whether this PC leaves the
@@ -846,7 +844,10 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
     computer: jake_agent::machine::computer_name(),
   };
   let desk = console.clone().map(|console| {
-    let vault = Arc::new(Vault::for_console(console.base()));
+    let kept = console.base().clone();
+    let forgetting = log.clone();
+    tauri::async_runtime::spawn(async move { forget_kept(kept, &forgetting).await });
+    let vault = Arc::new(Vault::new());
     (Desk::new(console, vault.clone(), pc, log.clone()), vault)
   });
 
@@ -894,6 +895,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
         machine: machine.fingerprint.clone(),
         invitations: invitations.clone(),
         hub_notices: hub_notices.clone(),
+        paired_afresh: AtomicBool::new(false),
       }
       .run(),
     )

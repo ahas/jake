@@ -18,7 +18,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const POLL_FLOOR: Duration = Duration::from_secs(1);
 
 /// The machine a pairing was approved for: the account that approved it, its name, its own credential and the hub it
-/// dials. A machine kept before the console named the account reads with none.
+/// dials. An answer that names no account reads with none.
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Machine {

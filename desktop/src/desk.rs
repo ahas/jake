@@ -1,6 +1,6 @@
 // The pairing desk (docs/desktop.md, 「Signing in on the app」): the account the console says is signed in on the
 // app's window, and the PC's open pairing, whose code the console approves for that account. A pairing the console
-// approved yields the machine, which the desk keeps for the course to serve.
+// approved yields the machine, which the desk holds for the course to serve while the app runs.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,9 +11,9 @@ use serde_json::json;
 use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
-use crate::pairing::{Console, Machine, PAIRING_LIFETIME, Pairing, PairingError, Pc};
+use crate::pairing::{Console, PAIRING_LIFETIME, Pairing, PairingError, Pc};
 use crate::status::PairingFailure;
-use crate::vault::{NoStore, Vault};
+use crate::vault::Vault;
 
 /// How long before its end an open pairing is no longer handed out, so the sign-in carrying its code still finds it
 /// open.
@@ -31,7 +31,7 @@ pub enum Told {
 
 impl Told {
   /// Whether the machine approved for `user` serves while this is told: an account serves its own machine alone,
-  /// nobody signed in serves none, and before the console says anything the machine kept serves.
+  /// nobody signed in serves none, and before the console says anything the machine held serves.
   pub fn fits(&self, user: Option<&str>) -> bool {
     match self {
       Self::Unknown => true,
@@ -61,7 +61,7 @@ pub struct Desk {
   open: Mutex<Option<Open>>,
   serials: AtomicU64,
   told: watch::Sender<Told>,
-  /// Each pairing's end the course acts on: none where it changed the machine kept, else why it gave none.
+  /// Each pairing's end the course acts on: none where it changed the machine held, else why it gave none.
   outcomes: watch::Sender<Option<PairingFailure>>,
 }
 
@@ -118,37 +118,30 @@ impl Desk {
   }
 
   /// The console says who is signed in on the app's window, none where nobody is; the course hears it once the
-  /// pairing it needs is open. For an account whose machine the app does not keep, the answer is the code the console
-  /// approves for it; a pairing that could not be asked is the course's to show.
+  /// pairing it needs is open. For an account whose machine the app does not hold, which is every account at the run's
+  /// first word, the answer is the code the console approves for it with the account's session; a pairing that could
+  /// not be asked is the course's to show.
   pub async fn tell(self: &Arc<Self>, account: Option<String>) -> Option<String> {
     let code = match &account {
-      Some(account) if self.kept_user().await.as_deref() != Some(account.as_str()) => {
-        match self.code().await {
-          Ok(code) => Some(code),
-          Err(error) => {
-            self.told.send_replace(Told::of(Some(account.clone())));
-            self.outcomes.send_replace(Some(failure_of(&error)));
-            return None;
-          }
+      Some(account) if self.held_user().as_deref() != Some(account.as_str()) => match self.code().await {
+        Ok(code) => Some(code),
+        Err(error) => {
+          self.told.send_replace(Told::of(Some(account.clone())));
+          self.outcomes.send_replace(Some(failure_of(&error)));
+          return None;
         }
-      }
+      },
       _ => None,
     };
     self.told.send_replace(Told::of(account));
     code
   }
 
-  async fn kept_user(&self) -> Option<String> {
-    let vault = self.vault.clone();
-    tokio::task::spawn_blocking(move || vault.load())
-      .await
-      .ok()
-      .and_then(Result::ok)
-      .flatten()
-      .and_then(|machine| machine.user)
+  fn held_user(&self) -> Option<String> {
+    self.vault.load().and_then(|machine| machine.user)
   }
 
-  /// Read the pairing to its end. An approved one is kept unless another account is signed in now than the one that
+  /// Read the pairing to its end. An approved one is held unless another account is signed in now than the one that
   /// approved it; one approved for nobody's sign-in ends quietly, unless the account signed in still has no machine.
   async fn read(self: Arc<Self>, pairing: Pairing, serial: u64) {
     let read = self.console.wait(&pairing).await;
@@ -161,7 +154,9 @@ impl Desk {
     let told = self.told.borrow().clone();
     let outcome = match read {
       Ok(machine) if !matches!(&told, Told::Account(_)) || told.fits(machine.user.as_deref()) => {
-        self.keep(machine).await
+        self.log.info("paired", json!({ "agent": machine.node, "user": machine.user }));
+        self.vault.keep(&machine);
+        None
       }
       Ok(machine) => {
         self
@@ -171,7 +166,7 @@ impl Desk {
       }
       Err(PairingError::Gone) => {
         self.log.info("pairing-ended", json!({ "code": pairing.code }));
-        let waiting = matches!(&told, Told::Account(_)) && !told.fits(self.kept_user().await.as_deref());
+        let waiting = matches!(&told, Told::Account(_)) && !told.fits(self.held_user().as_deref());
         if !waiting || self.is_open().await {
           return;
         }
@@ -183,22 +178,6 @@ impl Desk {
       }
     };
     self.outcomes.send_replace(outcome);
-  }
-
-  /// Keep the machine a pairing yielded; why it was not kept, where it was not.
-  async fn keep(&self, machine: Machine) -> Option<PairingFailure> {
-    self.log.info("paired", json!({ "agent": machine.node, "user": machine.user }));
-    let vault = self.vault.clone();
-    let kept = tokio::task::spawn_blocking(move || vault.keep(&machine))
-      .await
-      .unwrap_or_else(|error| Err(NoStore(error.to_string())));
-    match kept {
-      Ok(()) => None,
-      Err(NoStore(reason)) => {
-        self.log.warn("credential-not-kept", json!({ "reason": reason }));
-        Some(PairingFailure::NotKept)
-      }
-    }
   }
 }
 
@@ -221,6 +200,7 @@ mod tests {
   use axum::routing::{get, post};
 
   use super::*;
+  use crate::pairing::Machine;
 
   const MAC: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -243,7 +223,7 @@ mod tests {
       tokio::spawn(async move { axum::serve(listener, routes).await });
       let base = crate::settings::console_url(&format!("http://{address}/")).unwrap();
       let console = Arc::new(Console::with_poll_floor(base, Duration::ZERO));
-      let vault = Arc::new(Vault::in_memory());
+      let vault = Arc::new(Vault::new());
       let log =
         Log::open(std::env::temp_dir().join(format!("jake-desktop-desk-{}.log", std::process::id())));
       (Desk::new(console, vault.clone(), Pc::default(), log), vault)
@@ -284,7 +264,7 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn an_account_with_no_machine_kept_is_answered_a_code_and_its_approval_is_kept() {
+  async fn an_account_with_no_machine_held_is_answered_a_code_and_its_approval_is_held() {
     let stand_in = StandIn::default();
     let (desk, vault) = stand_in.desk().await;
     let (mut told, mut outcomes) = (desk.told(), desk.outcomes());
@@ -299,10 +279,10 @@ mod tests {
     stand_in.approve_for("7");
     outcomes.changed().await.unwrap();
     assert_eq!(*outcomes.borrow_and_update(), None);
-    assert!(vault.load().unwrap() == Some(machine_of("7")));
+    assert!(vault.load() == Some(machine_of("7")));
     assert!(!desk.is_open().await);
 
-    // Told again, the account's machine is kept, so nothing is asked.
+    // Told again, the account's machine is held, so nothing is asked.
     assert_eq!(desk.tell(Some("7".to_owned())).await, None);
     assert_eq!(stand_in.asked.load(Ordering::SeqCst), 1);
   }
@@ -311,7 +291,7 @@ mod tests {
   async fn nobody_signed_in_is_told_with_no_code_and_another_account_is_paired_afresh() {
     let stand_in = StandIn::default();
     let (desk, vault) = stand_in.desk().await;
-    vault.keep(&machine_of("7")).unwrap();
+    vault.keep(&machine_of("7"));
     let mut told = desk.told();
 
     assert_eq!(desk.tell(None).await, None);
@@ -323,19 +303,19 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn a_pairing_approved_for_another_account_than_the_one_signed_in_is_not_kept() {
+  async fn a_pairing_approved_for_another_account_than_the_one_signed_in_is_not_held() {
     let stand_in = StandIn::default();
     let (desk, vault) = stand_in.desk().await;
     let outcomes = desk.outcomes();
 
     assert!(desk.tell(Some("8".to_owned())).await.is_some());
     stand_in.approve_for("7");
-    // The pairing ends with nothing kept; the next tell opens another.
+    // The pairing ends with nothing held; the next tell opens another.
     while desk.is_open().await {
       tokio::task::yield_now().await;
     }
     assert!(!outcomes.has_changed().unwrap());
-    assert!(vault.load().unwrap().is_none());
+    assert!(vault.load().is_none());
   }
 
   #[tokio::test]
@@ -345,7 +325,7 @@ mod tests {
     drop(listener);
     let base = crate::settings::console_url(&format!("http://{address}/")).unwrap();
     let log = Log::open(std::env::temp_dir().join(format!("jake-desktop-desk-{}.log", std::process::id())));
-    let desk = Desk::new(Arc::new(Console::new(base)), Arc::new(Vault::in_memory()), Pc::default(), log);
+    let desk = Desk::new(Arc::new(Console::new(base)), Arc::new(Vault::new()), Pc::default(), log);
     let (told, outcomes) = (desk.told(), desk.outcomes());
 
     assert_eq!(desk.tell(Some("7".to_owned())).await, None);

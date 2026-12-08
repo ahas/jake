@@ -1,7 +1,8 @@
-// The app's course: the credential, the account signed in on the app's window, the one-name check, and the
-// supervised agent, in turn.
+// The app's course: the account signed in on the app's window, the credential its sign-in yields, the one-name
+// check, and the supervised agent, in turn.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use jake_agent::{Agent, AgentConfig, Ended, Link, Log, WhenSuperseded};
 use serde_json::json;
@@ -15,7 +16,7 @@ use crate::pause::serve_unpaused;
 use crate::settings::{Switch, Switches};
 use crate::status::{AgentState, ConsoleState, PairingFailure, Status};
 use crate::supervisor::supervise;
-use crate::vault::{NoStore, Vault};
+use crate::vault::Vault;
 
 /// What the controller asks of the window it does not own.
 pub trait Window: Send + Sync + 'static {
@@ -55,6 +56,10 @@ pub struct Controller<W: Window> {
   /// Where the built-in agent tells the app's updates whether it stands attached and of each release the hub
   /// announces (docs/desktop.md, 「Updating quietly」).
   pub hub_notices: crate::updates::HubNotices,
+  /// Whether the PC was paired afresh after the hub last refused or removed its machine, with no attach since, so a
+  /// credential refused right after its own pairing is not paired again in a loop (docs/desktop.md, 「Signing in on
+  /// the app」).
+  pub paired_afresh: AtomicBool,
 }
 
 /// How long a quit waits for the built-in agent to close its connection.
@@ -85,7 +90,7 @@ impl Heard {
 }
 
 /// How a served machine stopped: the state it stopped in, none once the app quits; or the course goes on, since the
-/// account signed in or the machine kept changed.
+/// account signed in or the machine held changed.
 enum Served {
   Held(Option<AgentState>),
   Changed,
@@ -159,17 +164,13 @@ impl<W: Window> Controller<W> {
     }
   }
 
-  /// One pass: the machine kept served while it fits the account signed in, the course going on as that account or
-  /// the machine kept changes; the state it stopped in for the person or the console, or none once the app quits.
+  /// One pass: the machine held served while it fits the account signed in, the course going on as that account or
+  /// the machine held changes; the state it stopped in for the person or the console, or none once the app quits.
   async fn course(&self, heard: &mut Heard) -> Option<AgentState> {
     self.set_agent(AgentState::Starting);
     loop {
-      let kept = match self.kept().await {
-        Ok(kept) => kept,
-        Err(state) => return Some(state),
-      };
       let told = heard.told.borrow_and_update().clone();
-      let machine = match kept {
+      let machine = match self.vault.load() {
         Some(machine) if told.fits(machine.user.as_deref()) => machine,
         _ => {
           return Some(match told {
@@ -186,7 +187,7 @@ impl<W: Window> Controller<W> {
   }
 
   /// The machine served until it stops of itself, the app quits, the account signed in no longer fits it, or a
-  /// pairing keeps another machine.
+  /// pairing holds another machine.
   async fn serve_while_fitting(&self, machine: &Machine, heard: &mut Heard) -> Served {
     let (leave, mut leaving) = watch::channel(false);
     let (mut paused, mut quit) = (self.paused.clone(), self.quit.clone());
@@ -203,7 +204,7 @@ impl<W: Window> Controller<W> {
         () = quitting(&mut quit) => break false,
         () = heard.news() => {
           let fits = heard.told.borrow().fits(machine.user.as_deref());
-          let another = heard.failure.is_none() && self.kept().await.ok().flatten().as_ref() != Some(machine);
+          let another = heard.failure.is_none() && self.vault.load().as_ref() != Some(machine);
           if !fits || another {
             break true;
           }
@@ -241,6 +242,7 @@ impl<W: Window> Controller<W> {
       }
       let (inner, stopped) = watch::channel(false);
       let (mut outer, mut switches) = (stop.clone(), self.switches.clone());
+      let mut link = self.status.subscribe();
       let serving = self.serve(machine, stopped);
       tokio::pin!(serving);
       tokio::select! {
@@ -250,6 +252,12 @@ impl<W: Window> Controller<W> {
           let ended = serving.await;
           return self.ended(machine, ended).await;
         }
+        () = self.refused_once(&mut link) => {
+          inner.send_replace(true);
+          let _ = serving.await;
+          self.log.warn("credential-refused", json!({ "agent": machine.node }));
+          return Some(self.pair_afresh(machine).await);
+        }
         () = until(&mut switches, |switches| switches.on(Switch::UseInstalledAgent)) => {
           inner.send_replace(true);
           let _ = serving.await;
@@ -258,16 +266,18 @@ impl<W: Window> Controller<W> {
     }
   }
 
-  /// The state a served agent's end leaves the course in; none once it was stopped.
+  /// The state a served agent's end leaves the course in; none once it was stopped. A machine the hub removed is
+  /// paired afresh once, since the console gives a removed PC a fresh name; removed again before it attached, it
+  /// waits on the person.
   async fn ended(&self, machine: &Machine, ended: Ended) -> Option<AgentState> {
     match ended {
       Ended::Stopped => None,
       Ended::Left => {
         self.log.warn("machine-removed", json!({ "agent": machine.node }));
-        let vault = self.vault.clone();
-        if let Ok(Err(NoStore(reason))) = tokio::task::spawn_blocking(move || vault.forget()).await {
-          self.log.warn("credential-not-forgotten", json!({ "reason": reason }));
+        if !self.paired_afresh.swap(true, Ordering::SeqCst) {
+          return Some(self.pair_afresh(machine).await);
         }
+        self.vault.forget_if(machine);
         Some(AgentState::Removed)
       }
       Ended::Superseded => Some(AgentState::Yielded(machine.node.clone())),
@@ -275,16 +285,25 @@ impl<W: Window> Controller<W> {
     }
   }
 
-  /// The machine kept in the store, none where none is; the state a store that cannot keep one leaves the course in.
-  async fn kept(&self) -> Result<Option<Machine>, AgentState> {
-    let vault = self.vault.clone();
-    let kept = tokio::task::spawn_blocking(move || vault.load())
-      .await
-      .unwrap_or_else(|error| Err(NoStore(error.to_string())));
-    kept.map_err(|NoStore(reason)| {
-      self.log.warn("no-credential-store", json!({ "reason": reason }));
-      AgentState::NoStore(reason)
-    })
+  /// Resolves once the hub refuses the served credential while the PC was not paired afresh since its last attach;
+  /// an attach makes the next refusal pair afresh again.
+  async fn refused_once(&self, link: &mut watch::Receiver<Status>) {
+    loop {
+      changed(link).await;
+      if pairs_afresh(&link.borrow_and_update().agent, &self.paired_afresh) {
+        return;
+      }
+    }
+  }
+
+  /// Forget the machine the hub turned away and show the console again, whose page tells the app the account signed
+  /// in once more and approves the fresh pairing the app answers with that account's session, so the PC attaches
+  /// again with no step of the person's (docs/desktop.md, 「Signing in on the app」).
+  async fn pair_afresh(&self, machine: &Machine) -> AgentState {
+    self.vault.forget_if(machine);
+    self.log.info("pairing-afresh", json!({ "agent": machine.node }));
+    show_console(&self.console, self.window.as_ref(), &self.status, &self.log).await;
+    AgentState::Joining
   }
 
   /// Approve the PC's pairing with each fresh invitation a link hands over, each used once, for as long as the course
@@ -423,6 +442,19 @@ pub fn use_built_in(
   }
 }
 
+/// Whether the state a serving agent reports asks a fresh pairing: a refusal while the PC was not paired afresh since
+/// its last attach, which it then marks as paired afresh. An attach clears the mark.
+fn pairs_afresh(state: &AgentState, paired_afresh: &AtomicBool) -> bool {
+  match state {
+    AgentState::Link(Link::Attached) => {
+      paired_afresh.store(false, Ordering::SeqCst);
+      false
+    }
+    AgentState::Link(Link::Refused(_)) => !paired_afresh.swap(true, Ordering::SeqCst),
+    _ => false,
+  }
+}
+
 /// Resolves once the watch holds what `holds` says; a watch whose sender is gone never changes again.
 async fn until<T>(watch: &mut watch::Receiver<T>, holds: impl FnMut(&T) -> bool) {
   if watch.wait_for(holds).await.is_err() {
@@ -487,6 +519,18 @@ mod tests {
       console: ConsoleState::Shown,
       agent,
     })
+  }
+
+  #[test]
+  fn a_refusal_pairs_afresh_once_until_the_fresh_machine_attaches() {
+    let paired_afresh = AtomicBool::new(false);
+    let refused = AgentState::Link(Link::Refused("401".to_owned()));
+
+    assert!(pairs_afresh(&refused, &paired_afresh));
+    assert!(!pairs_afresh(&refused, &paired_afresh));
+    assert!(!pairs_afresh(&AgentState::Link(Link::Connecting), &paired_afresh));
+    assert!(!pairs_afresh(&AgentState::Link(Link::Attached), &paired_afresh));
+    assert!(pairs_afresh(&refused, &paired_afresh));
   }
 
   #[test]

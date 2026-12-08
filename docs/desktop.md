@@ -72,7 +72,7 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
   contract tests hold a Windows launch, WSL's among them, on a Linux machine.
 - **A leave asks nothing of the machine.** The library does not uninstall anything; the executable
   runs its departure after the entry answers that the hub sent a leave, and the app forgets its
-  credential instead (「Keeping the agent running」).
+  credential and pairs afresh instead (「Keeping the agent running」).
 
 ## The server
 
@@ -99,9 +99,8 @@ hub its machines attach to. The app reaches all three through the console's addr
 - **The server is changed in two places:** 서버 변경 in the tray, which opens the same page with the
   current address filled and 취소 back to the console, and the server's row in the console's own
   settings section, through the bridge (「Where the settings are set」). Both go the same way: the
-  address is read and checked as above, written, the credential paired with the server before is
-  forgotten (a credential is per server, 「The credential's storage」), and the app starts again on the new
-  one and pairs. The address the app already runs on changes nothing.
+  address is read and checked as above, written, whatever an earlier app kept for the server before is
+  deleted (「The credential lives with the run」), and the app starts again on the new one and pairs. The address the app already runs on changes nothing.
 - **Why it starts again:** the bridge is a capability granted to the console's origin, and the webview
   runtime grants capabilities but withdraws none, so the old server's grant would stand beside the new
   one for as long as the app ran. A new start grants the new origin alone.
@@ -110,8 +109,9 @@ hub its machines attach to. The app reaches all three through the console's addr
 
 The app never asks for the shared secret and never shows a credential. It obtains a machine credential,
 `<name>.<mac>` (docs/architecture.md, 「Configuration and secrets」), through the console's device pairing, approved
-by the sign-in on the app's own window: signing in there is all the person does, with no code shown or typed and
-nothing confirmed.
+with the session of the account signed in on the app's own window: signing in there is all the person does, with no
+code shown or typed and nothing confirmed. The sign-in is the authentication; each run of the app pairs afresh and
+keeps nothing past it.
 
 ```mermaid
 flowchart TD
@@ -121,7 +121,7 @@ flowchart TD
   D --> E[Console approves the pairing for that account]
   C --> F[Rust side reads the pairing]
   E --> F
-  F -->|approved for the account signed in| G[Credential into the OS store]
+  F -->|approved for the account signed in| G[Credential held in memory for this run]
   G --> H[Agent starts]
   F -->|expired or failed| I[Local page offers to sign in again]
 ```
@@ -140,11 +140,11 @@ flowchart TD
   account attach as two nodes and never push each other off the hub, and shows each node by its PC's computer name
   (bmo-web's `docs/accounts.md`, 「Desktop pairing」). The computer name is read from the registry on Windows and as
   the host name elsewhere.
-- **The answer is checked before it is kept:** the credential must name the machine the answer names,
+- **The answer is checked before it is held:** the credential must name the machine the answer names,
   and the hub's URL must be a WebSocket address.
 - **The hub's address comes from the server, at pairing.** The approved answer carries the hub's URL,
   which the account service names from its own setting for the hub its machines attach to (bmo-web's
-  `docs/boundary.md`, 「Desktop pairing」); the app keeps it with the credential and dials it. The build
+  `docs/boundary.md`, 「Desktop pairing」); the app holds it with the credential and dials it. The build
   carries no hub address, so each person's app reaches the hub of the server it paired with.
 - **The built-in agent announces itself as the app's.** The version in its hello is always
   `desktop-<version>`, the app's own version behind the prefix `desktop-`. The prefix is a contract:
@@ -165,38 +165,41 @@ flowchart TD
 ## Signing in on the app
 
 The node stands for as long as the app is open and somebody is signed in on it, as that person's account. The
-console tells the app who is signed in, and the app serves the credential of that account alone.
+console tells the app who is signed in, and the app serves the credential of that account alone, obtained in this
+run.
 
 - **The console tells the app every change of who is signed in,** through the bridge's `desktop_session`, with the
   account's id or none (「The window and what the console may call」): once its page has the bridge, at each sign-in
   and at each sign-out. The app keeps what it was told for as long as it runs.
-- **An account with its credential kept is served at once.** Where the kept credential was approved for another
-  account, or none is kept, the app asks a pairing and answers its code, which the console approves for the account
-  signed in; the app keeps the approval only where it names that account, so a sign-in that changed meanwhile never
-  takes the PC for the wrong one. While it waits the local state reads as connecting this PC.
+- **A sign-in connects at once.** Where the app holds no credential approved for the account signed in, which at a
+  run's first word from the console is always so, it asks a pairing and answers its code, which the console
+  approves with the account's session; the app holds the approval only where it names that account, so a sign-in
+  that changed meanwhile never takes the PC for the wrong one. A session the window kept from an earlier run counts
+  as a sign-in, so an app started in the tray with its window hidden connects as its hidden page loads. While it
+  waits the local state reads as connecting this PC.
 - **The sign-in page asks the code before the person signs in,** through the bridge's `desktop_pairing`, and the
   sign-in carries it, so the console approves the pairing as it makes the session. A code is reused while its pairing
   has more than a minute left, and a fresh pairing asked past that.
 - **A sign-out stops the agent and detaches the node,** and the local page says that signing in connects the PC.
-  The credential is kept, so the same account signing in again attaches at once. Closing the app ends the node with
-  it, as the built-in agent runs only inside the app.
-- **Before the console has said anything** the app serves the credential it kept, so a start in the tray with no
-  window shown still attaches. A credential kept before the console named its account serves only until an account
-  is told; that account then pairs afresh.
+  The credential is held for the rest of the run, so the same account signing in again attaches at once. Closing the
+  app ends the node and the credential with it, as the built-in agent runs only inside the app.
+- **A credential the hub refuses or a machine it removes is paired afresh once.** The app stops the agent, forgets
+  the credential and shows the console again, whose page tells the account signed in once more and approves the
+  fresh pairing; the console gives a removed PC a fresh name. A credential refused or removed again before it ever
+  attached is not paired again by itself: the state stays refused, or removed with a way to sign in. An attach makes
+  the next refusal pair afresh again.
 - **Every failure leaves a way to sign in.** A pairing that expired, a console that cannot be reached, a credential
   that cannot be kept and a machine the hub removed each show the local page with 다시 로그인 and 다른 계정으로
   로그인. The local page also offers 콘솔 열기, so no state leaves the person without the console's sign-in.
 
 ## Connecting this PC again
 
-An app keeps its credential for the account last approved on it; a PC passed to another person is connected
-for them by their signing in (「Signing in on the app」). Connecting this PC again is the way out where the
-kept credential itself is the trouble.
+A PC passed to another person is connected for them by their signing in (「Signing in on the app」). Connecting
+this PC again starts the run over where the person wants the connection made anew.
 
-- **It forgets the credential paired with the server the app runs on and starts the app again on that same
-  server,** which then pairs as on a first start: for the account signed in on the window, or an invitation
-  approved at once where one came (「Opening from a link」). The server stays as it is, and the machine the old
-  credential named is no longer this PC's.
+- **It starts the app again on the same server,** whose new run holds no credential and pairs as any run does: for
+  the account signed in on the window, or an invitation approved at once where one came (「Opening from a link」).
+  The server stays as it is.
 - **It is reached three ways:** 이 PC 다시 연결 in the tray, which asks 「이 PC의 연결을 끊고 처음부터 다시
   연결할까요?」 first with the system's own Yes and No; the console's sign-in page in the app's window, through the
   bridge's `reconnect` (「The window and what the console may call」), the console asking first; and an invitation's
@@ -253,7 +256,7 @@ account's joining once, and the app accepts no other.
 - **Pairing bound to the invitation.** Holding an invitation fresh within ten minutes of its link, the app
   opens its pairing as always (「Pairing」) and approves it itself, with an unauthenticated
   `POST /api/join/<invitation>/pair` under the console's address whose JSON body names the pairing's `code`. The
-  console answers 200 with the machine's name, and the app's own read then keeps the credential, approved for the
+  console answers 200 with the machine's name, and the app's own read then holds the credential, approved for the
   invitation's account. The invitation is used once and then dropped. The node attaches once that account signs in
   on the window, as any account's does (「Signing in on the app」).
 - **A refused invitation falls back to the sign-in.** The console refuses with a 4xx whose JSON body's `message`
@@ -261,18 +264,16 @@ account's joining once, and the app accepts no other.
   not found. The app then shows the console in its window and that message in a message box, with the line that
   signing in on the app connects the PC.
 
-## The credential's storage
+## The credential lives with the run
 
-- **The credential is kept in the operating system's credential store**, through the `keyring` crate:
-  Windows Credential Manager, the Secret Service on Linux, the Keychain on macOS. One entry per server,
-  under the service `io.ahas.jake.desktop` and the console's origin as its account, holds the account the
-  pairing was approved for, the machine's name, its credential and the hub's URL: one machine, of the account last
-  approved on this PC, which another account's approval replaces. Changing the server forgets the entry of the one before it.
-- **Where no store stands, nothing is kept.** On a Linux machine with no Secret Service, a headless one
-  or a WSL distribution without a desktop session, the app says the credential cannot be kept, starts
-  no pairing and runs no agent. It never writes the credential to a file.
-- **A credential the hub refuses is kept.** The agent keeps redialling and the state reads as refused,
-  since a refusal from a hub that has not yet learnt the key is cured on the hub's side.
+- **The credential is held in the app's memory alone,** for the run that paired it: the account it was approved
+  for, the machine's name, its credential and the hub's URL. It is never written to a file or to a credential
+  store, so a run ends with nothing left to dial with, and no credential from an earlier run is ever presented to
+  the hub.
+- **What an earlier app kept is deleted.** Apps before this one kept the machine in the operating system's
+  credential store, under the service `io.ahas.jake.desktop` and the console's origin as its account; each start
+  deletes that entry for the server it runs on, and changing the server or connecting this PC again deletes it for
+  the server before. A store that cannot be reached is written to the log and changes nothing else.
 
 ## Keeping the agent running
 
@@ -281,17 +282,18 @@ account's joining once, and the app accepts no other.
 - **A task that panics is started again after a pause** that doubles from one second to a ceiling of
   five minutes, and returns to one second once a run has lasted ten minutes. The state reads as
   restarting while it waits.
-- **A leave from the hub ends the built-in agent for good:** the app deletes the stored credential,
-  stops the agent and offers to sign in again, since the hub has removed this machine.
+- **A leave from the hub ends the built-in agent's machine:** the app forgets the credential and pairs afresh once
+  (「Signing in on the app」); a leave again before the fresh machine attached stops the agent and offers to sign in
+  again.
 - **The state is shown** in the tray icon's tooltip and on the local page: starting, nobody signed in,
-  connecting this PC, connecting it failed, no credential store, connecting, attached, refused by the hub, hub unreachable, restarting
+  connecting this PC, connecting it failed, connecting, attached, refused by the hub, hub unreachable, restarting
   after a fault, paused while the PC is locked, using the installed agent, another Jake serving this
   machine, switching to the built-in agent, given up to another agent of its name, and removed by the
   hub.
 - **With no server named** the tooltip and the local page read as connecting to a BMO server, and the
   local page asks for its address (「The server」).
 - **A state that waits on the person shows the local page in the main window,** in place of the
-  console: a pairing that failed, no credential store, the installed agent in use, another Jake
+  console: a pairing that failed, the installed agent in use, another Jake
   serving this machine, the name given up to another agent, and the machine removed by the hub. Each stops the app's course until the person asks
   it to go on, and the local page is where that ask is made, beside the way back to the console. A
   state that needs nothing of the person leaves the console where it is.
@@ -567,7 +569,7 @@ processes and its network stay as they were.
   which is what keeps the bridge, granted to the console's origin, to the console's own pages.
 - **The bundled page** asks for the server's address (「The server」), says when the console cannot be
   reached, shows the agent's state, and offers to try the console again, open the console's sign-in page
-  for the same account or another one, or look again for an installed agent or a credential store.
+  for the same account or another one, or look again for an installed agent.
 - **The console's pages get a narrow bridge, and nothing else.** The bridge is one capability the app
   adds as it starts, scoped to the main window and to remote pages of the configured `consoleUrl`'s
   origin, its scheme, host and port, so another site, another scheme or port and a page in another

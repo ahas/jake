@@ -200,8 +200,8 @@ main-host. This document is the canonical statement of how the pieces fit; the c
 - Each side reads a single environment file at startup, and nothing is compiled into a binary. The
   agent's file sits beside its executable; the hub's sits under its data directory, outside the git
   tree. The repository carries only the example files. The desktop app's built-in agent reads no
-  file: the app hands it the hub URL, its name and its credential, which it keeps in the operating
-  system's credential store (docs/desktop.md, 「The credential's storage」).
+  file: the app hands it the hub URL, its name and its credential, which the sign-in on its window
+  yields and it holds in memory for that run alone (docs/desktop.md, 「The credential lives with the run」).
 - The connection secret and the control token are entered at install time and live only in those
   files. A loader that cannot find a required key reports the key by name and stops — it never runs
   a process against a guessed credential.
@@ -222,8 +222,7 @@ main-host. This document is the canonical statement of how the pieces fit; the c
   where an agent is attached under it, sends that agent a leave at once; it answers 200 with whether
   a leave was sent, and revoking a name already revoked changes nothing. Where an agent presenting a
   name credential says hello under a revoked name, the hub accepts the upgrade and answers the hello
-  with a leave instead of a welcome, so the desktop app forgets its credential and offers pairing
-  again and an installed agent uninstalls itself, and it records and logs the attempt as a departure.
+  with a leave instead of a welcome, so the desktop app forgets its credential and pairs afresh and an installed agent uninstalls itself, and it records and logs the attempt as a departure.
   A hello never lifts a revocation and no route does: a pairing always binds a fresh name, so a
   revoked name never needs to come back. A hello under a revoked name with the shared secret is the
   administrator's own and attaches as any other. `jake-hub revoked` prints the revoked names the
