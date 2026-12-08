@@ -1373,6 +1373,16 @@ describe("agent updates", () => {
     expect(hub.stderr.some((line) => line.includes("agent n2 runs 0.1.0+gold1234; ordering it onto 0.1.0+gnew1234"))).toBe(true);
   });
 
+  test("a WSL agent that also offers Windows' PowerShell is ordered through its Linux shell", async () => {
+    const hub = await launchWithBuild();
+    const agent = await dial(hub, ["exec:linux", "exec:powershell", "transfer"], "0.1.0+gold1234");
+    const order = await agent.waitFor((f) => f.type === "exec");
+    if (order.type !== "exec") throw new Error("not an exec");
+    expect(order.shell).toBe("linux");
+    expect(order.command).toStartWith("systemd-run --user --collect --unit jake-update ");
+    expect(order.command).not.toContain("JakeUpdate");
+  });
+
   // It starts PowerShell twice, which takes seconds each on a loaded machine.
   test("a Windows agent is ordered through PowerShell with a script Windows PowerShell can parse", async () => {
     const hub = await launchWithBuild();

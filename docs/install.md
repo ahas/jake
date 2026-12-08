@@ -319,6 +319,10 @@ each attached agent that runs another build onto it:
   build has a binary for, is ordered to update once nothing a caller started is running on it: no
   command and no transfer. An open ssh stream does not hold it back and drops with the restart, as it
   does when the hub restarts.
+- The hub tells the kind of machine by the shells an agent offers: one that offers a Linux shell is a
+  Linux agent, a WSL one among them, even where it also offers Windows' PowerShell through interop, and
+  is updated inside its own distribution; one that offers PowerShell and no Linux shell is a Windows
+  agent.
 - The order is one short command that hands the update to a runner of its own and ends at once, so
   the call never hangs on the agent it replaces. On Windows the runner is the one-shot scheduled task
   `JakeUpdate`, on Linux the transient user unit `jake-update`. Task Scheduler and the user's service
@@ -341,7 +345,10 @@ each attached agent that runs another build onto it:
   once more where the install itself ended in failure.
 - What the runner did is written to `update.log` beside the agent's own log. The hub writes a line to
   its log for each order and how the command ended, and does not order the same agent again for an
-  hour.
+  hour. A good end of the order only says the runner started. Where the agent still runs the build it
+  was ordered from fifteen minutes after the order, the hub reads the last lines of its `update.log`
+  once and writes them to its log on one line with the agent and the two builds, so the reason an
+  update failed stands in the hub's log.
 - The hub's `JAKE_AGENT_UPDATE=off` turns the orders off (hub.env.example).
 
 `jake --version` prints the build an installed binary is. On Windows pipe its output, as in

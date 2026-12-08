@@ -12,6 +12,12 @@ pub const VERSION_FILE: &str = "version.txt";
 /// How long the hub leaves an agent it ordered before ordering it again, so a build that cannot reach
 /// a machine is retried rather than ordered in a loop.
 pub const RETRY_AFTER_MS: i64 = 60 * 60 * 1000;
+/// How long after an order the hub expects the agent to run the build: the runner's wait for the
+/// download, the install and the new build's first connection, with room to spare. An agent still on
+/// the build it was ordered from by then has its update log read back into the hub's log.
+pub const CHECK_AFTER_MS: i64 = 15 * 60 * 1000;
+/// How many of the update log's last lines the hub's log takes back, joined onto one line.
+const CHECK_LINES: u32 = 3;
 
 /// The Windows task the update runs under, which deletes itself once it is done.
 const WINDOWS_TASK: &str = "JakeUpdate";
@@ -57,14 +63,16 @@ impl AgentBuild {
       return None;
     }
     let host = Host::of(capabilities)?;
-    Some(ExecParams {
-      shell: host.shell().to_owned(),
-      command: host.command(self),
-      cwd: None,
-      env: Map::new(),
-      distro: None,
-    })
+    Some(host.exec(host.command(self)))
   }
+}
+
+/// The command that prints the last lines of the update log an agent's runner wrote, where the
+/// agent offers a shell an order could be made through; it prints a line of its own where no log is
+/// there, as where no runner ever started.
+pub fn log_check(capabilities: &[String]) -> Option<ExecParams> {
+  let host = Host::of(capabilities)?;
+  Some(host.exec(host.log_check()))
 }
 
 /// Whether a version is one the install's build stamps: it carries the commit, as `+g<hash>`. The
@@ -81,14 +89,39 @@ enum Host {
 }
 
 impl Host {
+  /// A Linux shell marks a Linux agent, a WSL one among them, which may offer Windows' PowerShell
+  /// through interop besides; a Windows agent offers PowerShell and WSL, never a Linux shell of its own.
   fn of(capabilities: &[String]) -> Option<Self> {
     let offers = |shell: &str| capabilities.iter().any(|capability| capability == shell);
-    if offers("exec:powershell") {
-      Some(Self::Windows)
-    } else if offers("exec:linux") {
+    if offers("exec:linux") {
       Some(Self::Linux)
+    } else if offers("exec:powershell") {
+      Some(Self::Windows)
     } else {
       None
+    }
+  }
+
+  fn exec(self, command: String) -> ExecParams {
+    ExecParams {
+      shell: self.shell().to_owned(),
+      command,
+      cwd: None,
+      env: Map::new(),
+      distro: None,
+    }
+  }
+
+  fn log_check(self) -> String {
+    match self {
+      Self::Windows => format!(
+        r#"$log = Join-Path $env:LOCALAPPDATA 'jake\update.log'
+if (Test-Path -LiteralPath $log) {{ Get-Content -LiteralPath $log -Tail {CHECK_LINES} }} else {{ 'no update log was written' }}"#
+      ),
+      Self::Linux => format!(
+        r#"log="$HOME/.local/share/jake/update.log"
+if [ -f "$log" ]; then tail -n {CHECK_LINES} "$log"; else echo 'no update log was written'; fi"#
+      ),
     }
   }
 
@@ -301,6 +334,27 @@ mod tests {
     assert!(order.command.contains("want='\\''0.1.0+gabc1234'\\''"));
     assert!(order.command.contains("bash \"$installer\" --update"));
     assert!(order.command.contains("systemctl --user start jake-agent.service"));
+  }
+
+  #[test]
+  fn a_wsl_agent_offering_windows_powershell_is_ordered_as_the_linux_agent_it_is() {
+    let order = build()
+      .order("0.1.0+g0000000", &offers(&["exec:linux", "exec:powershell", "transfer"]))
+      .expect("ordered");
+    assert_eq!(order.shell, "linux");
+    assert!(order.command.starts_with("systemd-run --user --collect --unit jake-update "));
+    assert!(!order.command.contains("JakeUpdate"));
+  }
+
+  #[test]
+  fn the_log_check_reads_the_runner_log_through_the_shell_the_order_went_through() {
+    let wsl = log_check(&offers(&["exec:linux", "exec:powershell"])).expect("checked");
+    assert_eq!(wsl.shell, "linux");
+    assert!(wsl.command.contains("tail -n 3 \"$log\""));
+    let windows = log_check(&offers(&["exec:powershell", "exec:wsl"])).expect("checked");
+    assert_eq!(windows.shell, "powershell");
+    assert!(windows.command.contains("'jake\\update.log'"));
+    assert!(log_check(&offers(&["transfer"])).is_none());
   }
 
   #[test]

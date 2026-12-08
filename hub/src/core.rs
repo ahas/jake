@@ -191,6 +191,22 @@ struct Origin {
   machine: Option<String>,
 }
 
+// An order onto the agent build: when it was sent, the build the agent ran then, and whether the
+// agent's update log was read back once it still ran that build after the check window.
+struct UpdateOrder {
+  at: i64,
+  from: String,
+  checked: bool,
+}
+
+// What the hub does for an agent behind the agent build: order it, or read back why an order it
+// was sent did not move it.
+#[derive(Debug, PartialEq, Eq)]
+enum UpdateStep {
+  Order,
+  Check { ordered_at: i64 },
+}
+
 // One attached agent and everything that lives and dies with its connection.
 struct Agent {
   link: Link,
@@ -257,8 +273,8 @@ struct State {
   // What each agent is to listen on for streams back, by name and port, with the target each joins:
   // asked again on every connection the agent makes.
   listens: HashMap<String, std::collections::BTreeMap<u16, String>>,
-  // When each agent was last ordered onto the release's agent build.
-  updates_ordered: HashMap<String, i64>,
+  // The last order onto the release's agent build each agent was sent.
+  updates_ordered: HashMap<String, UpdateOrder>,
 }
 
 pub struct Hub {
@@ -700,19 +716,43 @@ impl State {
   }
 
   // Order an agent onto the agent build where it runs another, nothing a caller started is running on
-  // it, and it was not ordered within the retry window; the answer is what it ran, and the order.
-  fn offer_update(&mut self, name: &str, build: &AgentBuild, now: i64) -> Option<(String, Events)> {
+  // it, and it was not ordered within the retry window. Within that window, an agent still on the build
+  // it was ordered from once the check window has passed has its update log read back, once. The
+  // answer is the step, what the agent runs, and the command's events.
+  fn offer_update(
+    &mut self,
+    name: &str,
+    build: &AgentBuild,
+    now: i64,
+  ) -> Option<(UpdateStep, String, Events)> {
     let agent = self.agents.get(name)?;
     if !agent.commands.is_empty() || !agent.transfers.is_empty() {
       return None;
     }
-    if self.updates_ordered.get(name).is_some_and(|at| now - at < update::RETRY_AFTER_MS) {
-      return None;
-    }
-    let order = build.order(&agent.agent_version, &agent.capabilities)?;
     let running = agent.agent_version.clone();
-    self.updates_ordered.insert(name.to_owned(), now);
-    Some((running, self.start_exec(name, order)))
+    if let Some(order) = self.updates_ordered.get(name)
+      && now - order.at < update::RETRY_AFTER_MS
+    {
+      if order.checked || now - order.at < update::CHECK_AFTER_MS || running != order.from {
+        return None;
+      }
+      let ordered_at = order.at;
+      let check = update::log_check(&agent.capabilities)?;
+      if let Some(order) = self.updates_ordered.get_mut(name) {
+        order.checked = true;
+      }
+      return Some((UpdateStep::Check { ordered_at }, running, self.start_exec(name, check)));
+    }
+    let order = build.order(&running, &agent.capabilities)?;
+    self.updates_ordered.insert(
+      name.to_owned(),
+      UpdateOrder {
+        at: now,
+        from: running.clone(),
+        checked: false,
+      },
+    );
+    Some((UpdateStep::Order, running, self.start_exec(name, order)))
   }
 
   // The agent a request goes to among those its caller reaches: a named one must be reached and
@@ -1015,11 +1055,24 @@ impl Hub {
     let Some(build) = &self.options.agent_build else {
       return;
     };
-    let Some((running, events)) = state.offer_update(name, build, now_ms()) else {
+    let now = now_ms();
+    let Some((step, running, events)) = state.offer_update(name, build, now) else {
       return;
     };
-    eprintln!("jake hub: agent {name} runs {running}; ordering it onto {}", build.version);
-    tokio::spawn(report_update(name.to_owned(), events));
+    match step {
+      UpdateStep::Order => {
+        eprintln!("jake hub: agent {name} runs {running}; ordering it onto {}", build.version);
+        tokio::spawn(report_update(name.to_owned(), events));
+      }
+      UpdateStep::Check { ordered_at } => {
+        let still = format!(
+          "agent {name} still runs {running} {} minutes after it was ordered onto {}",
+          (now - ordered_at) / 60_000,
+          build.version
+        );
+        tokio::spawn(report_update_check(still, events));
+      }
+    }
   }
 
   /// Ask the agent running a command to stop it; a command id is unique across the hub, and one on
@@ -1483,8 +1536,19 @@ fn port_of_listen(id: &str) -> Option<u16> {
   id.strip_prefix('l').and_then(|port| port.parse().ok())
 }
 
-// Log how an order onto the agent build ended: what its command printed, and its exit.
-async fn report_update(name: String, mut events: Events) {
+// What an update command printed, as one line of the hub's log: its lines trimmed, the empty ones
+// dropped, the rest joined.
+fn one_line(printed: &[u8]) -> String {
+  String::from_utf8_lossy(printed)
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .collect::<Vec<_>>()
+    .join(" / ")
+}
+
+// How an update command ended, and what it printed on one line; none where its events end unended.
+async fn update_outcome(mut events: Events) -> Option<(Event, String)> {
   let mut printed = Vec::new();
   while let Some(event) = events.recv().await {
     match event.kind {
@@ -1501,11 +1565,36 @@ async fn report_update(name: String, mut events: Events) {
       "started" => {}
       _ => {
         printed.truncate(UPDATE_REPORT_BYTES);
-        let printed = String::from_utf8_lossy(&printed);
-        eprintln!("jake hub: agent {name} update order {}: {} {}", event.kind, event.data, printed.trim());
-        return;
+        return Some((event, one_line(&printed)));
       }
     }
+  }
+  None
+}
+
+// Log how an order onto the agent build ended, on one line: its exit, and what its command printed.
+// The order only hands the update to a runner, so a good exit says the runner was started, not that
+// the agent was updated.
+async fn report_update(name: String, events: Events) {
+  if let Some((event, printed)) = update_outcome(events).await {
+    eprintln!("jake hub: agent {name} update order {}: {} {printed}", event.kind, event.data);
+  }
+}
+
+// Log, on one line, why an agent still runs the build it was ordered from: the last lines its
+// update log holds, or why they could not be read.
+async fn report_update_check(still: String, events: Events) {
+  match update_outcome(events).await {
+    Some((event, printed)) if event.kind == "exit" && event.data["code"] == 0 => {
+      eprintln!("jake hub: {still}; its update log ends: {printed}");
+    }
+    Some((event, printed)) => {
+      eprintln!(
+        "jake hub: {still}; its update log could not be read: {} {} {printed}",
+        event.kind, event.data
+      );
+    }
+    None => eprintln!("jake hub: {still}; its update log could not be read: the agent left"),
   }
 }
 
@@ -2067,14 +2156,50 @@ mod tests {
     assert!(hub.lock().offer_update("n2", &build, 0).is_none(), "a caller's command holds it back");
 
     hub.on_message(&link, r#"{"type":"exit","v":1,"id":"c1","code":0,"signal":null,"canceled":false}"#);
-    let (running, _order) = hub.lock().offer_update("n2", &build, 0).expect("ordered once idle");
+    let (step, running, _order) = hub.lock().offer_update("n2", &build, 0).expect("ordered once idle");
+    assert_eq!(step, UpdateStep::Order);
     assert_eq!(running, "0.1.0+gold0000");
     let sent = queued(&mut queue);
     assert_eq!(kinds(&sent).last(), Some(&"exec"));
 
     hub.on_message(&link, r#"{"type":"exit","v":1,"id":"c2","code":0,"signal":null,"canceled":false}"#);
-    assert!(hub.lock().offer_update("n2", &build, update::RETRY_AFTER_MS - 1).is_none());
-    assert!(hub.lock().offer_update("n2", &build, update::RETRY_AFTER_MS).is_some());
+    assert!(hub.lock().offer_update("n2", &build, update::CHECK_AFTER_MS - 1).is_none());
+    let (step, _, _check) = hub.lock().offer_update("n2", &build, update::CHECK_AFTER_MS).expect("checked");
+    assert_eq!(step, UpdateStep::Check { ordered_at: 0 });
+    hub.on_message(&link, r#"{"type":"exit","v":1,"id":"c3","code":0,"signal":null,"canceled":false}"#);
+    assert!(
+      hub.lock().offer_update("n2", &build, update::RETRY_AFTER_MS - 1).is_none(),
+      "checked once"
+    );
+    let (step, _, _order) =
+      hub.lock().offer_update("n2", &build, update::RETRY_AFTER_MS).expect("ordered again");
+    assert_eq!(step, UpdateStep::Order);
+  }
+
+  #[tokio::test]
+  async fn an_agent_that_moved_off_the_build_it_was_ordered_from_is_not_checked() {
+    let hub = hub(CAP);
+    let build = AgentBuild {
+      version: "0.1.0+gnew0000".into(),
+      download_url: "https://example.test/jake".into(),
+    };
+    let (link, _queue) = Link::new(hub.next_socket_id(), hub.socket_backlog_bytes());
+    hub.on_message(
+      &link,
+      r#"{"type":"hello","v":1,"agent":"n2","agentVersion":"0.1.0+gold0000","capabilities":["exec:linux"]}"#,
+    );
+    let (step, _, _order) = hub.lock().offer_update("n2", &build, 0).expect("ordered");
+    assert_eq!(step, UpdateStep::Order);
+    hub.on_message(&link, r#"{"type":"exit","v":1,"id":"c1","code":0,"signal":null,"canceled":false}"#);
+    if let Some(agent) = hub.lock().agents.get_mut("n2") {
+      agent.agent_version = "0.1.0+gnew0000".into();
+    }
+    assert!(hub.lock().offer_update("n2", &build, update::CHECK_AFTER_MS).is_none());
+  }
+
+  #[test]
+  fn update_output_is_logged_on_one_line() {
+    assert_eq!(one_line(b"  first\r\n\n second line \n"), "first / second line");
   }
 
   #[test]
