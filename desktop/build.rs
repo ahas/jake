@@ -26,6 +26,7 @@ fn main() {
       &[
         "status",
         "console",
+        "new_window",
         "retry",
         "sign_in",
         "switch_agent",

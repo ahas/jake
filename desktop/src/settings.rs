@@ -150,8 +150,8 @@ impl Switches {
 }
 
 /// The settings as the console draws them: the switches this platform offers, the update channel, the
-/// server the app connects to, why the file cannot be changed, where it cannot, and who draws the window's
-/// controls.
+/// server the app connects to, why the file cannot be changed, where it cannot, who draws the window's
+/// controls, and whether the app opens another window on the console's call.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsView {
@@ -161,6 +161,9 @@ pub struct SettingsView {
   pub console_url: Option<String>,
   pub unreadable: Option<String>,
   pub window_controls: WindowControls,
+  /// Whether the console may ask the app for another window: the remote controller answers true, the
+  /// all-in-one false, which holds one window.
+  pub new_window: bool,
   /// The version of the app running, as its build names it.
   pub version: String,
 }
@@ -205,8 +208,15 @@ pub struct SwitchView {
 
 impl Switches {
   /// The console's view of these switches, the channel and the server, with the file's reason where it
-  /// cannot be read.
-  pub fn view(&self, channel: Channel, console: Option<&Url>, unreadable: Option<&str>) -> SettingsView {
+  /// cannot be read and whether the app opens another window on the console's call: the two apps share
+  /// this, so each caller names its own.
+  pub fn view(
+    &self,
+    channel: Channel,
+    console: Option<&Url>,
+    unreadable: Option<&str>,
+    new_window: bool,
+  ) -> SettingsView {
     let offered = Switch::ALL.into_iter().filter(|switch| switch.offered());
     SettingsView {
       switches: offered
@@ -219,6 +229,7 @@ impl Switches {
       console_url: console.map(|url| url.as_str().to_owned()),
       unreadable: unreadable.map(str::to_owned),
       window_controls: WindowControls::here(),
+      new_window,
       version: running_version(),
     }
   }
@@ -637,11 +648,12 @@ mod tests {
   }
 
   #[test]
-  fn the_view_holds_the_offered_switches_and_who_draws_the_controls() {
+  fn the_view_holds_the_offered_switches_the_controls_and_the_new_window() {
     let switches = Switches::default().with(Switch::CloseToTray, false);
     let console = console_url("https://console.example/bmo").unwrap();
     let view =
-      serde_json::to_value(switches.view(Channel::Nightly, Some(&console), Some("unreadable"))).unwrap();
+      serde_json::to_value(switches.view(Channel::Nightly, Some(&console), Some("unreadable"), true))
+        .unwrap();
     let offered: Vec<Value> = Switch::ALL
       .into_iter()
       .filter(|switch| switch.offered())
@@ -653,8 +665,10 @@ mod tests {
     assert_eq!(view["consoleUrl"], "https://console.example/bmo/");
     assert_eq!(view["unreadable"], "unreadable");
     assert_eq!(view["version"], env!("CARGO_PKG_VERSION"));
-    let serverless = serde_json::to_value(switches.view(Channel::Stable, None, None)).unwrap();
+    assert_eq!(view["newWindow"], true);
+    let serverless = serde_json::to_value(switches.view(Channel::Stable, None, None, false)).unwrap();
     assert_eq!(serverless["consoleUrl"], Value::Null);
+    assert_eq!(serverless["newWindow"], false);
     let controls = if cfg!(target_os = "macos") { "inset" } else { "console" };
     assert_eq!(view["windowControls"], controls);
   }

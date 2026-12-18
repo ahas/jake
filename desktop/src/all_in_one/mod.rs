@@ -220,7 +220,10 @@ fn settings_view(shared: &Shared) -> SettingsView {
   let file = shared.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
   let settings = file.settings();
   let console = record::read(&shared.record_file).console.and_then(|console| Url::parse(&console).ok());
-  settings.switches.view(*shared.channel.borrow(), console.as_ref(), file.unreadable())
+  // The all-in-one holds one window: the console is offered no new window.
+  settings
+    .switches
+    .view(*shared.channel.borrow(), console.as_ref(), file.unreadable(), false)
 }
 
 /// The testbed's binary: the one the set's deployment linked, else the one the first run built.

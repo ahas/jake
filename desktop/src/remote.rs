@@ -153,6 +153,15 @@ async fn console(app: AppHandle, shared: State<'_, Shared>) -> Result<(), ()> {
   Ok(())
 }
 
+/// Open another window on the console's first page, signed in as the first window is: the bridge's call
+/// behind the console's 새 창 button and shortcut, which says in a message box what it could not open
+/// (docs/desktop.md, 「More than one window」).
+#[tauri::command]
+async fn new_window(app: AppHandle) -> Result<(), ()> {
+  open_new_window(app).await;
+  Ok(())
+}
+
 /// Name the server the app connects to, from the bundled page: true where the app now starts again on
 /// it, false where it is the server the app runs on. A refusal says why in the person's words.
 #[tauri::command]
@@ -271,7 +280,7 @@ fn settings_view(shared: &Shared) -> SettingsView {
   shared
     .switches
     .borrow()
-    .view(*shared.channel.borrow(), console.as_ref(), file.unreadable())
+    .view(*shared.channel.borrow(), console.as_ref(), file.unreadable(), true)
 }
 
 /// Name the server the app connects to: the address is read, asked whether it is a BMO console and
@@ -1054,6 +1063,7 @@ pub fn main() {
     .invoke_handler(tauri::generate_handler![
       status,
       console,
+      new_window,
       retry,
       sign_in,
       switch_agent,

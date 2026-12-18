@@ -8,14 +8,16 @@ pub const CAPABILITY: &str = "console";
 
 /// Everything the console's pages may call (docs/desktop.md, 「The window and what the console may call」):
 /// read the settings, change one, ask the PC's pairing and say who is signed in, read and
-/// install the update its top bar offers, and the window's own commands for the frame the console draws.
-pub const PERMISSIONS: [&str; 12] = [
+/// install the update its top bar offers, open another window, and the window's own commands for the
+/// frame the console draws.
+pub const PERMISSIONS: [&str; 13] = [
   "allow-settings",
   "allow-change-setting",
   "allow-desktop-pairing",
   "allow-desktop-session",
   "allow-update",
   "allow-install-update",
+  "allow-new-window",
   "core:window:allow-minimize",
   "core:window:allow-toggle-maximize",
   "core:window:allow-internal-toggle-maximize",
@@ -134,7 +136,7 @@ mod tests {
   }
 
   #[test]
-  fn the_bridge_grants_the_settings_connecting_the_pc_the_update_and_the_frame_alone() {
+  fn the_bridge_grants_the_settings_connecting_the_pc_the_update_the_new_window_and_the_frame_alone() {
     let own: Vec<&str> = PERMISSIONS.iter().copied().filter(|one| !one.starts_with("core:")).collect();
     assert_eq!(
       own,
@@ -144,7 +146,8 @@ mod tests {
         "allow-desktop-pairing",
         "allow-desktop-session",
         "allow-update",
-        "allow-install-update"
+        "allow-install-update",
+        "allow-new-window"
       ]
     );
     assert!(

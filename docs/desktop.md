@@ -549,6 +549,10 @@ processes and its network stay as they were.
   reason. With no server named the tray shows the first window instead, since the bundled page stands in
   it alone. The window is never made inside the tray's own event handler, which on Windows stops the
   app.
+- **The console opens one too,** through the bridge's `new_window`, which runs the same opening as the
+  tray's item does (「The window and what the console may call」). Whether the app offers another window is
+  `newWindow` in what the bridge answers: true in the remote controller, false in the all-in-one, which
+  holds one window.
 - **A new window is signed in as the first is:** it shares the app's web storage, so the session the
   first window kept reads there, and one builder makes every window, so each carries the same frame,
   dropped files, downloads, navigation and outside links.
@@ -611,8 +615,9 @@ processes and its network stay as they were.
 - **The bridge holds seven of the app's commands and the window's own controls:**
   - `settings` reads the settings: each switch the platform offers with its value, `updateChannel`,
     `stable`, `preview` or `nightly`, `consoleUrl`, the server the settings name (null while they name none), why
-    the file cannot be changed where it cannot, and `windowControls`, `console` where the page draws the
-    window's controls and `inset` where the system's stand inset at the top left.
+    the file cannot be changed where it cannot, `windowControls`, `console` where the page draws the
+    window's controls and `inset` where the system's stand inset at the top left, and `newWindow`, true
+    where the app opens another window on the console's call and false where it holds one window.
   - `change_setting` changes one setting by its key, `setting`: a switch's camelCase key with `on`,
     true or false, `updateChannel` with `value`, `stable`, `preview` or `nightly`, or `consoleUrl` with `value`, the
     address as entered. The app checks it before anything is written: an unknown key and an `on` that
@@ -628,10 +633,13 @@ processes and its network stay as they were.
   - `desktop_session` takes `account`, the id of the account signed in on the window or null where nobody is, and
     answers `{pairing}`: the code the console approves for that account where the app keeps no credential of it,
     else null (「Signing in on the app」).
+  - `new_window` opens another window on the console's first page, signed in as the first window is, and
+    answers nothing of its own: what it could not open it says in a message box, as the tray's 새 창 does
+    (「More than one window」).
   - The window's own commands for its frame: minimise, toggle maximise, close, start dragging, the
     double press's maximise and whether it is maximised. Nothing else of the window, and no other plugin's
     command.
-- **Nothing more is given:** no shell, no file, no process, no opener, no other window, and none of
+- **Nothing more is given:** no shell, no file, no process, no opener, no other window to drive, and none of
   the bundled page's commands (the status, trying the console again, opening the sign-in page, looking again). A newer command the
   console wants is added to the bridge here and in the console's document together.
 - **The console tells the app apart by the bridge alone:** a page that can call `settings` and is
