@@ -2,7 +2,7 @@
 // agent (docs/desktop.md).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
@@ -31,9 +31,9 @@ use crate::updates::{Moment, UpdateView, Updates};
 use crate::vault::Vault;
 use crate::{
   awake, bridge, controller, download, link, navigation, pause, server, session, sign_in, updates, vault,
+  windows,
 };
 
-const MAIN_WINDOW: &str = "main";
 const TRAY: &str = "tray";
 
 /// What the commands, the tray and the quit share.
@@ -65,6 +65,8 @@ struct Shared {
   invitations: watch::Sender<Option<Invited>>,
   /// Whether a link's question to change the server stands, so a second link is not asked over it.
   asking: AtomicBool,
+  /// The number the next additional window's label carries, so no label is ever made twice.
+  next_window: AtomicU32,
   /// The app's config directory, where the settings and the pending invitation are kept.
   config_dir: PathBuf,
 }
@@ -74,13 +76,21 @@ struct MainWindow(AppHandle);
 
 impl controller::Window for MainWindow {
   fn open(&self, url: &Url) {
-    if let Some(window) = self.0.get_webview_window(MAIN_WINDOW) {
+    if let Some(window) = self.0.get_webview_window(windows::FIRST) {
       let _ = window.navigate(url.clone());
     }
   }
 
   fn open_local(&self) {
     self.open(&navigation::local_page());
+    // The bundled page tells of a console that cannot be reached: with the first window hidden and
+    // another standing, bring the first out too, so the telling is never left on a hidden window.
+    let standing = standing(&self.0);
+    let hidden = standing.iter().any(|window| window.label == windows::FIRST && !window.shown);
+    let other_shown = standing.iter().any(|window| window.label != windows::FIRST && window.shown);
+    if hidden && other_shown {
+      show_first(&self.0);
+    }
   }
 
   fn tell(&self, message: String) {
@@ -98,8 +108,8 @@ enum Buttons {
   YesNo,
 }
 
-/// Show a native message box over the main window, made on the main thread as the system's toolkit asks and
-/// waited on apart from it; whether the person answered yes.
+/// Show a native message box over the window the person is most likely meaning, made on the main thread
+/// as the system's toolkit asks and waited on apart from it; whether the person answered yes.
 async fn message_box(app: &AppHandle, message: String, buttons: Buttons) -> bool {
   let (answer, answered) = oneshot::channel();
   let handle = app.clone();
@@ -115,7 +125,9 @@ async fn message_box(app: &AppHandle, message: String, buttons: Buttons) -> bool
         Buttons::Ok => rfd::MessageButtons::Ok,
         Buttons::YesNo => rfd::MessageButtons::YesNo,
       });
-    if let Some(window) = handle.get_webview_window(MAIN_WINDOW) {
+    if let Some(label) = windows::to_front(&standing(&handle))
+      && let Some(window) = handle.get_webview_window(&label)
+    {
       dialog = dialog.set_parent(&window);
     }
     let shown = dialog.show();
@@ -495,8 +507,34 @@ fn align_sign_in(
   switches
 }
 
+/// How each of the app's windows stands.
+fn standing(app: &AppHandle) -> Vec<windows::Standing> {
+  app
+    .webview_windows()
+    .iter()
+    .map(|(label, window)| windows::Standing {
+      label: label.clone(),
+      shown: window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false),
+      focused: window.is_focused().unwrap_or(false),
+    })
+    .collect()
+}
+
+/// Bring the window the person is most likely meaning forward: the focused one, else the shown first
+/// window, else the most recently opened shown additional window, else the first window itself.
 fn reveal(app: &AppHandle) {
-  if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+  if let Some(label) = windows::to_front(&standing(app))
+    && let Some(window) = app.get_webview_window(&label)
+  {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+  }
+}
+
+/// Show the first window wherever another stands forward: the tray's console and server pages run there.
+fn show_first(app: &AppHandle) {
+  if let Some(window) = app.get_webview_window(windows::FIRST) {
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
@@ -549,9 +587,9 @@ fn idle(app: &AppHandle) -> bool {
   let Some(shared) = app.try_state::<Shared>() else {
     return false;
   };
-  let hidden = app
-    .get_webview_window(MAIN_WINDOW)
-    .is_none_or(|window| !window.is_visible().unwrap_or(true));
+  // No window shown at all: a quiet update must not start the app again while an additional window is
+  // in use, the first alone being hidden.
+  let hidden = standing(app).iter().all(|window| !window.shown);
   let joining = matches!(shared.status.borrow().agent, AgentState::Joining);
   hidden && !joining && *shared.carrying.borrow() == 0
 }
@@ -560,7 +598,7 @@ fn idle(app: &AppHandle) -> bool {
 fn on_menu(app: &AppHandle, id: &str) {
   match id {
     "open" => {
-      reveal(app);
+      show_first(app);
       let app = app.clone();
       tauri::async_runtime::spawn(async move {
         let shared = app.state::<Shared>();
@@ -569,8 +607,13 @@ fn on_menu(app: &AppHandle, id: &str) {
         }
       });
     }
+    "new-window" => {
+      // A window is never made inside the tray's event handler: on Windows that stops the app.
+      let app = app.clone();
+      tauri::async_runtime::spawn(open_new_window(app));
+    }
     "server" => {
-      reveal(app);
+      show_first(app);
       controller::Window::open(&MainWindow(app.clone()), &navigation::server_page());
     }
     "autostart" => {
@@ -590,32 +633,44 @@ fn on_menu(app: &AppHandle, id: &str) {
 /// the page drawing the controls, where Tauri offers no overlay title bar; on macOS an overlay title
 /// bar with its title hidden, the system's buttons inset over the page.
 #[cfg(not(target_os = "macos"))]
-fn frameless<'a>(builder: WebviewWindowBuilder<'a, Wry, App>) -> WebviewWindowBuilder<'a, Wry, App> {
+fn frameless<'a, M: Manager<Wry>>(
+  builder: WebviewWindowBuilder<'a, Wry, M>,
+) -> WebviewWindowBuilder<'a, Wry, M> {
   builder.decorations(false)
 }
 
 #[cfg(target_os = "macos")]
-fn frameless<'a>(builder: WebviewWindowBuilder<'a, Wry, App>) -> WebviewWindowBuilder<'a, Wry, App> {
+fn frameless<'a, M: Manager<Wry>>(
+  builder: WebviewWindowBuilder<'a, Wry, M>,
+) -> WebviewWindowBuilder<'a, Wry, M> {
   builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true)
 }
 
-fn main_window(app: &App, console: Option<&Url>, log: &Log, visible: bool) -> tauri::Result<()> {
+/// One of the app's windows, the first or an additional one, on the page at `url`, shown or hidden:
+/// every window is made here, so each carries the same frame, dropped files, downloads, navigation and
+/// outside links. It is called from the `App` as the app sets up and from its `AppHandle` when a window
+/// opens later, off the main thread, where Windows asks for it.
+fn window<M: Manager<Wry>>(
+  manager: &M,
+  label: &str,
+  url: WebviewUrl,
+  visible: bool,
+  console: Option<&Url>,
+  log: &Log,
+) -> tauri::Result<()> {
   let console = console.cloned();
+  let label = label.to_owned();
+  let first = !windows::is_extra(&label);
   let downloading = (console.clone(), log.clone());
-  let (navigating, opening) =
-    ((console.clone(), log.clone()), (console, log.clone(), app.handle().clone()));
-  let window = frameless(WebviewWindowBuilder::new(app, MAIN_WINDOW, WebviewUrl::App("index.html".into())))
+  let navigating = (console.clone(), log.clone());
+  let opening = (console, log.clone(), manager.app_handle().clone(), label.clone());
+  let builder = frameless(WebviewWindowBuilder::new(manager, label.clone(), url))
     .title("BMO")
     .inner_size(1280.0, 860.0)
     .min_inner_size(360.0, 560.0)
     .visible(visible)
     // Files dropped on the window reach the console's own drop events (docs/desktop.md, 「Dropping files」).
     .disable_drag_drop_handler()
-    // A file the console hands over lands in the Downloads folder and is shown there (docs/desktop.md, 「Downloads」).
-    .on_download(move |webview, event| {
-      let (console, log) = &downloading;
-      download::handle(&webview, event, console.as_ref(), log)
-    })
     .on_navigation(move |url| {
       let (console, log) = &navigating;
       match navigation::decide(url, console.as_ref()) {
@@ -628,10 +683,10 @@ fn main_window(app: &App, console: Option<&Url>, log: &Log, visible: bool) -> ta
       }
     })
     .on_new_window(move |url, _| {
-      let (console, log, app) = &opening;
+      let (console, log, app, label) = &opening;
       match navigation::decide(&url, console.as_ref()) {
         Navigation::Stay => {
-          if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+          if let Some(window) = app.get_webview_window(label) {
             let _ = window.navigate(url);
           }
         }
@@ -639,26 +694,73 @@ fn main_window(app: &App, console: Option<&Url>, log: &Log, visible: bool) -> ta
         Navigation::Refuse => {}
       }
       NewWindowResponse::Deny
+    });
+  // A file the console hands over lands in the Downloads folder and is shown there (docs/desktop.md, 「Downloads」).
+  // Linux's windows share one web context and stack a download handler per window, so only the first
+  // answers a download there; elsewhere each window answers its own.
+  let builder = if first || !cfg!(target_os = "linux") {
+    builder.on_download(move |webview, event| {
+      let (console, log) = &downloading;
+      download::handle(&webview, event, console.as_ref(), log)
     })
-    .build()?;
-  // Closing the window hides it, the agent carrying on until the tray's quit, unless the settings say
-  // closing quits.
+  } else {
+    drop(downloading);
+    builder
+  };
+  let window = builder.build()?;
+  // Closing follows what the app holds beside this window: the first hides and an additional one goes,
+  // and only the last shown window's close is the settings' to decide.
   let closing = window.clone();
   window.on_window_event(move |event| {
     if let WindowEvent::CloseRequested { api, .. } = event {
-      api.prevent_close();
       let app = closing.app_handle();
+      let other_shown = standing(app).iter().any(|other| other.shown && other.label != label);
       let to_tray = app
         .try_state::<Shared>()
         .is_none_or(|shared| shared.switches.borrow().on(Switch::CloseToTray));
-      if to_tray {
-        let _ = closing.hide();
-      } else {
-        quit(app);
+      match windows::closing(first, other_shown, to_tray) {
+        windows::Closing::Hide => {
+          api.prevent_close();
+          let _ = closing.hide();
+        }
+        // The window goes on its own, the runtime closing it as the event asks.
+        windows::Closing::Destroy => {}
+        windows::Closing::Quit => {
+          api.prevent_close();
+          quit(app);
+        }
       }
     }
   });
   Ok(())
+}
+
+/// Open another window on the console's first page, signed in as the first window is: the windows share
+/// the app's web storage, so the person can hold another room or screen beside it. The console is asked
+/// whether it answers before the window is made, since a frameless window on a dead address would offer
+/// no way out; a console that does not answer and a window that cannot be made are both said. With no
+/// server named the bundled page stands in the first window alone, so that is shown instead.
+async fn open_new_window(app: AppHandle) {
+  let shared = app.state::<Shared>();
+  let Some(console) = shared.console.clone() else {
+    show_first(&app);
+    return;
+  };
+  let base = console.base().clone();
+  let log = shared.log.clone();
+  if let Err(reason) = console.reachable().await {
+    log.warn("new-window-unreachable", json!({ "reason": reason }));
+    message_box(&app, format!("새 창을 열지 못했습니다.\n{reason}"), Buttons::Ok).await;
+    return;
+  }
+  let label = windows::extra(shared.next_window.fetch_add(1, Ordering::SeqCst));
+  match window(&app, &label, WebviewUrl::External(base.clone()), true, Some(&base), &log) {
+    Ok(()) => log.info("new-window-opened", json!({ "window": label })),
+    Err(error) => {
+      log.warn("new-window-not-opened", json!({ "window": label, "error": error.to_string() }));
+      message_box(&app, format!("새 창을 열지 못했습니다.\n{error}"), Buttons::Ok).await;
+    }
+  }
 }
 
 /// The tray icon and its menu, opening with the quiet line of the version the app updated itself to where it did;
@@ -668,6 +770,7 @@ fn tray(app: &App, starting: bool, updated: Option<&str>) -> tauri::Result<Check
     .map(|version| MenuItem::with_id(app, "updated", updates::updated_line(version), false, None::<&str>))
     .transpose()?;
   let open = MenuItem::with_id(app, "open", "콘솔 열기", true, None::<&str>)?;
+  let new_window = MenuItem::with_id(app, "new-window", "새 창", true, None::<&str>)?;
   let server = MenuItem::with_id(app, "server", "서버 변경", true, None::<&str>)?;
   let autostart =
     CheckMenuItem::with_id(app, "autostart", "로그인할 때 시작", true, starting, None::<&str>)?;
@@ -678,7 +781,7 @@ fn tray(app: &App, starting: bool, updated: Option<&str>) -> tauri::Result<Check
   if let Some(updated) = &updated {
     items.extend([updated as &dyn IsMenuItem<Wry>, &after_update]);
   }
-  items.extend([&open as &dyn IsMenuItem<Wry>, &server, &first, &autostart, &second, &quit]);
+  items.extend([&open as &dyn IsMenuItem<Wry>, &new_window, &server, &first, &autostart, &second, &quit]);
   let menu = Menu::with_items(app, &items)?;
   let icon = app
     .default_window_icon()
@@ -748,10 +851,11 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   let visible = console.is_none()
     || started.shown
     || (!started.hidden && sign_in::opens_window(std::env::args(), &switches));
-  main_window(app, base.as_ref(), &log, visible)?;
-  // The console's pages get the bridge alone, scoped to the address the app opens, and no page any
-  // while it names none (docs/desktop.md, 「The window and what the console may call」).
-  if let Some(capability) = bridge::for_server(base.as_ref(), MAIN_WINDOW) {
+  window(app, windows::FIRST, WebviewUrl::App("index.html".into()), visible, base.as_ref(), &log)?;
+  // The console's pages get the bridge alone, scoped to the address the app opens and to every window
+  // the app may open, and no page at all while it names none (docs/desktop.md, 「The window and what
+  // the console may call」).
+  if let Some(capability) = bridge::for_server(base.as_ref(), &[windows::FIRST, windows::EXTRA_PATTERN]) {
     app.add_capability(capability)?;
   }
   let autostart = tray(app, switches.on(Switch::StartAtSignIn), started.updated.as_deref())?;
@@ -895,6 +999,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
     updates,
     invitations,
     asking: AtomicBool::new(false),
+    next_window: AtomicU32::new(1),
     config_dir,
   });
   links(app, started.restarted());

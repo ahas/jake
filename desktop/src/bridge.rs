@@ -24,19 +24,22 @@ pub const PERMISSIONS: [&str; 12] = [
   "core:window:allow-is-maximized",
 ];
 
-/// The capability for the console at `console`, in the window named `window`: remote pages of the
+/// The capability for the console at `console`, in the windows named by `windows`: remote pages of the
 /// console's origin alone, and no page of the app's own origin.
-pub fn capability(console: &Url, window: &str) -> CapabilityBuilder {
+pub fn capability(console: &Url, windows: &[&str]) -> CapabilityBuilder {
   PERMISSIONS.into_iter().fold(
-    CapabilityBuilder::new(CAPABILITY).remote(scope(console)).local(false).window(window),
+    CapabilityBuilder::new(CAPABILITY)
+      .remote(scope(console))
+      .local(false)
+      .windows(windows.iter().copied()),
     CapabilityBuilder::permission,
   )
 }
 
 /// The capability for the server the settings name, none while they name none: with no server, no
 /// remote page is given anything.
-pub fn for_server(console: Option<&Url>, window: &str) -> Option<CapabilityBuilder> {
-  console.map(|console| capability(console, window))
+pub fn for_server(console: Option<&Url>, windows: &[&str]) -> Option<CapabilityBuilder> {
+  console.map(|console| capability(console, windows))
 }
 
 /// The address pattern of the console's pages: its scheme, host and port, every path of them. The
@@ -52,7 +55,9 @@ pub fn scope(console: &Url) -> String {
 mod tests {
   use super::*;
 
+  use tauri::ipc::RuntimeCapability;
   use tauri::utils::acl::RemoteUrlPattern;
+  use tauri::utils::acl::capability::CapabilityFile;
 
   use crate::settings::console_url;
 
@@ -114,8 +119,18 @@ mod tests {
     assert!(matches(&pattern, "https://bmo.example:8443/console/rooms/7"));
     assert!(!matches(&pattern, "https://elsewhere.example/console/"));
     assert!(!matches(&pattern, "https://bmo.example/console/"));
-    assert!(for_server(Some(&named), "main").is_some());
-    assert!(for_server(None, "main").is_none());
+    assert!(for_server(Some(&named), &["main", "window-*"]).is_some());
+    assert!(for_server(None, &["main", "window-*"]).is_none());
+  }
+
+  #[test]
+  fn the_bridge_stands_for_the_first_and_the_additional_windows_alike() {
+    let named = console_url("https://console.example/").unwrap();
+    let CapabilityFile::Capability(capability) = capability(&named, &["main", "window-*"]).build() else {
+      panic!("the builder makes a single capability");
+    };
+
+    assert_eq!(capability.windows, ["main", "window-*"]);
   }
 
   #[test]

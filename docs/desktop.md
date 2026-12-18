@@ -19,13 +19,17 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
   as long as the app is open, with the same shells, transfers and streams an installed agent offers.
 - **A window with no frame of its own.** The window carries no native title bar and no menu bar; the
   console draws the window's top bar and its controls itself (「The window's frame」).
-- **A tray icon.** The tray opens the console again, changes the server, shows the agent's state in its
-  tooltip, turns starting at sign-in on and off, and quits. Quitting stops the agent. Once the app has updated
+- **A tray icon.** The tray opens the console again, opens another window, changes the server, shows the
+  agent's state in its tooltip, turns starting at sign-in on and off, and quits. Quitting stops the
+  agent. Once the app has updated
   itself the tray's menu opens with a quiet line naming the version it now runs (「Updating quietly」).
 - **Settings of its own,** set in the console's own settings while the console runs in the app:
   whether control is kept while the PC is locked, what closing the window does, starting at sign-in,
   starting in the tray, keeping the PC awake, which channel its updates come from, and the server it
   connects to (「Settings」).
+- **More windows beside the first.** The tray opens another window on the console's first page, signed
+  in as the first window is, so another room or screen stands beside it; only the last shown window's
+  close follows `closeToTray` (「More than one window」).
 - **One copy at a time.** A second launch brings the running copy's window forward and exits, since two
   copies would hold one name twice.
 
@@ -361,9 +365,10 @@ The app's settings are kept in its `settings.json`.
 
 ### Closing the window
 
-- **On, closing the window hides it** and the agent carries on until the tray's quit.
-- **Off, closing the window quits the app** as the tray's quit does: the built-in agent stops first, then
-  the app exits.
+- **On, closing the last shown window hides it** and the agent carries on until the tray's quit; an
+  additional window is destroyed whenever another window still stands shown (「More than one window」).
+- **Off, closing the last shown window quits the app** as the tray's quit does: the built-in agent stops
+  first, then the app exits.
 
 ### Starting at sign-in
 
@@ -527,8 +532,41 @@ processes and its network stay as they were.
 - **The local page draws the same bar** for itself, 「BMO」 at its left, the update the app keeps and the controls at
   its right, the controls where the app says the page draws them, since it fills the same frameless window; the
   remote controller's and the all-in-one's pages share the update's script, `ui/update.js`.
-- **Closing from the drawn close is the window's close,** so it hides the window or quits as
-  `closeToTray` says (「Closing the window」).
+- **Closing from the drawn close is the window's close,** so it hides the window, destroys an additional
+  one, or quits as `closeToTray` says for the last shown window (「Closing the window」, 「More than one
+  window」).
+
+## More than one window
+
+- **The first window stands, additional ones come and go.** The first window, `main`, is the
+  controller's: the agent's course, the bundled page and the sign-in run in it, and it is never
+  destroyed, only hidden. Additional windows, `window-1`, `window-2`…, open on the console's first page
+  and are destroyed when closed; their labels are numbered in the order they were opened and no label
+  is ever made twice.
+- **The tray's 새 창 opens one.** The console is asked whether it answers before the window is made,
+  since a frameless window on a dead address would offer no way out; a console that does not answer and
+  a window that cannot be made are each said in a message box, 「새 창을 열지 못했습니다.」, with the
+  reason. With no server named the tray shows the first window instead, since the bundled page stands in
+  it alone. The window is never made inside the tray's own event handler, which on Windows stops the
+  app.
+- **A new window is signed in as the first is:** it shares the app's web storage, so the session the
+  first window kept reads there, and one builder makes every window, so each carries the same frame,
+  dropped files, downloads, navigation and outside links.
+- **Closing follows the last shown window.** An additional window is destroyed while any other window
+  stands shown, and the first is hidden; when the closing window is the last shown one, `closeToTray`
+  decides, on hiding the first and letting an additional one go with the hidden first keeping the app
+  alive, and off quitting the app as the tray's quit does (「Closing the window」).
+- **Bringing the app forward shows the window the person means:** the focused one, else the shown first
+  window, else the most recently opened shown additional window, else the first window itself. The
+  tray's 콘솔 열기 and 서버 변경 run on the first window and show it wherever another stands forward; the
+  bundled page's notice of a console that cannot be reached brings the hidden first window out beside a
+  shown additional one, so the notice is never left unseen.
+- **On Linux the download hook stands on the first window alone,** since its webview shares one web
+  context across the windows and a hook held per window would answer one download once per window
+  (「Downloads」).
+- **The bridge is granted to `main` and `window-*` together** as the app starts, so an additional
+  window's console pages call the same commands the first window's do (「The window and what the console
+  may call」).
 
 ## Dropping files
 
@@ -544,6 +582,9 @@ processes and its network stay as they were.
   as the window's navigation keeps to them, goes to the path the webview suggests, or the Downloads folder
   under the suggested name, and once it lands its folder opens with the file selected. A download from
   anywhere else is refused.
+- **The remote controller holds the hook on its first window alone on Linux,** where the app's windows
+  share one web context and a hook held per window would answer one download once per window; the one
+  hook answers every window's download there (「More than one window」).
 - **A download that fails is said** in a native message box, 「파일을 내려받지 못했습니다.」.
 - **Each step is written to the app's log** in its local data folder: started, finished with the path,
   failed, refused, and a folder that could not be opened. The remote controller's log is `agent.log`, the
@@ -551,7 +592,7 @@ processes and its network stay as they were.
 
 ## The window and what the console may call
 
-- **Navigation stays under the console's address.** The main window goes only to pages of the
+- **Navigation stays under the console's address.** Every window of the app goes only to pages of the
   console's origin whose path lies under `consoleUrl`'s, and to the app's own bundled page; a link to
   anywhere else, another path of the console's own host among them, opens in the person's default
   browser. With no server named, the bundled page is the one page the window holds. Another site served beside the console on its host therefore never stands in the window,
@@ -560,9 +601,9 @@ processes and its network stay as they were.
   reached, shows the agent's state, and offers to try the console again, open the console's sign-in page
   for the same account or another one, or look again for an installed agent.
 - **The console's pages get a narrow bridge, and nothing else.** The bridge is one capability the app
-  adds as it starts, scoped to the main window and to remote pages of the configured `consoleUrl`'s
-  origin, its scheme, host and port, so another site, another scheme or port and a page in another
-  window are given nothing. The webview names the page asking to the app by its origin alone, so the
+  adds as it starts, scoped to the app's windows, `main` and `window-*`, and to remote pages of the
+  configured `consoleUrl`'s origin, its scheme, host and port, so another site, another scheme or port
+  and a page in another window are given nothing. The webview names the page asking to the app by its origin alone, so the
   scope cannot be narrower than the origin; the window's navigation keeps it to the console's own
   path. The scope follows the server the settings name, as the app read them at start: the capability
   is built from that address then, a change of server starts the app again so the new scope stands

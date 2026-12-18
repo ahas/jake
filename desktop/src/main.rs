@@ -50,6 +50,8 @@ mod status;
 mod supervisor;
 #[cfg(not(feature = "all-in-one"))]
 mod vault;
+#[cfg(not(feature = "all-in-one"))]
+mod windows;
 
 fn main() {
   #[cfg(not(feature = "all-in-one"))]
