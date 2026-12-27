@@ -188,7 +188,14 @@ try {{
   let system = std::env::var_os("SystemRoot").ok_or("the system's folder is not named")?;
   let powershell = Path::new(&system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
   let ran = Command::new(powershell)
-    .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded])
+    .args([
+      "-NoProfile",
+      "-NonInteractive",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-EncodedCommand",
+      &encoded,
+    ])
     .stdin(Stdio::null())
     .stderr(Stdio::null())
     .creation_flags(CREATE_NO_WINDOW)

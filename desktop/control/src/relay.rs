@@ -12,7 +12,7 @@ use tokio::io::{
 };
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 use crate::platform::Refusal;
 use crate::wire::{Answer, Code};
@@ -23,6 +23,8 @@ const CALLER_MOST: Duration = Duration::from_secs(60);
 const CLOSE_MOST: Duration = Duration::from_secs(5);
 const REQUEST_MOST: u64 = 1024 * 1024;
 const TOKEN_MOST: u64 = 256;
+/// How long a leaving engine is given to stop listening before the pipe is opened again.
+const LEAVE_MOST: Duration = Duration::from_millis(500);
 
 /// One sign-in to the PC, as far as it decides whether an engine may be started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +152,7 @@ async fn deliver<H: Host>(
       return Some(answer);
     }
     resent = true;
+    sleep(LEAVE_MOST).await;
   }
 }
 
