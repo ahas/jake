@@ -58,6 +58,7 @@ pub trait Desktop {
   /// The open window or tab that already serves `target`, the one `last` used first; nothing is changed.
   fn find(
     &self,
+    controller: &str,
     target: &Target,
     last: Option<&Opened>,
   ) -> impl Future<Output = Result<Option<Opened>, Refusal>> + Send;
@@ -65,16 +66,22 @@ pub trait Desktop {
   /// Bring `target` up in `found`, or in a new window where nothing was found.
   fn open(
     &self,
+    controller: &str,
     target: &Target,
     found: Option<&Opened>,
   ) -> impl Future<Output = Result<Opened, Refusal>> + Send;
 
-  fn controls(&self, window: &str) -> impl Future<Output = Result<Vec<Element>, Refusal>> + Send;
+  /// The window's controls, read for `controller`: a control's id names it to that controller alone.
+  fn controls(
+    &self,
+    controller: &str,
+    window: &str,
+  ) -> impl Future<Output = Result<Vec<Element>, Refusal>> + Send;
 }
 
 pub trait Screen {
-  /// Resolves once the window's picture has changed and settled.
-  fn settled(&self, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+  /// Resolves once the window's picture differs from what `controller` last saw and has settled.
+  fn settled(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
 
   /// What `controller` has not seen of the window, the whole of it too where `whole` asks.
   fn pictures(
@@ -110,6 +117,7 @@ pub trait Cursors {
   /// Show the controller's cursor and name, which may already stand.
   fn appear(&self, controller: &Controller);
 
+  /// The controller detached: its cursor goes, and whatever the platform keeps for it.
   fn leave(&self, controller: &str);
 
   /// Show that the real mouse and keyboard are borrowed; answers once the notice is on the screen.
@@ -133,9 +141,15 @@ pub trait Platform: Desktop + Screen + Hands + Cursors + Person + Send + Sync + 
 impl<P: Desktop + Screen + Hands + Cursors + Person + Send + Sync + 'static> Platform for P {}
 
 /// The platform of the system this build runs on.
+#[cfg(windows)]
+pub type Native = crate::windows::Windows;
+#[cfg(not(windows))]
 pub type Native = Unsupported;
 
 pub fn native() -> Native {
+  #[cfg(windows)]
+  return crate::windows::Windows::default();
+  #[cfg(not(windows))]
   Unsupported
 }
 
@@ -151,21 +165,21 @@ impl Desktop for Unsupported {
     Err(unsupported())
   }
 
-  async fn find(&self, _: &Target, _: Option<&Opened>) -> Result<Option<Opened>, Refusal> {
+  async fn find(&self, _: &str, _: &Target, _: Option<&Opened>) -> Result<Option<Opened>, Refusal> {
     Err(unsupported())
   }
 
-  async fn open(&self, _: &Target, _: Option<&Opened>) -> Result<Opened, Refusal> {
+  async fn open(&self, _: &str, _: &Target, _: Option<&Opened>) -> Result<Opened, Refusal> {
     Err(unsupported())
   }
 
-  async fn controls(&self, _: &str) -> Result<Vec<Element>, Refusal> {
+  async fn controls(&self, _: &str, _: &str) -> Result<Vec<Element>, Refusal> {
     Err(unsupported())
   }
 }
 
 impl Screen for Unsupported {
-  async fn settled(&self, _: &str) -> Result<(), Refusal> {
+  async fn settled(&self, _: &str, _: &str) -> Result<(), Refusal> {
     Err(unsupported())
   }
 

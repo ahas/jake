@@ -14,7 +14,7 @@ use tokio::time::{sleep, timeout};
 use crate::cuts::Cuts;
 use crate::platform::{Opened, Platform, Refusal, Unperformed};
 use crate::registry::{PRESENCE, Registry};
-use crate::wire::{Action, Answer, Code, Controller, Input, Request};
+use crate::wire::{Action, Answer, Code, Controller, Input, Opening, Request};
 
 /// The port the app serves through its agent.
 pub const PORT: u16 = 7575;
@@ -179,10 +179,12 @@ impl<P: Platform> Control<P> {
   }
 
   async fn run(&self, request: &Request, did: &AtomicUsize) -> Answer {
-    let done = self.act_all(request, did).await;
+    let mut opened = None;
+    let done = self.act_all(request, did, &mut opened).await;
     let mut answer = Answer {
       ok: true,
       did: did.load(Ordering::Relaxed),
+      opened,
       ..Answer::default()
     };
     // What refused an action is told before what refused the look after it.
@@ -195,16 +197,21 @@ impl<P: Platform> Control<P> {
     answer
   }
 
-  async fn act_all(&self, request: &Request, did: &AtomicUsize) -> Result<(), Refusal> {
+  async fn act_all(
+    &self,
+    request: &Request,
+    did: &AtomicUsize,
+    opened: &mut Option<Opening>,
+  ) -> Result<(), Refusal> {
     for action in &request.actions {
       self.check(&request.controller.key)?;
-      self.act(request, action).await?;
+      *opened = self.act(request, action).await?.or(*opened);
       did.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
   }
 
-  async fn act(&self, request: &Request, action: &Action) -> Result<(), Refusal> {
+  async fn act(&self, request: &Request, action: &Action) -> Result<Option<Opening>, Refusal> {
     let controller = &request.controller;
     let key = controller.key.as_str();
     let wait = Duration::from_millis(request.wait_ms);
@@ -217,7 +224,7 @@ impl<P: Platform> Control<P> {
       Action::Wait => {
         let window = self.chosen(key)?.window;
         // A screen that stays as it was is waited for no longer than asked, and is no failure.
-        if let Ok(settled) = timeout(wait, self.platform.settled(&window)).await {
+        if let Ok(settled) = timeout(wait, self.platform.settled(key, &window)).await {
           settled?;
         }
       }
@@ -237,13 +244,14 @@ impl<P: Platform> Control<P> {
       }
       Action::Open(target) => {
         let last = self.registry.remembered(key);
-        let found = self.platform.find(target, last.as_ref()).await?;
+        let found = self.platform.find(key, target, last.as_ref()).await?;
         if let Some(found) = &found {
           self.take(controller, &found.window, wait).await?;
         }
-        let opened = self.platform.open(target, found.as_ref()).await?;
+        let opened = self.platform.open(key, target, found.as_ref()).await?;
         self.take(controller, &opened.window, wait).await?;
         self.registry.remember(key, opened);
+        return Ok(Some(if found.is_some() { Opening::Reused } else { Opening::New }));
       }
       Action::Input(input) => {
         let window = self.chosen(key)?.window;
@@ -251,7 +259,7 @@ impl<P: Platform> Control<P> {
         self.input(controller, &window, input).await?;
       }
     }
-    Ok(())
+    Ok(None)
   }
 
   fn chosen(&self, key: &str) -> Result<Opened, Refusal> {
@@ -321,7 +329,7 @@ impl<P: Platform> Control<P> {
     if answer.window.is_none() {
       return Ok(());
     }
-    answer.controls = self.platform.controls(&chosen.window).await?;
+    answer.controls = self.platform.controls(key, &chosen.window).await?;
     let whole = request.whole_if_no_controls && answer.controls.is_empty();
     let pictures = self.platform.pictures(key, &chosen.window, whole).await?;
     answer.whole = pictures.whole;

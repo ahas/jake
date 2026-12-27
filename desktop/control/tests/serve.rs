@@ -64,24 +64,24 @@ impl Desktop for Pc {
     )
   }
 
-  async fn find(&self, _: &Target, last: Option<&Opened>) -> Result<Option<Opened>, Refusal> {
+  async fn find(&self, _: &str, _: &Target, last: Option<&Opened>) -> Result<Option<Opened>, Refusal> {
     Ok(last.cloned())
   }
 
-  async fn open(&self, _: &Target, found: Option<&Opened>) -> Result<Opened, Refusal> {
+  async fn open(&self, _: &str, _: &Target, found: Option<&Opened>) -> Result<Opened, Refusal> {
     Ok(found.cloned().unwrap_or(Opened {
       window: "one".into(),
       tab: None,
     }))
   }
 
-  async fn controls(&self, _: &str) -> Result<Vec<Element>, Refusal> {
+  async fn controls(&self, _: &str, _: &str) -> Result<Vec<Element>, Refusal> {
     Ok(Vec::new())
   }
 }
 
 impl Screen for Pc {
-  async fn settled(&self, _: &str) -> Result<(), Refusal> {
+  async fn settled(&self, _: &str, _: &str) -> Result<(), Refusal> {
     Ok(())
   }
 
@@ -309,4 +309,12 @@ async fn a_request_with_one_action_that_does_not_read_does_nothing() {
   let refused = app.ask("a", actions).await;
   assert_eq!((refused["ok"].clone(), refused["did"].clone()), (json!(false), json!(0)), "{refused}");
   assert!(app.pc.did().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_says_whether_open_started_a_window_or_went_on_in_one() {
+  let app = app_on(kept("opened"));
+  let open = json!([{ "kind": "open", "program": "editor" }]);
+  assert_eq!(app.ask("a", open.clone()).await["opened"], "new");
+  assert_eq!(app.ask("a", open).await["opened"], "reused");
 }

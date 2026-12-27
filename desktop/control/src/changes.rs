@@ -1,0 +1,308 @@
+// One window's picture as its stream delivers it, shared by every controller, and what each has not seen of it.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use image::codecs::jpeg::JpegEncoder;
+use image::{RgbImage, imageops};
+use tokio::sync::watch;
+use tokio::time::{Instant, sleep_until, timeout};
+
+use crate::platform::{Pictures, Refusal};
+use crate::wire::{Change, Code, Rect};
+
+/// How long a picture stays the same before it counts as settled.
+const QUIET: Duration = Duration::from_millis(400);
+/// The longest a picture that keeps changing, a video's, is waited for.
+const SETTLE_MOST: Duration = Duration::from_secs(2);
+/// How long a new stream is given to deliver its first picture.
+const FIRST_MOST: Duration = Duration::from_secs(5);
+/// The side of the squares two pictures are compared in.
+const TILE: u32 = 32;
+/// Room kept around a changed place, so what changed is read with its surroundings.
+const PAD: u32 = 8;
+/// The most places one answer cuts out; more are joined into one.
+const PLACES_MOST: usize = 6;
+/// The share of the picture, in percent, past which the whole is sent in place of its places.
+const WHOLE_PERCENT: u64 = 60;
+/// The largest picture as base64 that `bmo/pc` hands on.
+const PICTURE_MOST: usize = 5 * 1024 * 1024;
+
+#[derive(Default)]
+struct Latest {
+  picture: Option<Arc<RgbImage>>,
+  changed: Option<Instant>,
+  closed: bool,
+}
+
+#[derive(Default)]
+pub struct Feed {
+  latest: watch::Sender<Latest>,
+  // What each controller was last handed.
+  seen: Mutex<HashMap<String, Arc<RgbImage>>>,
+}
+
+impl Feed {
+  /// A picture from the window's stream; one that is the same as the last is no change.
+  pub fn push(&self, picture: RgbImage) {
+    self.latest.send_if_modified(|latest| {
+      if latest.picture.as_deref() == Some(&picture) {
+        return false;
+      }
+      latest.picture = Some(Arc::new(picture));
+      latest.changed = Some(Instant::now());
+      true
+    });
+  }
+
+  /// The stream ended: the window is gone.
+  pub fn close(&self) {
+    self.latest.send_modify(|latest| latest.closed = true);
+  }
+
+  pub fn closed(&self) -> bool {
+    self.latest.borrow().closed
+  }
+
+  fn seen(&self) -> MutexGuard<'_, HashMap<String, Arc<RgbImage>>> {
+    self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  /// Drop what the controller last saw, so its next look takes the whole window; whether nobody has one left.
+  pub fn forget(&self, controller: &str) -> bool {
+    let mut seen = self.seen();
+    seen.remove(controller);
+    seen.is_empty()
+  }
+
+  /// Resolves once the picture differs from what the controller last saw and has settled. A change that came
+  /// before the call counts.
+  pub async fn settled(&self, controller: &str) -> Result<(), Refusal> {
+    let seen = self.seen().get(controller).cloned();
+    let before = seen.or_else(|| self.latest.borrow().picture.clone());
+    let mut latest = self.latest.subscribe();
+    let differs = |latest: &Latest| latest.closed || latest.picture != before;
+    if latest.wait_for(differs).await.is_err() {
+      return Err(gone());
+    }
+    self.quiet().await;
+    if self.closed() { Err(gone()) } else { Ok(()) }
+  }
+
+  // Waits out the changes under way, no longer than a picture that never settles is given.
+  async fn quiet(&self) {
+    let cap = Instant::now() + SETTLE_MOST;
+    loop {
+      let Some(changed) = self.latest.borrow().changed else {
+        return;
+      };
+      let until = (changed + QUIET).min(cap);
+      if Instant::now() >= until {
+        return;
+      }
+      sleep_until(until).await;
+    }
+  }
+
+  /// What the controller has not seen of the window, the whole of it too where `whole` asks.
+  pub async fn pictures(&self, controller: &str, whole: bool) -> Result<Pictures, Refusal> {
+    let mut latest = self.latest.subscribe();
+    let first = latest.wait_for(|latest| latest.closed || latest.picture.is_some());
+    if !matches!(timeout(FIRST_MOST, first).await, Ok(Ok(_))) {
+      return Err(Refusal::plain("The window delivered no picture."));
+    }
+    self.quiet().await;
+    let (after, closed) = {
+      let latest = self.latest.borrow();
+      (latest.picture.clone(), latest.closed)
+    };
+    let Some(after) = after.filter(|_| !closed) else {
+      return Err(gone());
+    };
+    let before = self.seen().insert(controller.to_owned(), Arc::clone(&after));
+    tokio::task::spawn_blocking(move || compare(before.as_deref(), &after, whole))
+      .await
+      .map_err(|error| Refusal::plain(format!("The pictures could not be made: {error}.")))?
+  }
+}
+
+fn gone() -> Refusal {
+  Refusal::coded(Code::Stale, "The window closed.")
+}
+
+fn compare(before: Option<&RgbImage>, after: &RgbImage, whole: bool) -> Result<Pictures, Refusal> {
+  let places = before
+    .filter(|before| before.dimensions() == after.dimensions())
+    .map(|before| (before, changed_places(before, after)))
+    .filter(|(_, places)| {
+      let area: u64 = places.iter().map(|[_, _, width, height]| *width as u64 * *height as u64).sum();
+      area * 100 <= u64::from(after.width()) * u64::from(after.height()) * WHOLE_PERCENT
+    });
+  let Some((before, places)) = places else {
+    return Ok(Pictures {
+      whole: Some(jpeg(after)?),
+      changes: Vec::new(),
+    });
+  };
+  let changes = places
+    .into_iter()
+    .map(|rect| {
+      Ok(Change {
+        rect,
+        before: jpeg(&cut(before, rect))?,
+        after: jpeg(&cut(after, rect))?,
+      })
+    })
+    .collect::<Result<_, Refusal>>()?;
+  Ok(Pictures {
+    whole: whole.then(|| jpeg(after)).transpose()?,
+    changes,
+  })
+}
+
+fn cut(picture: &RgbImage, [x, y, width, height]: Rect) -> RgbImage {
+  imageops::crop_imm(picture, x as u32, y as u32, width as u32, height as u32).to_image()
+}
+
+// Never made smaller, since places are named in the picture's pixels: the quality gives way instead.
+fn jpeg(picture: &RgbImage) -> Result<String, Refusal> {
+  for quality in [85, 65, 45, 25] {
+    let mut bytes = Vec::new();
+    JpegEncoder::new_with_quality(&mut bytes, quality)
+      .encode_image(picture)
+      .map_err(|error| Refusal::plain(format!("A picture could not be encoded: {error}.")))?;
+    let encoded = STANDARD.encode(bytes);
+    if encoded.len() <= PICTURE_MOST {
+      return Ok(encoded);
+    }
+  }
+  Err(Refusal::plain("The window's picture is too large to send."))
+}
+
+// The rectangles around the squares that differ, neighbouring squares joined.
+fn changed_places(before: &RgbImage, after: &RgbImage) -> Vec<Rect> {
+  let (width, height) = after.dimensions();
+  let (columns, rows) = (width.div_ceil(TILE), height.div_ceil(TILE));
+  let row = width as usize * 3;
+  let differs = |column: u32, line: u32| {
+    let (from, to) = (column * TILE, ((column + 1) * TILE).min(width));
+    (line * TILE..((line + 1) * TILE).min(height)).any(|y| {
+      let start = y as usize * row;
+      let span = start + from as usize * 3..start + to as usize * 3;
+      before.as_raw()[span.clone()] != after.as_raw()[span]
+    })
+  };
+  let mut places: Vec<[u32; 4]> = Vec::new();
+  for line in 0..rows {
+    for column in 0..columns {
+      if differs(column, line) {
+        join(&mut places, [column, line, column + 1, line + 1]);
+      }
+    }
+  }
+  if places.len() > PLACES_MOST {
+    places = places.into_iter().reduce(union).into_iter().collect();
+  }
+  places
+    .into_iter()
+    .map(|[left, top, right, bottom]| {
+      let (x, y) = ((left * TILE).saturating_sub(PAD), (top * TILE).saturating_sub(PAD));
+      let (end_x, end_y) = ((right * TILE + PAD).min(width), (bottom * TILE + PAD).min(height));
+      [x as i32, y as i32, (end_x - x) as i32, (end_y - y) as i32]
+    })
+    .collect()
+}
+
+// Places are spans of squares, left, top, right and bottom; those that touch become one.
+fn join(places: &mut Vec<[u32; 4]>, mut place: [u32; 4]) {
+  let touches = |a: &[u32; 4], b: &[u32; 4]| a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+  while let Some(at) = places.iter().position(|other| touches(other, &place)) {
+    place = union(place, places.swap_remove(at));
+  }
+  places.push(place);
+}
+
+fn union(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+  [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use image::Rgb;
+
+  fn blank() -> RgbImage {
+    RgbImage::new(640, 480)
+  }
+
+  fn painted(x: u32, y: u32, width: u32, height: u32) -> RgbImage {
+    let mut picture = blank();
+    for (at_x, at_y) in (x..x + width).flat_map(|x| (y..y + height).map(move |y| (x, y))) {
+      picture.put_pixel(at_x, at_y, Rgb([255, 0, 0]));
+    }
+    picture
+  }
+
+  fn size_of(encoded: &str) -> (u32, u32) {
+    let picture = image::load_from_memory(&STANDARD.decode(encoded).unwrap()).unwrap();
+    (picture.width(), picture.height())
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_look_takes_the_whole_first_then_only_what_changed_and_the_whole_on_a_full_change() {
+    let feed = Feed::default();
+    feed.push(blank());
+    let first = feed.pictures("a", false).await.unwrap();
+    assert_eq!(first.whole.as_deref().map(size_of), Some((640, 480)));
+
+    feed.push(painted(100, 100, 10, 10));
+    let second = feed.pictures("a", false).await.unwrap();
+    assert!(second.whole.is_none());
+    let [change] = second.changes.as_slice() else {
+      panic!("{}", second.changes.len());
+    };
+    assert_eq!(change.rect, [88, 88, 48, 48]);
+    assert_eq!(size_of(&change.before), (48, 48));
+    // Each controller has its own baseline.
+    assert!(feed.pictures("b", false).await.unwrap().whole.is_some());
+
+    feed.push(painted(0, 0, 640, 400));
+    let third = feed.pictures("a", false).await.unwrap();
+    assert!(third.whole.is_some() && third.changes.is_empty());
+
+    assert!(!feed.forget("a"));
+    assert!(feed.pictures("a", false).await.unwrap().whole.is_some());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_look_waits_for_the_picture_to_settle_and_a_video_only_so_long() {
+    let feed = Arc::new(Feed::default());
+    feed.push(blank());
+    feed.pictures("a", false).await.unwrap();
+
+    // A change that came before the wait counts, once the picture has been still.
+    let pushed = Instant::now();
+    feed.push(painted(0, 0, 10, 10));
+    feed.settled("a").await.unwrap();
+    assert_eq!(Instant::now() - pushed, QUIET);
+
+    let video = Arc::clone(&feed);
+    let playing = tokio::spawn(async move {
+      for frame in 1.. {
+        video.push(painted(frame % 600, 0, 10, 10));
+        tokio::time::sleep(QUIET / 4).await;
+      }
+    });
+    tokio::task::yield_now().await;
+    let asked = Instant::now();
+    feed.pictures("a", false).await.unwrap();
+    assert_eq!(Instant::now() - asked, SETTLE_MOST);
+    playing.abort();
+
+    feed.close();
+    assert_eq!(feed.pictures("a", false).await.unwrap_err().code, Some(Code::Stale));
+  }
+}

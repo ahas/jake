@@ -157,6 +157,14 @@ pub enum Target {
   Address(String),
 }
 
+/// Whether `open` started a new window or went on in one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Opening {
+  New,
+  Reused,
+}
+
 /// Why the PC refused, as the caller's program reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -228,6 +236,9 @@ pub struct Answer {
   pub message: Option<String>,
   /// How many actions were carried out.
   pub did: usize,
+  /// How the last `open` of the request came by its window.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub opened: Option<Opening>,
   pub windows: Vec<Window>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub window: Option<Window>,
