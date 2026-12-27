@@ -3,7 +3,7 @@
 use serde_json::Value;
 
 use crate::open::web_address;
-use crate::wire::Element;
+use crate::wire::{Element, Rect};
 
 fn rows<'a>(state: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
   state[key].as_array().into_iter().flatten()
@@ -71,6 +71,30 @@ pub fn bare(state: &Value, client: [i32; 4]) -> Option<bool> {
   Some(!rows(state, "elements").any(|row| !FRAME_ROLES.contains(&text(row, "role")) && inside(row)))
 }
 
+/// A field UI Automation can set: its token and its place in the window's picture.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Field {
+  pub token: String,
+  pub rect: Rect,
+}
+
+/// The empty field at `at` of the picture, whose top left is `origin` on the screen; where fields nest, the
+/// smallest. Setting a value replaces what a field holds, so only an empty one is given, and never a password's.
+pub fn empty_field(state: &Value, origin: [i32; 2], at: [i32; 2]) -> Option<Field> {
+  let holds =
+    |[x, y, width, height]: Rect| (x..x + width).contains(&at[0]) && (y..y + height).contains(&at[1]);
+  rows(state, "elements")
+    .filter(|row| matches!(text(row, "role"), "Edit" | "ComboBox"))
+    .filter(|row| rows(row, "actions").any(|action| action == "set_value"))
+    .filter(|row| row["is_password"] != true && text(row, "value").is_empty())
+    .filter_map(|row| {
+      let token = row["element_token"].as_str()?.to_owned();
+      let rect = element(row, String::new(), origin)?.rect;
+      holds(rect).then_some(Field { token, rect })
+    })
+    .min_by_key(|field| i64::from(field.rect[2]) * i64::from(field.rect[3]))
+}
+
 /// The address a browser window shows: its own field, not one of the page's, that holds a web address.
 pub fn address_bar(state: &Value) -> Option<String> {
   rows(state, "elements")
@@ -103,6 +127,24 @@ mod tests {
       bare_of(json!({ "degraded": true, "degraded_reason": "the provider did not answer" })),
       None
     );
+  }
+
+  #[test]
+  fn only_an_empty_field_that_is_no_password_is_set_and_the_innermost_of_those_at_the_place() {
+    let field = |token: &str, value: &str, password: bool, side: i32| {
+      json!({ "element_token": token, "role": "Edit", "value": value, "is_password": password,
+        "actions": ["set_value"], "frame": { "x": 100, "y": 200, "w": side, "h": side } })
+    };
+    let state = json!({ "elements": [
+      field("outer", "", false, 90),
+      field("held", "text", false, 40),
+      field("secret", "", true, 30),
+      field("inner", "", false, 50),
+    ] });
+    let found = |at| empty_field(&state, [100, 200], at).map(|field| field.token);
+    assert_eq!(found([5, 5]).as_deref(), Some("inner"));
+    assert_eq!(found([70, 70]).as_deref(), Some("outer"));
+    assert_eq!(found([95, 5]), None);
   }
 
   #[test]

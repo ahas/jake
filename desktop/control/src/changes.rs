@@ -24,6 +24,8 @@ const MOVE_MOST: Duration = Duration::from_secs(1);
 const AMBIENT: Duration = Duration::from_millis(500);
 /// The share of the picture's squares, in percent, past which what moves by itself hides an input's effect.
 const AMBIENT_PERCENT: usize = 50;
+/// The widest a text caret blinks, in pixels.
+const CARET: usize = 6;
 /// The longest a picture that keeps changing, a video's, is waited for.
 const SETTLE_MOST: Duration = Duration::from_secs(2);
 /// How long a new stream is given to deliver its first picture.
@@ -96,6 +98,24 @@ impl Feed {
     let mut latest = self.latest.subscribe();
     let moved = latest.wait_for(|latest| latest.closed || latest.picture.as_ref() != before);
     matches!(timeout(MOVE_MOST, moved).await, Ok(Ok(_)))
+  }
+
+  /// Whether, within a moment, `rect` shows more change from `before` than a caret's blinking: how a field
+  /// set from behind is checked.
+  pub async fn filled(&self, before: &RgbImage, rect: Rect) -> bool {
+    let [x, y, width, height] = rect.map(|length| length.max(0) as u32);
+    let was = imageops::crop_imm(before, x, y, width, height).to_image();
+    let mut latest = self.latest.subscribe();
+    let filled = latest.wait_for(|latest| {
+      latest.picture.as_ref().is_some_and(|now| {
+        let now = imageops::crop_imm(now.as_ref(), x, y, width, height).to_image();
+        let changed = (0..now.width().min(was.width())).filter(|&column| {
+          (0..now.height().min(was.height())).any(|row| now[(column, row)] != was[(column, row)])
+        });
+        changed.take(CARET + 1).count() > CARET
+      })
+    });
+    matches!(timeout(MOVE_MOST, filled).await, Ok(Ok(_)))
   }
 
   /// The picture watched ahead of an input; none where it has no picture, or so much of it moves by itself that
@@ -392,6 +412,15 @@ mod tests {
     feed.pictures("a", false).await.unwrap();
     assert_eq!(Instant::now() - asked, GRACE + SETTLE_MOST);
     playing.abort();
+
+    // A field counts as filled by more than a caret's width of change inside it.
+    let feed = Feed::default();
+    feed.push(blank());
+    feed.push(painted(100, 100, 2, 20));
+    assert!(!feed.filled(&blank(), [90, 90, 100, 40]).await);
+    feed.push(painted(100, 100, 40, 20));
+    assert!(feed.filled(&blank(), [90, 90, 100, 40]).await);
+    assert!(!feed.filled(&blank(), [300, 300, 100, 40]).await);
 
     // What moves by itself is no answer to an input; a change elsewhere is.
     let feed = Arc::new(Feed::default());

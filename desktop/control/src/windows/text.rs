@@ -3,8 +3,10 @@
 
 use serde_json::{Value, json};
 
-use super::{Windows, locked, windows};
+use super::{JUDGE, Windows, locked, windows};
+use crate::controls::empty_field;
 use crate::input::{Failure, unperformed};
+use crate::open::is_browser;
 use crate::platform::{Refusal, Unperformed};
 use crate::text::{chord, page_events, pieces};
 
@@ -30,6 +32,9 @@ impl Windows {
     open: &windows::Open,
     text: &str,
   ) -> Result<(), Unperformed> {
+    if self.set_field(controller, open, text).await {
+      return Ok(());
+    }
     let tab = self.tab(controller, open).await.map_err(Unperformed::Refused)?;
     // A browser's page reports what it took; a window typed into from behind reports nothing, so its picture is
     // watched.
@@ -72,6 +77,43 @@ impl Windows {
       );
     }
     Ok(())
+  }
+
+  // A browser behind other windows drops typed text, and may still take a value set through UI Automation: the
+  // field the controller clicked is tried that way first. Whether it took is read off the field's picture, since
+  // a browser reads a value back that its page never saw.
+  async fn set_field(&self, controller: &str, open: &windows::Open, text: &str) -> bool {
+    if !is_browser(&open.window.program) {
+      return false;
+    }
+    let Some((window, at)) = locked(&self.pointed).get(controller).cloned() else {
+      return false;
+    };
+    if window != open.window.id {
+      return false;
+    }
+    let Ok((generation, state)) = self.state(JUDGE, &window).await else {
+      return false;
+    };
+    let [left, top, ..] = windows::bounds(open.hwnd);
+    let Some(field) = empty_field(&state, [left, top], at) else {
+      return false;
+    };
+    let Ok(feed) = self.streams.feed(&window, open.hwnd).await else {
+      return false;
+    };
+    let Some(before) = feed.current() else {
+      return false;
+    };
+    let args = json!({
+      "pid": open.pid,
+      "window_id": open.hwnd,
+      "element_token": field.token,
+      "value": pieces(text).concat(),
+      "delivery_mode": "background",
+    });
+    let set = self.engines.call(JUDGE, "set_value", args, Some(generation)).await;
+    set.is_ok() && feed.filled(&before, field.rect).await
   }
 
   pub(super) async fn press(

@@ -37,7 +37,7 @@ pub fn still_shown(state: &Value, opened: &Opened) -> bool {
 
 /// The close button of the tab named `opened`, a tab the tool opened: none where two tabs carry the name, the
 /// tab is the one shown, or its button cannot be told from another.
-pub fn close_button(state: &Value, opened: &str) -> Option<String> {
+pub fn close_button<'a>(state: &'a Value, opened: &str) -> Option<&'a Value> {
   let mut named = tabs(state).filter(|tab| tab["label"] == opened);
   let tab = named.next().filter(|tab| tab["selected"] != true)?;
   if named.next().is_some() {
@@ -50,7 +50,7 @@ pub fn close_button(state: &Value, opened: &str) -> Option<String> {
   if buttons.next().is_some() {
     return None;
   }
-  button["element_token"].as_str().map(str::to_owned)
+  Some(button)
 }
 
 #[cfg(test)]
@@ -75,7 +75,7 @@ mod tests {
   fn only_the_tab_the_tool_opened_is_closed_and_never_one_that_could_be_the_persons() {
     let strip = state(&[tab(0, "Mail", false), tab(2, "Docs", false), tab(4, "News", true)]);
     assert_eq!(shown(&strip).as_deref(), Some("News"));
-    assert_eq!(close_button(&strip, "Docs").as_deref(), Some("close 2"));
+    assert_eq!(close_button(&strip, "Docs").unwrap()["element_token"], "close 2");
     // Gone, or the person went on in it and its name changed.
     assert_eq!(close_button(&strip, "Search"), None);
     // The one on screen.

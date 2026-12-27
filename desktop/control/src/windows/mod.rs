@@ -33,7 +33,7 @@ use crate::platform::{
   Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
 };
 use crate::tabs;
-use crate::wire::{Code, Controller, Element, Input, Spot, Target, Window};
+use crate::wire::{Button, Code, Controller, Element, Input, Spot, Target, Window};
 
 /// How long a program just started is given to show its window.
 const WINDOW_MOST: Duration = Duration::from_secs(15);
@@ -60,6 +60,8 @@ pub struct Windows {
   read: Mutex<HashMap<String, (String, Vec<Element>)>>,
   /// The element each controller clicked last, by window.
   focus: Mutex<HashMap<String, (String, u64, String)>>,
+  /// The place of each controller's last left click, by window: where its text goes.
+  pointed: Mutex<HashMap<String, (String, [i32; 2])>>,
   notes: Mutex<HashMap<String, Vec<String>>>,
 }
 
@@ -81,6 +83,7 @@ impl Windows {
     self.streams.forget(controller);
     locked(&self.read).remove(controller);
     locked(&self.focus).remove(controller);
+    locked(&self.pointed).remove(controller);
     locked(&self.notes).remove(controller);
   }
 
@@ -121,9 +124,19 @@ impl Windows {
     let (Some(before), Ok((hwnd, pid))) = (before, windows::parse(window)) else {
       return;
     };
-    let Some(token) = tabs::close_button(&state, &before) else {
+    let Some(button) = tabs::close_button(&state, &before) else {
       return;
     };
+    let Some(token) = button["element_token"].as_str() else {
+      return;
+    };
+    let middle = |from: &str, side: &str| {
+      let frame = &button["frame"];
+      Some((frame[from].as_f64()? + frame[side].as_f64()? / 2.0).round() as i32)
+    };
+    if let (Some(x), Some(y)) = (middle("x", "w"), middle("y", "h")) {
+      self.glide(controller, [x, y], true).await;
+    }
     let args = json!({ "pid": pid, "window_id": hwnd, "element_token": token });
     if self.engines.call(controller, "click", args, Some(generation)).await.is_err() {
       self.note(controller, "The tab the tool opened before could not be closed and stays open.");
@@ -167,6 +180,7 @@ impl Windows {
       _ => None,
     };
     locked(&self.focus).remove(controller);
+    locked(&self.pointed).remove(controller);
     let shown = |[x, y]: [i32; 2]| [(left + x).clamp(left, right), (top + y).clamp(top, bottom)];
     let on_screen: Vec<[i32; 2]> = places.iter().map(|place| shown(place.at)).collect();
     if let Some(first) = on_screen.first() {
@@ -206,6 +220,17 @@ impl Windows {
     }
     if let Some(dragging) = &mut dragging {
       dragging.done = true;
+    }
+    if let (
+      Input::Click {
+        button: Button::Left,
+        ..
+      },
+      Some(place),
+    ) = (input, places.first())
+    {
+      let pointed = (open.window.id.clone(), place.at);
+      locked(&self.pointed).insert(controller.to_owned(), pointed);
     }
     if let Some((generation, token)) = input::clicked(input) {
       let focus = (open.window.id.clone(), generation, token);
@@ -495,6 +520,7 @@ impl Hands for Windows {
       Input::Type { text } => self.enter(controller, &open, text).await,
       Input::Keys { keys } => {
         locked(&self.focus).remove(controller);
+        locked(&self.pointed).remove(controller);
         self.press(controller, &open, keys).await
       }
       _ => self.point(controller, &open, input, "background").await,

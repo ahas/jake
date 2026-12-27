@@ -58,6 +58,9 @@ const PAD: i32 = 12;
 const ROW: i32 = 32;
 const GAP: i32 = 8;
 const BUTTON: i32 = 88;
+const LINE: i32 = 20;
+// What the person's own remote debugging switch opens, said where they watch the work.
+const DEBUGGING: [&str; 2] = ["브라우저의 원격 디버깅을 켜면", "로그인한 페이지에도 조작이 닿습니다."];
 
 /// The colour of the `at`th controller, each read under white words; written red, green, blue.
 pub fn colour(at: usize) -> u32 {
@@ -114,7 +117,15 @@ pub fn layout(standing: &Standing, marks: impl Fn(&str) -> Option<u32>) -> Layou
     });
     top += ROW + GAP;
   }
-  layout.size = [WIDTH, top - GAP + PAD];
+  for words in DEBUGGING {
+    layout.texts.push(Text {
+      rect: [PAD, top - GAP / 2, WIDTH - 2 * PAD, LINE],
+      words: words.to_owned(),
+      mark: None,
+    });
+    top += LINE;
+  }
+  layout.size = [WIDTH, top + PAD];
   layout
 }
 

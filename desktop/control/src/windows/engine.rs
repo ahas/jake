@@ -30,7 +30,7 @@ use crate::input::Failure;
 
 const ENGINE_ARG: &str = "--control-engine";
 /// The tools this app asks Cua for; the engine runs no other.
-const ALLOWED: [&str; 10] = [
+const ALLOWED: [&str; 11] = [
   "browser_cdp",
   "browser_prepare",
   "click",
@@ -40,6 +40,7 @@ const ALLOWED: [&str; 10] = [
   "launch_app",
   "press_key",
   "scroll",
+  "set_value",
   "type_text",
 ];
 /// The longest one tool call may take before its engine is given up.
