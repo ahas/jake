@@ -137,7 +137,7 @@ impl Feed {
       .flat_map(|line| (0..width.div_ceil(TILE)).map(move |column| (column, line)))
       .filter(|&at| lies(at, over))
       .count();
-    if self.closed() || ambient.len() * 100 > watched * AMBIENT_PERCENT as usize {
+    if self.closed() || ambient.len() * 100 > watched * AMBIENT_PERCENT {
       return None;
     }
     Some(Watch {
