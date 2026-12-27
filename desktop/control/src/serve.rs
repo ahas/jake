@@ -326,6 +326,7 @@ impl<P: Platform> Control<P> {
     self.check(key)?;
     answer.windows = self.platform.windows().await?;
     answer.holders = self.registry.holders();
+    answer.notes = self.platform.notes(key);
     let Some(chosen) = self.registry.remembered(key) else {
       return Ok(());
     };

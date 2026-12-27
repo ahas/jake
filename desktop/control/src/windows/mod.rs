@@ -1,26 +1,31 @@
 // The PC on Windows: windows from Win32, controls and starting programs from the engine, pictures from Windows
 // Graphics Capture.
 
+mod borrow;
+mod browser;
 mod capture;
 mod engine;
+mod input;
+mod text;
 #[allow(clippy::module_inception)]
 mod windows;
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep};
 use url::Url;
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
 pub use engine::engine_process;
 
 use crate::controls::{address_bar, elements};
+use crate::input::{pointer_calls, unperformed};
 use crate::open::{self, Candidate, Launch};
 use crate::platform::{Cursors, Desktop, Hands, Opened, Person, Pictures, Refusal, Screen, Unperformed};
-use crate::wire::{Controller, Element, Input, Target, Window};
+use crate::tabs;
+use crate::wire::{Code, Controller, Element, Input, Spot, Target, Window};
 
 /// How long a program just started is given to show its window.
 const WINDOW_MOST: Duration = Duration::from_secs(15);
@@ -34,11 +39,106 @@ const FRAME_HOST: &str = "ApplicationFrameHost.exe";
 
 #[derive(Default)]
 pub struct Windows {
-  engines: engine::Engines,
+  engines: Arc<engine::Engines>,
   streams: capture::Streams,
+  browsers: browser::Browsers,
+  /// The controls each controller was last answered: an input names one by its id.
+  read: Mutex<HashMap<String, Vec<Element>>>,
+  notes: Mutex<HashMap<String, Vec<String>>>,
+}
+
+fn locked<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
+  held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Windows {
+  fn note(&self, controller: &str, note: &str) {
+    let mut notes = locked(&self.notes);
+    let notes = notes.entry(controller.to_owned()).or_default();
+    if !notes.iter().any(|one| one == note) {
+      notes.push(note.to_owned());
+    }
+  }
+
+  fn forget(&self, controller: &str) {
+    self.engines.stop(controller);
+    self.streams.forget(controller);
+    locked(&self.read).remove(controller);
+    locked(&self.notes).remove(controller);
+  }
+
+  /// The window's current tab over the debugging protocol, noting where the person has that off.
+  async fn tab(&self, controller: &str, window: &windows::Open) -> Result<Option<browser::Tab>, Refusal> {
+    if !browser::debuggable(&window.window.program) {
+      return Ok(None);
+    }
+    let tab = self.browsers.current(&self.engines, window).await?;
+    if tab.is_none() {
+      self.note(
+        controller,
+        "Remote debugging is off in this browser, so its tabs are worked from outside. The person turns it on at \
+         chrome://inspect/#remote-debugging.",
+      );
+    }
+    Ok(tab)
+  }
+
+  // The tab now shown is one the tool opened; the one it opened in that window before is closed.
+  async fn retire(&self, controller: &str, window: &str) {
+    let Ok((generation, state)) = self.state(controller, window).await else {
+      return;
+    };
+    let Some(shown) = tabs::shown(&state) else {
+      return;
+    };
+    let Some(before) = self.browsers.replaced(window, shown) else {
+      return;
+    };
+    let (Some(token), Ok((hwnd, pid))) = (tabs::close_button(&state, &before), windows::parse(window))
+    else {
+      return;
+    };
+    let args = json!({ "pid": pid, "window_id": hwnd, "element_token": token });
+    if self.engines.call(controller, "click", args, Some(generation)).await.is_err() {
+      self.note(controller, "The tab the tool opened before could not be closed and stays open.");
+    }
+  }
+
+  // Carry a pointer input out as the engine's calls, in the delivery `mode` names.
+  async fn point(
+    &self,
+    controller: &str,
+    open: &windows::Open,
+    input: &Input,
+    mode: &str,
+  ) -> Result<(), Unperformed> {
+    let read = locked(&self.read).get(controller).cloned().unwrap_or_default();
+    let places = input::places(input, &read).map_err(Unperformed::Refused)?;
+    // A move alone is the cursor's: it raises nothing.
+    if let Some(first) = places.first().filter(|_| !matches!(input, Input::Move { .. })) {
+      input::uncover(open.hwnd, first.at).map_err(Unperformed::Refused)?;
+    }
+    // A control is asked of the engine that read it, and of no other.
+    let generation = match input {
+      Input::Click {
+        at: Spot::Control(id),
+        ..
+      }
+      | Input::Wheel {
+        at: Spot::Control(id),
+        ..
+      } => input::parts(id).filter(|(_, token)| token.is_some()).map(|(generation, _)| generation),
+      _ => None,
+    };
+    let mut target = input::named(open);
+    target.insert("delivery_mode".to_owned(), json!(mode));
+    for (tool, args) in pointer_calls(input, &target, &places) {
+      let done = self.engines.call(controller, tool, Value::Object(args), generation).await;
+      done.map_err(unperformed)?;
+    }
+    Ok(())
+  }
+
   async fn state(&self, controller: &str, window: &str) -> Result<(u64, Value), Refusal> {
     let (hwnd, pid) = windows::parse(window)?;
     let args = json!({
@@ -49,7 +149,7 @@ impl Windows {
       "max_elements": 1000,
       "tree_format": "elements",
     });
-    self.engines.call(controller, "get_window_state", args).await
+    Ok(self.engines.call(controller, "get_window_state", args, None).await?)
   }
 
   async fn candidate(&self, controller: &str, open: windows::Open, addressed: bool) -> Candidate {
@@ -91,7 +191,7 @@ struct Launcher<'a> {
 
 impl Launcher<'_> {
   async fn launch(&self, args: Value) -> Result<Value, Refusal> {
-    let (_, answer) = self.platform.engines.call(self.controller, "launch_app", args).await?;
+    let (_, answer) = self.platform.engines.call(self.controller, "launch_app", args, None).await?;
     Ok(answer)
   }
 }
@@ -157,6 +257,15 @@ impl Launch for Launcher<'_> {
     let Some(browser) = open.iter().find(|one| one.window.id == window) else {
       return Err(Refusal::plain("The browser window closed."));
     };
+    if let Some(tab) = self.platform.tab(self.controller, browser).await? {
+      let params = json!({ "url": address.as_str() });
+      self
+        .platform
+        .browsers
+        .send(&self.platform.engines, &tab, "Page.navigate", params)
+        .await?;
+      return Ok(window.to_owned());
+    }
     let titles: HashMap<&str, &str> =
       open.iter().map(|one| (one.window.id.as_str(), one.window.title.as_str())).collect();
     let args = json!({ "path": browser.path, "additional_arguments": [address.as_str()] });
@@ -172,6 +281,7 @@ impl Launch for Launcher<'_> {
       });
       for one in changed {
         if self.platform.shows(self.controller, &one.window.id, address).await {
+          self.platform.retire(self.controller, &one.window.id).await;
           return Ok(one.window.id);
         }
       }
@@ -232,7 +342,14 @@ impl Desktop for Windows {
     let [left, top, ..] = windows::bounds(hwnd);
     // A window that will not be read, an elevated or a hung one, still has its picture.
     let read = self.state(controller, window).await;
-    Ok(read.map_or_else(|_| Vec::new(), |(generation, state)| elements(&state, [left, top], generation)))
+    let found =
+      read.map_or_else(|_| Vec::new(), |(generation, state)| elements(&state, [left, top], generation));
+    locked(&self.read).insert(controller.to_owned(), found.clone());
+    Ok(found)
+  }
+
+  fn notes(&self, controller: &str) -> Vec<String> {
+    locked(&self.notes).remove(controller).unwrap_or_default()
   }
 }
 
@@ -253,22 +370,36 @@ impl Screen for Windows {
   }
 }
 
-fn no_input() -> Refusal {
-  Refusal::plain("This app cannot work the mouse and keyboard yet.")
-}
-
 impl Hands for Windows {
-  async fn perform(&self, _: &str, _: &str, _: &Input) -> Result<(), Unperformed> {
-    Err(Unperformed::Refused(no_input()))
+  async fn perform(&self, controller: &str, window: &str, input: &Input) -> Result<(), Unperformed> {
+    let open = input::target(window).map_err(Unperformed::Refused)?;
+    match input {
+      Input::Type { text } => self.enter(controller, &open, text).await,
+      Input::Keys { keys } => self.press(controller, &open, keys).await,
+      _ => self.point(controller, &open, input, "background").await,
+    }
   }
 
-  async fn borrow(&self, _: &str, _: &str, _: &Input) -> Result<(), Refusal> {
-    Err(no_input())
+  async fn borrow(&self, controller: &str, window: &str, input: &Input) -> Result<(), Refusal> {
+    borrow::refuse_on_full_screen()?;
+    let open = input::target(window)?;
+    // Dropped last, after the engine that types for it.
+    let _lent = borrow::Lent::new(open.hwnd, input);
+    let done = match input {
+      Input::Type { text } => self.type_real(controller, &open, text).await,
+      Input::Keys { keys } => self.press_real(controller, &open, keys).await,
+      _ => self.point(controller, &open, input, "foreground").await,
+    };
+    done.map_err(|not| match not {
+      Unperformed::Refused(refusal) => refusal,
+      Unperformed::NeedsRealInput => {
+        Refusal::plain("The real mouse and keyboard did not reach the window.")
+      }
+    })
   }
 
   async fn halt(&self, controller: &str) {
-    self.engines.stop(controller);
-    self.streams.forget(controller);
+    self.forget(controller);
   }
 }
 
@@ -276,12 +407,14 @@ impl Cursors for Windows {
   fn appear(&self, _: &Controller) {}
 
   fn leave(&self, controller: &str) {
-    self.engines.stop(controller);
-    self.streams.forget(controller);
+    self.forget(controller);
   }
 
+  // Nothing is borrowed before the person can see that it is, and this build draws no notice yet.
   async fn borrowing(&self, _: &Controller) -> Result<(), Refusal> {
-    Err(no_input())
+    let message =
+      "This app cannot yet show that the mouse and keyboard are borrowed, so it borrows nothing.";
+    Err(Refusal::coded(Code::NoticeNotShown, message))
   }
 
   fn returned(&self) {}
@@ -289,19 +422,10 @@ impl Cursors for Windows {
 
 impl Person for Windows {
   fn still_for(&self) -> Duration {
-    let mut last = LASTINPUTINFO {
-      cbSize: size_of::<LASTINPUTINFO>() as u32,
-      dwTime: 0,
-    };
-    // Unknown reads as in use.
-    if unsafe { GetLastInputInfo(&mut last) } == 0 {
-      return Duration::ZERO;
-    }
-    Duration::from_millis(u64::from(unsafe { GetTickCount() }.wrapping_sub(last.dwTime)))
+    borrow::still_for()
   }
 
-  // Nothing is borrowed while `borrowing` refuses, so there is no touch to listen for.
   fn touched(&self) -> impl Future<Output = ()> + Send {
-    std::future::pending()
+    borrow::touched()
   }
 }

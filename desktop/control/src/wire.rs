@@ -247,6 +247,8 @@ pub struct Answer {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub whole: Option<String>,
   pub changes: Vec<Change>,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub notes: Vec<String>,
   pub holders: Vec<Holder>,
 }
 

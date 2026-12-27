@@ -86,6 +86,10 @@ impl Desktop for Pc {
   async fn controls(&self, _: &str, _: &str) -> Result<Vec<Element>, Refusal> {
     Ok(Vec::new())
   }
+
+  fn notes(&self, _: &str) -> Vec<String> {
+    Vec::new()
+  }
 }
 
 impl Screen for Pc {

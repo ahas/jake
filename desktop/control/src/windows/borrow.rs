@@ -1,0 +1,203 @@
+// The real mouse and keyboard lent: hearing the person's own input apart from made input, and putting back
+// what was held and where the person was.
+
+use std::ptr::null_mut;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::time::Instant;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+  GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+  KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP,
+  MOUSEINPUT, SendInput, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
+};
+use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+  CallNextHookEx, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+  MSLLHOOKSTRUCT, SetForegroundWindow, SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL,
+};
+
+use crate::platform::Refusal;
+use crate::wire::{Button, Code, Input};
+
+static HOOKED: AtomicBool = AtomicBool::new(false);
+
+fn heard() -> &'static watch::Sender<Instant> {
+  static HEARD: OnceLock<watch::Sender<Instant>> = OnceLock::new();
+  HEARD.get_or_init(|| {
+    let (ready, installed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || listen(ready));
+    HOOKED.store(installed.recv().unwrap_or(false), Ordering::Release);
+    watch::Sender::new(Instant::now() - idle())
+  })
+}
+
+// The system's own count, which made input resets too; it stands only until the hooks hear the person.
+fn idle() -> Duration {
+  let mut last = LASTINPUTINFO {
+    cbSize: size_of::<LASTINPUTINFO>() as u32,
+    dwTime: 0,
+  };
+  if unsafe { GetLastInputInfo(&mut last) } == 0 {
+    return Duration::ZERO;
+  }
+  Duration::from_millis(u64::from(unsafe { GetTickCount() }.wrapping_sub(last.dwTime)))
+}
+
+// Low-level hooks are called on the thread that set them, while it pumps messages.
+fn listen(ready: std::sync::mpsc::Sender<bool>) {
+  let set = unsafe {
+    let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), null_mut(), 0);
+    let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), null_mut(), 0);
+    !keyboard.is_null() && !mouse.is_null()
+  };
+  let _ = ready.send(set);
+  let mut message: MSG = unsafe { std::mem::zeroed() };
+  while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {}
+}
+
+fn person() {
+  heard().send_replace(Instant::now());
+}
+
+unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+  if code >= 0 && unsafe { (*(lparam as *const KBDLLHOOKSTRUCT)).flags } & LLKHF_INJECTED == 0 {
+    person();
+  }
+  unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+  if code >= 0 && unsafe { (*(lparam as *const MSLLHOOKSTRUCT)).flags } & LLMHF_INJECTED == 0 {
+    person();
+  }
+  unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+/// How long the person's own mouse and keyboard have been still; not at all where they cannot be heard.
+pub fn still_for() -> Duration {
+  let heard = heard();
+  if HOOKED.load(Ordering::Acquire) { heard.borrow().elapsed() } else { Duration::ZERO }
+}
+
+/// Resolves at the person's next own input, listening from this call on.
+pub fn touched() -> impl Future<Output = ()> + Send {
+  let mut next = heard().subscribe();
+  async move {
+    let _ = next.changed().await;
+  }
+}
+
+/// A full-screen game draws over everything, a notice included, so nothing is borrowed for it.
+pub fn refuse_on_full_screen() -> Result<(), Refusal> {
+  let mut state = 0;
+  let asked = unsafe { SHQueryUserNotificationState(&mut state) };
+  if asked == 0 && state != QUNS_RUNNING_D3D_FULL_SCREEN {
+    return Ok(());
+  }
+  let message = "A full-screen program would hide the notice that the mouse and keyboard are borrowed.";
+  Err(Refusal::coded(Code::NoticeNotShown, message))
+}
+
+fn send(input: INPUT) {
+  unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+}
+
+fn key_up(key: u16) {
+  send(INPUT {
+    r#type: INPUT_KEYBOARD,
+    Anonymous: INPUT_0 {
+      ki: KEYBDINPUT {
+        wVk: key,
+        wScan: 0,
+        dwFlags: KEYEVENTF_KEYUP,
+        time: 0,
+        dwExtraInfo: 0,
+      },
+    },
+  });
+}
+
+fn button_up(flags: u32) {
+  send(INPUT {
+    r#type: INPUT_MOUSE,
+    Anonymous: INPUT_0 {
+      mi: MOUSEINPUT {
+        dx: 0,
+        dy: 0,
+        mouseData: 0,
+        dwFlags: flags,
+        time: 0,
+        dwExtraInfo: 0,
+      },
+    },
+  });
+}
+
+fn down(key: u16) -> bool {
+  unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
+}
+
+/// One borrowing. Dropped, however it ended, it lets go of what the input may have left held and gives the
+/// front back to the window the person had there.
+pub struct Lent {
+  person: HWND,
+  borrowed: HWND,
+  keys: Vec<u16>,
+  button: Option<(u16, u32)>,
+}
+
+// A window handle is a name the system reads, usable from any thread.
+unsafe impl Send for Lent {}
+
+impl Lent {
+  pub fn new(window: u64, input: &Input) -> Self {
+    let button = match input {
+      Input::Click {
+        button: Button::Right,
+        ..
+      } => Some((VK_RBUTTON, MOUSEEVENTF_RIGHTUP)),
+      Input::Click {
+        button: Button::Middle,
+        ..
+      } => Some((VK_MBUTTON, MOUSEEVENTF_MIDDLEUP)),
+      Input::Click { .. } | Input::Drag { .. } => Some((VK_LBUTTON, MOUSEEVENTF_LEFTUP)),
+      _ => None,
+    };
+    let keys = match input {
+      Input::Keys { keys } => keys
+        .iter()
+        .filter_map(|key| match key.to_lowercase().as_str() {
+          "ctrl" | "control" => Some(VK_CONTROL),
+          "shift" => Some(VK_SHIFT),
+          "alt" => Some(VK_MENU),
+          _ => None,
+        })
+        .collect(),
+      _ => Vec::new(),
+    };
+    Self {
+      person: unsafe { GetForegroundWindow() },
+      borrowed: window as usize as HWND,
+      keys,
+      button,
+    }
+  }
+}
+
+impl Drop for Lent {
+  fn drop(&mut self) {
+    self.keys.iter().copied().filter(|key| down(*key)).for_each(key_up);
+    if let Some((_, up)) = self.button.filter(|(key, _)| down(*key)) {
+      button_up(up);
+    }
+    // A person who has since gone to another window stays there.
+    if unsafe { GetForegroundWindow() } == self.borrowed && !self.person.is_null() {
+      unsafe { SetForegroundWindow(self.person) };
+    }
+  }
+}

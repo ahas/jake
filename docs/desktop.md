@@ -44,6 +44,13 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
   every controller shares, and runs [Cua Driver](https://github.com/trycua/cua) for controls and for starting
   programs in one child process per controller (the app started with `--control-engine`), so that a cut is the
   end of a process. `open` goes on in an open window or browser where one serves the request.
+- **Input goes in from behind.** The engine tries UI Automation, window messages and touch or pen without
+  taking the keyboard or the person's cursor, and only where it answers `background_unavailable` are the real
+  ones borrowed: after three still seconds, with a notice on screen, stopping at the person's first own input.
+  No build draws the notice yet, so nothing is borrowed.
+- **A browser's current tab is worked over its debugging protocol** where the person turned remote debugging
+  on, through one connection every controller shares. Where it is off, the app never turns it on: an address
+  opens in a new tab, and only a tab the app opened itself is closed.
 - **It stands outside the root workspace for two present reasons.** The root workspace is what the
   hub's deployment builds and lints in full, every package of it, and that build must need no webview
   system libraries and pay no webview build time. And the root's release build aborts on a panic,

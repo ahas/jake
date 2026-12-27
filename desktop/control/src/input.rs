@@ -1,0 +1,157 @@
+// The order an input is tried in: the engine's background delivery first, and the real mouse and keyboard only
+// where the engine says a window takes nothing else.
+
+use serde_json::{Map, Value, json};
+
+use crate::platform::{Refusal, Unperformed};
+use crate::wire::{Button, Code, Input};
+
+/// Why the engine did not do what it was asked: its structured answer and its words.
+#[derive(Debug, Default)]
+pub struct Failure {
+  pub structured: Value,
+  pub message: String,
+}
+
+impl Failure {
+  pub fn code(&self) -> Option<&str> {
+    self.structured["code"].as_str().or_else(|| self.structured["refusal"]["code"].as_str())
+  }
+
+  /// Whether the browser answered that its remote debugging is off.
+  pub fn debugging_off(&self) -> bool {
+    self.structured["refusal"]["detail"]["reason"] == "remote_debugging_off"
+  }
+}
+
+impl From<Failure> for Refusal {
+  fn from(failure: Failure) -> Self {
+    let code = match failure.code() {
+      Some("background_occluded" | "element_not_visible") => Some(Code::Covered),
+      Some("background_uipi_blocked" | "uia_uipi_blocked") => Some(Code::Elevated),
+      Some("window_minimized") => Some(Code::Minimized),
+      Some("stale_element_token") => Some(Code::Stale),
+      _ if failure.message.starts_with("UIPI:") => Some(Code::Elevated),
+      _ => None,
+    };
+    Refusal {
+      code,
+      message: failure.message,
+    }
+  }
+}
+
+/// What a failed background delivery means: only the engine's own word that the window cannot be reached from
+/// behind asks for the real mouse and keyboard.
+pub fn unperformed(failure: Failure) -> Unperformed {
+  if failure.code() == Some("background_unavailable") {
+    Unperformed::NeedsRealInput
+  } else {
+    Unperformed::Refused(failure.into())
+  }
+}
+
+/// A place resolved: the pixel of the window's picture, and the engine's name of the control there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+  pub at: [i32; 2],
+  pub token: Option<String>,
+}
+
+// The engine's picture of a window begins one pixel inside the one the controllers see.
+fn inside(at: i32) -> i32 {
+  (at - 1).max(0)
+}
+
+fn pointed(args: &mut Map<String, Value>, place: &Place) {
+  match &place.token {
+    Some(token) => {
+      args.insert("element_token".into(), json!(token));
+    }
+    None => {
+      args.insert("x".into(), json!(inside(place.at[0])));
+      args.insert("y".into(), json!(inside(place.at[1])));
+    }
+  }
+}
+
+/// One notch of a wheel, in the lines Windows scrolls for it.
+const NOTCH: u32 = 3;
+const LINES_MOST: u32 = 50;
+
+/// The engine's calls that carry out a pointer input on the window `target` names, with `places` in the order
+/// the input names them. A move is the cursor's alone and calls nothing.
+pub fn pointer_calls(
+  input: &Input,
+  target: &Map<String, Value>,
+  places: &[Place],
+) -> Vec<(&'static str, Map<String, Value>)> {
+  let mut args = target.clone();
+  match (input, places) {
+    (Input::Click { button, count, .. }, [place]) => {
+      pointed(&mut args, place);
+      let button = match button {
+        Button::Left => "left",
+        Button::Right => "right",
+        Button::Middle => "middle",
+      };
+      args.insert("button".into(), json!(button));
+      args.insert("count".into(), json!(count));
+      vec![("click", args)]
+    }
+    (Input::Wheel { dx, dy, .. }, [place]) => {
+      pointed(&mut args, place);
+      [(*dy, "down", "up"), (*dx, "right", "left")]
+        .into_iter()
+        .filter(|(notches, ..)| *notches != 0)
+        .map(|(notches, forth, back)| {
+          let mut args = args.clone();
+          args.insert("direction".into(), json!(if notches > 0 { forth } else { back }));
+          args.insert("by".into(), json!("line"));
+          let lines = notches.unsigned_abs().saturating_mul(NOTCH).min(LINES_MOST);
+          args.insert("amount".into(), json!(lines));
+          ("scroll", args)
+        })
+        .collect()
+    }
+    (Input::Drag { .. }, [from, to]) => {
+      for (name, at) in
+        [("from_x", from.at[0]), ("from_y", from.at[1]), ("to_x", to.at[0]), ("to_y", to.at[1])]
+      {
+        args.insert(name.into(), json!(inside(at)));
+      }
+      vec![("drag", args)]
+    }
+    _ => Vec::new(),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn failed(structured: Value) -> Unperformed {
+    unperformed(Failure {
+      structured,
+      message: "refused".into(),
+    })
+  }
+
+  #[test]
+  fn the_real_mouse_and_keyboard_are_asked_for_on_one_code_alone() {
+    assert_eq!(failed(json!({ "code": "background_unavailable" })), Unperformed::NeedsRealInput);
+    for (code, means) in [
+      ("background_occluded", Some(Code::Covered)),
+      ("background_uipi_blocked", Some(Code::Elevated)),
+      ("window_minimized", Some(Code::Minimized)),
+      ("element_disabled", None),
+      ("app_unresponsive", None),
+    ] {
+      let Unperformed::Refused(refusal) = failed(json!({ "code": code })) else {
+        panic!("{code} borrows");
+      };
+      assert_eq!(refusal.code, means, "{code}");
+    }
+    assert!(matches!(failed(Value::Null), Unperformed::Refused(_)));
+  }
+}

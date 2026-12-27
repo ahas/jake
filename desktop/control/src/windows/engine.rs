@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cua_driver_core::protocol::Content;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
@@ -26,13 +26,26 @@ use windows_sys::Win32::UI::HiDpi::{
   DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
-use crate::platform::Refusal;
+use crate::input::Failure;
 
 const ENGINE_ARG: &str = "--control-engine";
 /// The tools this app asks Cua for; the engine runs no other.
-const ALLOWED: [&str; 2] = ["get_window_state", "launch_app"];
+const ALLOWED: [&str; 10] = [
+  "browser_cdp",
+  "browser_prepare",
+  "click",
+  "drag",
+  "get_browser_state",
+  "get_window_state",
+  "launch_app",
+  "press_key",
+  "scroll",
+  "type_text",
+];
 /// The longest one tool call may take before its engine is given up.
 const CALL_MOST: Duration = Duration::from_secs(20);
+/// The browser waits for its person to allow a connection.
+const PROMPT_MOST: Duration = Duration::from_secs(130);
 
 #[derive(Serialize, Deserialize)]
 struct Order {
@@ -62,6 +75,9 @@ pub fn engine_process() -> Option<i32> {
 fn serve() -> std::io::Result<()> {
   unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
   platform_windows::keep_mta_alive().map_err(std::io::Error::other)?;
+  // The one grant: attaching to the browser the person already has open, once they turned debugging on.
+  cua_driver_core::authorization::configure_launch_grants(&["existing-profile".to_owned()])
+    .map_err(std::io::Error::other)?;
   let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
   let registry = {
     let _inside = runtime.enter();
@@ -71,7 +87,8 @@ fn serve() -> std::io::Result<()> {
   for line in std::io::stdin().lock().lines() {
     let order: Order = serde_json::from_str(&line?)?;
     let reply = if ALLOWED.contains(&order.tool.as_str()) {
-      let result = runtime.block_on(registry.invoke(&order.tool, order.args));
+      // Places are pixels of the window itself, not of a screenshot the engine took.
+      let result = runtime.block_on(registry.invoke_with_native_window_pixels(&order.tool, order.args));
       let text = result.content.iter().filter_map(|content| match content {
         Content::Text { text, .. } => Some(text.as_str()),
         Content::Image { .. } => None,
@@ -173,41 +190,60 @@ pub struct Engines {
 }
 
 impl Engines {
-  /// Run `tool` in the controller's engine: the engine's generation and what the tool answered.
-  pub async fn call(&self, controller: &str, tool: &str, args: Value) -> Result<(u64, Value), Refusal> {
+  /// Run `tool` in the controller's engine: the engine's generation and what the tool answered. With
+  /// `generation`, only that engine is asked: another one numbers its controls anew.
+  pub async fn call(
+    &self,
+    controller: &str,
+    tool: &str,
+    args: Value,
+    generation: Option<u64>,
+  ) -> Result<(u64, Value), Failure> {
+    let failed = |message: String| Failure {
+      message,
+      ..Failure::default()
+    };
     let slot = {
       let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
       Arc::clone(slots.entry(controller.to_owned()).or_default())
     };
     let mut stopped = slot.stopped.subscribe();
     let mut held = slot.engine.lock().await;
+    if generation.is_some_and(|wanted| held.as_ref().is_none_or(|engine| engine.generation != wanted)) {
+      return Err(Failure {
+        structured: json!({ "code": "stale_element_token" }),
+        message: "That control was read by an engine that has ended; look again.".to_owned(),
+      });
+    }
     // Taken out while it works: an engine left with a reply unread is dropped, never asked again.
     let mut engine = match held.take() {
       Some(engine) => engine,
-      None => {
-        Engine::start().map_err(|error| Refusal::plain(format!("The engine did not start: {error}.")))?
-      }
+      None => Engine::start().map_err(|error| failed(format!("The engine did not start: {error}.")))?,
     };
     let order = Order {
       tool: tool.to_owned(),
       args,
     };
+    let most = if tool == "browser_prepare" { PROMPT_MOST } else { CALL_MOST };
     let reply = tokio::select! {
       biased;
-      _ = stopped.wait_for(|stopped| *stopped) => return Err(Refusal::plain("The controller was stopped.")),
-      reply = timeout(CALL_MOST, engine.ask(&order)) => reply,
+      _ = stopped.wait_for(|stopped| *stopped) => return Err(failed("The controller was stopped.".to_owned())),
+      reply = timeout(most, engine.ask(&order)) => reply,
     };
     let reply = match reply {
       Ok(Ok(reply)) => reply,
-      Ok(Err(error)) => return Err(Refusal::plain(format!("The engine stopped answering: {error}."))),
-      Err(_) => return Err(Refusal::plain(format!("{tool} did not end in time."))),
+      Ok(Err(error)) => return Err(failed(format!("The engine stopped answering: {error}."))),
+      Err(_) => return Err(failed(format!("{tool} did not end in time."))),
     };
     let generation = engine.generation;
     *held = Some(engine);
     if reply.ok {
       Ok((generation, reply.structured))
     } else {
-      Err(Refusal::plain(reply.text))
+      Err(Failure {
+        structured: reply.structured,
+        message: reply.text,
+      })
     }
   }
 

@@ -77,6 +77,9 @@ pub trait Desktop {
     controller: &str,
     window: &str,
   ) -> impl Future<Output = Result<Vec<Element>, Refusal>> + Send;
+
+  /// What did not go as asked for `controller` since its last answer, though nothing was refused.
+  fn notes(&self, controller: &str) -> Vec<String>;
 }
 
 pub trait Screen {
@@ -175,6 +178,10 @@ impl Desktop for Unsupported {
 
   async fn controls(&self, _: &str, _: &str) -> Result<Vec<Element>, Refusal> {
     Err(unsupported())
+  }
+
+  fn notes(&self, _: &str) -> Vec<String> {
+    Vec::new()
   }
 }
 

@@ -3,10 +3,13 @@
 pub mod changes;
 pub mod controls;
 pub mod cuts;
+pub mod input;
 pub mod open;
 pub mod platform;
 pub mod registry;
 mod serve;
+pub mod tabs;
+pub mod text;
 #[cfg(windows)]
 pub mod windows;
 pub mod wire;

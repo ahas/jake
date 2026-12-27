@@ -66,7 +66,9 @@ pub fn parse(id: &str) -> Result<(u64, u32), Refusal> {
     .split_once('.')
     .and_then(|(hwnd, pid)| Some((u64::from_str_radix(hwnd, 16).ok()?, pid.parse::<u32>().ok()?)));
   parsed
-    .filter(|&(hwnd, pid)| unsafe { IsWindow(handle(hwnd)) } != 0 && process_of(hwnd) == pid)
+    // The app's own windows are never worked: they hold what lifts a cut.
+    .filter(|&(hwnd, pid)| pid != std::process::id() && unsafe { IsWindow(handle(hwnd)) } != 0)
+    .filter(|&(hwnd, pid)| process_of(hwnd) == pid)
     .ok_or_else(|| Refusal::coded(Code::Stale, format!("No window {id} is open now.")))
 }
 
@@ -213,7 +215,7 @@ fn description(path: &str) -> Option<String> {
   Some(text(&value)).filter(|value| !value.is_empty())
 }
 
-fn overlaps(a: [i32; 4], b: [i32; 4]) -> bool {
+pub fn overlap(a: [i32; 4], b: [i32; 4]) -> bool {
   a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
@@ -244,7 +246,7 @@ pub fn list() -> Result<Vec<Open>, Refusal> {
     }
     let minimized = unsafe { IsIconic(window) } != 0;
     let bounds = bounds(hwnd);
-    let covered = !minimized && above.iter().any(|other| overlaps(*other, bounds));
+    let covered = !minimized && above.iter().any(|other| overlap(*other, bounds));
     if !minimized {
       above.push(bounds);
     }
