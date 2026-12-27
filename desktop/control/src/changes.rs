@@ -18,6 +18,8 @@ use crate::wire::{Change, Code, Rect};
 const QUIET: Duration = Duration::from_millis(400);
 /// How long a look waits for what was just done to reach the stream, a couple of its frames.
 const GRACE: Duration = Duration::from_millis(200);
+/// How long typed text is given to show.
+const MOVE_MOST: Duration = Duration::from_secs(1);
 /// The longest a picture that keeps changing, a video's, is waited for.
 const SETTLE_MOST: Duration = Duration::from_secs(2);
 /// How long a new stream is given to deliver its first picture.
@@ -78,6 +80,18 @@ impl Feed {
   pub fn forget(&self, controller: &str) -> bool {
     let mut seen = self.seen();
     seen.remove(controller).is_some() && seen.is_empty()
+  }
+
+  /// The picture as it stands.
+  pub fn current(&self) -> Option<Arc<RgbImage>> {
+    self.latest.borrow().picture.clone()
+  }
+
+  /// Whether the picture stops being `before` within a moment: how typing that reports nothing is checked.
+  pub async fn moved_from(&self, before: Option<&Arc<RgbImage>>) -> bool {
+    let mut latest = self.latest.subscribe();
+    let moved = latest.wait_for(|latest| latest.closed || latest.picture.as_ref() != before);
+    matches!(timeout(MOVE_MOST, moved).await, Ok(Ok(_)))
   }
 
   /// Resolves once the picture differs from what the controller last saw and has settled. A change that came
@@ -299,6 +313,13 @@ mod tests {
       late.push(painted(300, 300, 10, 10));
     });
     assert!(!feed.pictures("a", false).await.unwrap().changes.is_empty());
+
+    let before = feed.current();
+    let typed = Instant::now();
+    assert!(!feed.moved_from(before.as_ref()).await);
+    assert_eq!(Instant::now() - typed, MOVE_MOST);
+    feed.push(painted(400, 400, 10, 10));
+    assert!(feed.moved_from(before.as_ref()).await);
 
     let video = Arc::clone(&feed);
     let playing = tokio::spawn(async move {

@@ -2,15 +2,15 @@
 // tabs the tool opened itself where they did not. Nothing here turns it on or starts a browser.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 
 use super::engine::Engines;
 use super::windows::Open;
-use crate::input::Failure;
 use crate::open;
 use crate::platform::Refusal;
+use crate::tabs::Opened;
 
 /// The engine every controller shares for the browser, so the browser asks its person only once. No
 /// controller's key holds a NUL.
@@ -25,8 +25,8 @@ pub struct Tab {
 
 #[derive(Default)]
 pub struct Browsers {
-  /// The name of the tab the tool last opened in each window.
-  opened: Mutex<HashMap<String, String>>,
+  /// The tab the tool last opened in each window.
+  opened: Mutex<HashMap<String, Opened>>,
 }
 
 /// Whether the program speaks the debugging protocol at all.
@@ -34,33 +34,20 @@ pub fn debuggable(program: &str) -> bool {
   open::is_browser(program) && !program.eq_ignore_ascii_case("firefox.exe")
 }
 
-// Run apart from the caller: a controller cut off stops asking, and the shared connection stays.
-async fn ask(engines: &Arc<Engines>, tool: &'static str, args: Value) -> Result<Value, Failure> {
-  let engines = Arc::clone(engines);
-  let asked = tokio::spawn(async move { engines.call(SHARED, tool, args, None).await });
-  match asked.await {
-    Ok(answer) => answer.map(|(_, structured)| structured),
-    Err(error) => Err(Failure {
-      message: format!("The browser was not reached: {error}."),
-      ..Failure::default()
-    }),
-  }
-}
-
 impl Browsers {
   /// The window's current tab, or none where the person has remote debugging off.
-  pub async fn current(&self, engines: &Arc<Engines>, window: &Open) -> Result<Option<Tab>, Refusal> {
+  pub async fn current(&self, engines: &Engines, window: &Open) -> Result<Option<Tab>, Refusal> {
     let prepare = json!({
       "pid": window.pid,
       "window_id": window.hwnd,
       "strategy": { "kind": "existing_profile" },
       "session": SESSION,
     });
-    if let Err(failure) = ask(engines, "browser_prepare", prepare).await {
+    if let Err(failure) = engines.call_shared(SHARED, "browser_prepare", prepare).await {
       return if failure.debugging_off() { Ok(None) } else { Err(failure.into()) };
     }
     let asked = json!({ "pid": window.pid, "window_id": window.hwnd, "session": SESSION });
-    let state = ask(engines, "get_browser_state", asked).await?;
+    let state = engines.call_shared(SHARED, "get_browser_state", asked).await?;
     let current = state["tabs"].as_array().into_iter().flatten().find(|tab| tab["active"] == true);
     match (state["target_id"].as_str(), current.and_then(|tab| tab["tab_id"].as_str())) {
       (Some(target), Some(tab)) => Ok(Some(Tab {
@@ -74,7 +61,7 @@ impl Browsers {
   /// Send one command of the debugging protocol to the tab.
   pub async fn send(
     &self,
-    engines: &Arc<Engines>,
+    engines: &Engines,
     tab: &Tab,
     method: &str,
     params: Value,
@@ -86,13 +73,20 @@ impl Browsers {
       "params": params,
       "session": SESSION,
     });
-    ask(engines, "browser_cdp", args).await?;
+    engines.call_shared(SHARED, "browser_cdp", args).await?;
     Ok(())
   }
 
-  /// Remember `name` as the tab the tool opened in the window, and answer the one it opened there before.
-  pub fn replaced(&self, window: &str, name: String) -> Option<String> {
-    let mut opened = self.opened.lock().unwrap_or_else(PoisonError::into_inner);
-    opened.insert(window.to_owned(), name)
+  /// The tab the tool opened in the window.
+  pub fn opened(&self, window: &str) -> Option<Opened> {
+    self.opened_tabs().get(window).cloned()
+  }
+
+  pub fn remember(&self, window: &str, opened: Opened) {
+    self.opened_tabs().insert(window.to_owned(), opened);
+  }
+
+  fn opened_tabs(&self) -> MutexGuard<'_, HashMap<String, Opened>> {
+    self.opened.lock().unwrap_or_else(PoisonError::into_inner)
   }
 }

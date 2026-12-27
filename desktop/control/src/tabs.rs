@@ -2,6 +2,9 @@
 
 use serde_json::Value;
 
+use crate::controls::address_bar;
+use crate::open::{same_page, web_address};
+
 fn rows(state: &Value) -> impl Iterator<Item = &Value> {
   state["elements"].as_array().into_iter().flatten()
 }
@@ -14,6 +17,22 @@ fn tabs(state: &Value) -> impl Iterator<Item = &Value> {
 pub fn shown(state: &Value) -> Option<String> {
   let name = tabs(state).find(|tab| tab["selected"] == true)?["label"].as_str()?;
   (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// A tab the tool opened: its name and the page it opened it on.
+#[derive(Clone, Debug)]
+pub struct Opened {
+  pub name: String,
+  pub address: String,
+}
+
+/// Whether the tab a window shows now is still the one the tool opened there, by its name and its page: a name
+/// alone could be any tab's.
+pub fn still_shown(state: &Value, opened: &Opened) -> bool {
+  let page = |text: &str| web_address(text).ok();
+  let at = address_bar(state).and_then(|shown| page(&shown));
+  shown(state).is_some_and(|name| name == opened.name)
+    && at.zip(page(&opened.address)).is_some_and(|(at, asked)| same_page(&at, &asked))
 }
 
 /// The close button of the tab named `opened`, a tab the tool opened: none where two tabs carry the name, the
@@ -64,5 +83,23 @@ mod tests {
     // The person has a tab of the same name.
     let twice = state(&[tab(0, "Docs", false), tab(2, "Docs", false)]);
     assert_eq!(close_button(&twice, "Docs"), None);
+  }
+
+  #[test]
+  fn a_tab_is_the_tools_own_only_while_its_name_and_its_page_both_stand() {
+    let opened = Opened {
+      name: "Docs".into(),
+      address: "https://docs.example/a".into(),
+    };
+    let showing = |name: &str, address: &str| {
+      let mut strip = state(&[tab(0, name, true)]);
+      let bar = json!({ "role": "Edit", "value": address });
+      strip["elements"].as_array_mut().unwrap().push(bar);
+      still_shown(&strip, &opened)
+    };
+    assert!(showing("Docs", "docs.example/a"));
+    // The person's tab of the same name, on another page.
+    assert!(!showing("Docs", "docs.example/b"));
+    assert!(!showing("Mail", "docs.example/a"));
   }
 }

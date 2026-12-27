@@ -94,7 +94,8 @@ fn serve() -> std::io::Result<()> {
         Content::Image { .. } => None,
       });
       Reply {
-        ok: result.is_error != Some(true),
+        ok: result.is_error != Some(true)
+          && result.structured_content.as_ref().is_none_or(|answer| answer["status"] != "refused"),
         text: text.collect::<Vec<_>>().join("\n"),
         structured: result.structured_content.unwrap_or_default(),
       }
@@ -181,7 +182,7 @@ impl Engine {
 #[derive(Default)]
 struct Slot {
   stopped: watch::Sender<bool>,
-  engine: tokio::sync::Mutex<Option<Engine>>,
+  engine: Arc<tokio::sync::Mutex<Option<Engine>>>,
 }
 
 #[derive(Default)]
@@ -189,7 +190,45 @@ pub struct Engines {
   slots: Mutex<HashMap<String, Arc<Slot>>>,
 }
 
+// One order to the engine held, started where none runs. It is taken out while it works: an engine left with a
+// reply unread is dropped, never asked again.
+async fn exchange(held: &mut Option<Engine>, tool: &str, args: Value) -> Result<(u64, Value), Failure> {
+  let failed = |message: String| Failure {
+    message,
+    ..Failure::default()
+  };
+  let mut engine = match held.take() {
+    Some(engine) => engine,
+    None => Engine::start().map_err(|error| failed(format!("The engine did not start: {error}.")))?,
+  };
+  let order = Order {
+    tool: tool.to_owned(),
+    args,
+  };
+  let most = if tool == "browser_prepare" { PROMPT_MOST } else { CALL_MOST };
+  let reply = match timeout(most, engine.ask(&order)).await {
+    Ok(Ok(reply)) => reply,
+    Ok(Err(error)) => return Err(failed(format!("The engine stopped answering: {error}."))),
+    Err(_) => return Err(failed(format!("{tool} did not end in time."))),
+  };
+  let generation = engine.generation;
+  *held = Some(engine);
+  if reply.ok {
+    Ok((generation, reply.structured))
+  } else {
+    Err(Failure {
+      structured: reply.structured,
+      message: reply.text,
+    })
+  }
+}
+
 impl Engines {
+  fn slot(&self, key: &str) -> Arc<Slot> {
+    let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+    Arc::clone(slots.entry(key.to_owned()).or_default())
+  }
+
   /// Run `tool` in the controller's engine: the engine's generation and what the tool answered. With
   /// `generation`, only that engine is asked: another one numbers its controls anew.
   pub async fn call(
@@ -199,14 +238,7 @@ impl Engines {
     args: Value,
     generation: Option<u64>,
   ) -> Result<(u64, Value), Failure> {
-    let failed = |message: String| Failure {
-      message,
-      ..Failure::default()
-    };
-    let slot = {
-      let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-      Arc::clone(slots.entry(controller.to_owned()).or_default())
-    };
+    let slot = self.slot(controller);
     let mut stopped = slot.stopped.subscribe();
     let mut held = slot.engine.lock().await;
     if generation.is_some_and(|wanted| held.as_ref().is_none_or(|engine| engine.generation != wanted)) {
@@ -215,35 +247,27 @@ impl Engines {
         message: "That control was read by an engine that has ended; look again.".to_owned(),
       });
     }
-    // Taken out while it works: an engine left with a reply unread is dropped, never asked again.
-    let mut engine = match held.take() {
-      Some(engine) => engine,
-      None => Engine::start().map_err(|error| failed(format!("The engine did not start: {error}.")))?,
-    };
-    let order = Order {
-      tool: tool.to_owned(),
-      args,
-    };
-    let most = if tool == "browser_prepare" { PROMPT_MOST } else { CALL_MOST };
-    let reply = tokio::select! {
+    tokio::select! {
       biased;
-      _ = stopped.wait_for(|stopped| *stopped) => return Err(failed("The controller was stopped.".to_owned())),
-      reply = timeout(most, engine.ask(&order)) => reply,
-    };
-    let reply = match reply {
-      Ok(Ok(reply)) => reply,
-      Ok(Err(error)) => return Err(failed(format!("The engine stopped answering: {error}."))),
-      Err(_) => return Err(failed(format!("{tool} did not end in time."))),
-    };
-    let generation = engine.generation;
-    *held = Some(engine);
-    if reply.ok {
-      Ok((generation, reply.structured))
-    } else {
-      Err(Failure {
-        structured: reply.structured,
-        message: reply.text,
-      })
+      _ = stopped.wait_for(|stopped| *stopped) => Err(Failure {
+        message: "The controller was stopped.".to_owned(),
+        ..Failure::default()
+      }),
+      done = exchange(&mut held, tool, args) => done,
+    }
+  }
+
+  /// Run `tool` in an engine several callers share. A caller that leaves while it waits its turn sends nothing;
+  /// an order already sent runs to its end, so the engine and what it holds open stay.
+  pub async fn call_shared(&self, key: &str, tool: &'static str, args: Value) -> Result<Value, Failure> {
+    let mut held = Arc::clone(&self.slot(key).engine).lock_owned().await;
+    let sent = tokio::spawn(async move { exchange(&mut held, tool, args).await });
+    match sent.await {
+      Ok(done) => done.map(|(_, answer)| answer),
+      Err(error) => Err(Failure {
+        message: format!("The shared engine did not answer: {error}."),
+        ..Failure::default()
+      }),
     }
   }
 

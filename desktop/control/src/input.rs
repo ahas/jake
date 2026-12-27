@@ -41,6 +41,11 @@ impl From<Failure> for Refusal {
   }
 }
 
+/// Whether an input a hook heard is the person's own: the system marks the ones a program made with a flag.
+pub fn persons_own(flags: u32, made: u32) -> bool {
+  flags & made == 0
+}
+
 /// What a failed background delivery means: only the engine's own word that the window cannot be reached from
 /// behind asks for the real mouse and keyboard.
 pub fn unperformed(failure: Failure) -> Unperformed {
@@ -135,6 +140,15 @@ mod tests {
       structured,
       message: "refused".into(),
     })
+  }
+
+  #[test]
+  fn input_a_program_made_is_not_taken_for_the_persons() {
+    // The made-input flags of the keyboard and of the mouse hook.
+    for made in [0x10, 0x01] {
+      assert!(persons_own(0x80, made));
+      assert!(!persons_own(0x80 | made, made));
+    }
   }
 
   #[test]

@@ -56,7 +56,7 @@ fn site(url: &Url) -> Option<&str> {
 }
 
 // The same page, whichever scheme or `www.` an address bar leaves out. A fragment asked for is part of the page.
-fn same_page(shown: &Url, wanted: &Url) -> bool {
+pub fn same_page(shown: &Url, wanted: &Url) -> bool {
   site(shown) == site(wanted)
     && shown.path() == wanted.path()
     && shown.query() == wanted.query()

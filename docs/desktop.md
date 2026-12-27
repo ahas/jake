@@ -45,7 +45,8 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
   programs in one child process per controller (the app started with `--control-engine`), so that a cut is the
   end of a process. `open` goes on in an open window or browser where one serves the request.
 - **Input goes in from behind.** The engine tries UI Automation, window messages and touch or pen without
-  taking the keyboard or the person's cursor, and only where it answers `background_unavailable` are the real
+  taking the keyboard or the person's cursor, raising a covered window only where one must be seen, and only
+  where it answers `background_unavailable` are the real
   ones borrowed: after three still seconds, with a notice on screen, stopping at the person's first own input.
   No build draws the notice yet, so nothing is borrowed.
 - **A browser's current tab is worked over its debugging protocol** where the person turned remote debugging

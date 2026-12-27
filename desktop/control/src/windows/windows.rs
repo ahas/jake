@@ -21,10 +21,10 @@ use windows_sys::Win32::System::Threading::{
   OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
-  GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_SHOWNOACTIVATE,
-  SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync,
-  WS_EX_TOOLWINDOW,
+  EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
+  GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+  SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+  ShowWindowAsync, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -70,6 +70,13 @@ pub fn parse(id: &str) -> Result<(u64, u32), Refusal> {
     .filter(|&(hwnd, pid)| pid != std::process::id() && unsafe { IsWindow(handle(hwnd)) } != 0)
     .filter(|&(hwnd, pid)| process_of(hwnd) == pid)
     .ok_or_else(|| Refusal::coded(Code::Stale, format!("No window {id} is open now.")))
+}
+
+/// The window's class, by which some programs are told apart.
+pub fn class(hwnd: u64) -> String {
+  let mut class = [0u16; 256];
+  unsafe { GetClassNameW(handle(hwnd), class.as_mut_ptr(), class.len() as i32) };
+  text(&class)
 }
 
 /// Refuses while a secure desktop, a consent prompt or the lock screen, has the input.

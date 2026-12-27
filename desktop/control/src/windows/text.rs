@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::{Windows, windows};
+use super::{Windows, locked, windows};
 use crate::input::{Failure, unperformed};
 use crate::platform::{Refusal, Unperformed};
 use crate::text::{chord, page_events, pieces};
@@ -31,6 +31,13 @@ impl Windows {
     text: &str,
   ) -> Result<(), Unperformed> {
     let tab = self.tab(controller, open).await.map_err(Unperformed::Refused)?;
+    // A browser's page reports what it took; a window typed into from behind reports nothing, so its picture is
+    // watched.
+    let watched = match &tab {
+      Some(_) => None,
+      None => self.streams.feed(&open.window.id, open.hwnd).await.ok(),
+    };
+    let before = watched.as_ref().and_then(|feed| feed.current());
     for (at, piece) in pieces(text).into_iter().enumerate() {
       if let Some(tab) = &tab {
         let params = json!({ "text": piece });
@@ -38,7 +45,14 @@ impl Windows {
         sent.map_err(Unperformed::Refused)?;
         continue;
       }
-      let args = json!({ "text": piece });
+      let mut args = json!({ "text": piece, "literal": true });
+      // WPF takes text only into an element named.
+      if windows::class(open.hwnd).starts_with("HwndWrapper[")
+        && let Some((window, _, token)) = locked(&self.focus).get(controller).cloned()
+        && window == open.window.id
+      {
+        args["element_token"] = json!(token);
+      }
       if let Err(failure) = self.call(controller, open, "type_text", "background", args).await {
         return Err(match unperformed(failure) {
           // The real keyboard would type again what is already in.
@@ -48,6 +62,14 @@ impl Windows {
           other => other,
         });
       }
+    }
+    if let Some(feed) = watched
+      && !feed.moved_from(before.as_ref()).await
+    {
+      self.note(
+        controller,
+        "The text was sent and the window's picture did not change: look before going on.",
+      );
     }
     Ok(())
   }
@@ -79,7 +101,7 @@ impl Windows {
     text: &str,
   ) -> Result<(), Unperformed> {
     for piece in pieces(text) {
-      let args = json!({ "text": piece });
+      let args = json!({ "text": piece, "literal": true });
       self
         .call(controller, open, "type_text", "foreground", args)
         .await

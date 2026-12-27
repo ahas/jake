@@ -42,8 +42,10 @@ pub struct Windows {
   engines: Arc<engine::Engines>,
   streams: capture::Streams,
   browsers: browser::Browsers,
-  /// The controls each controller was last answered: an input names one by its id.
-  read: Mutex<HashMap<String, Vec<Element>>>,
+  /// The window and controls each controller was last answered: an input names a control by its id.
+  read: Mutex<HashMap<String, (String, Vec<Element>)>>,
+  /// The element each controller clicked last, by window.
+  focus: Mutex<HashMap<String, (String, u64, String)>>,
   notes: Mutex<HashMap<String, Vec<String>>>,
 }
 
@@ -64,6 +66,7 @@ impl Windows {
     self.engines.stop(controller);
     self.streams.forget(controller);
     locked(&self.read).remove(controller);
+    locked(&self.focus).remove(controller);
     locked(&self.notes).remove(controller);
   }
 
@@ -83,19 +86,28 @@ impl Windows {
     Ok(tab)
   }
 
-  // The tab now shown is one the tool opened; the one it opened in that window before is closed.
-  async fn retire(&self, controller: &str, window: &str) {
+  // The tab the tool opened in the window before, where it is still on screen as the tool left it: the only tab
+  // that may be closed once another takes its place.
+  async fn own_shown(&self, controller: &str, window: &str) -> Option<String> {
+    let opened = self.browsers.opened(window)?;
+    let (_, state) = self.state(controller, window).await.ok()?;
+    tabs::still_shown(&state, &opened).then_some(opened.name)
+  }
+
+  // The tab now shown is one the tool opened on `address`; the one named `before` is closed.
+  async fn retire(&self, controller: &str, window: &str, before: Option<String>, address: &Url) {
     let Ok((generation, state)) = self.state(controller, window).await else {
       return;
     };
-    let Some(shown) = tabs::shown(&state) else {
+    let Some(name) = tabs::shown(&state) else {
       return;
     };
-    let Some(before) = self.browsers.replaced(window, shown) else {
+    let address = address.to_string();
+    self.browsers.remember(window, tabs::Opened { name, address });
+    let (Some(before), Ok((hwnd, pid))) = (before, windows::parse(window)) else {
       return;
     };
-    let (Some(token), Ok((hwnd, pid))) = (tabs::close_button(&state, &before), windows::parse(window))
-    else {
+    let Some(token) = tabs::close_button(&state, &before) else {
       return;
     };
     let args = json!({ "pid": pid, "window_id": hwnd, "element_token": token });
@@ -112,12 +124,15 @@ impl Windows {
     input: &Input,
     mode: &str,
   ) -> Result<(), Unperformed> {
-    let read = locked(&self.read).get(controller).cloned().unwrap_or_default();
-    let places = input::places(input, &read).map_err(Unperformed::Refused)?;
-    // A move alone is the cursor's: it raises nothing.
-    if let Some(first) = places.first().filter(|_| !matches!(input, Input::Move { .. })) {
-      input::uncover(open.hwnd, first.at).map_err(Unperformed::Refused)?;
+    let (window, read) = locked(&self.read).get(controller).cloned().unwrap_or_default();
+    // Without its own window's controls, an input resolves only where it names none.
+    if window != open.window.id && input::places(input, &[], false).is_err() {
+      let message = "That control was read in another window; look at this one first.";
+      return Err(Unperformed::Refused(Refusal::coded(Code::Stale, message)));
     }
+    // LibreOffice's controls are clicked by moving the person's cursor, so it is given places alone.
+    let tokens = !windows::class(open.hwnd).starts_with("SAL");
+    let places = input::places(input, &read, tokens).map_err(Unperformed::Refused)?;
     // A control is asked of the engine that read it, and of no other.
     let generation = match input {
       Input::Click {
@@ -127,14 +142,39 @@ impl Windows {
       | Input::Wheel {
         at: Spot::Control(id),
         ..
-      } => input::parts(id).filter(|(_, token)| token.is_some()).map(|(generation, _)| generation),
+      } if tokens => {
+        input::parts(id).filter(|(_, token)| token.is_some()).map(|(generation, _)| generation)
+      }
       _ => None,
     };
+    locked(&self.focus).remove(controller);
     let mut target = input::named(open);
     target.insert("delivery_mode".to_owned(), json!(mode));
-    for (tool, args) in pointer_calls(input, &target, &places) {
-      let done = self.engines.call(controller, tool, Value::Object(args), generation).await;
-      done.map_err(unperformed)?;
+    let mut dragging = matches!(input, Input::Drag { .. }).then(|| input::Dragging::new(open.hwnd));
+    for (at, (tool, args)) in pointer_calls(input, &target, &places).into_iter().enumerate() {
+      let args = Value::Object(args);
+      let mut done =
+        self.engines.call(controller, tool, args.clone(), generation).await.map_err(unperformed);
+      // Only an input that must be seen is refused for being covered: then the window is raised, once.
+      let covered =
+        matches!(&done, Err(Unperformed::Refused(refusal)) if refusal.code == Some(Code::Covered));
+      if let Some(first) = places.first().filter(|_| covered) {
+        input::uncover(open.hwnd, first.at).map_err(Unperformed::Refused)?;
+        done = self.engines.call(controller, tool, args, generation).await.map_err(unperformed);
+      }
+      if at > 0 && matches!(done, Err(Unperformed::NeedsRealInput)) {
+        // The real wheel would turn again what has turned.
+        let message = "The window stopped taking the wheel part way through.";
+        return Err(Unperformed::Refused(Refusal::plain(message)));
+      }
+      done?;
+    }
+    if let Some(dragging) = &mut dragging {
+      dragging.done = true;
+    }
+    if let Some((generation, token)) = input::clicked(input) {
+      let focus = (open.window.id.clone(), generation, token);
+      locked(&self.focus).insert(controller.to_owned(), focus);
     }
     Ok(())
   }
@@ -266,6 +306,7 @@ impl Launch for Launcher<'_> {
         .await?;
       return Ok(window.to_owned());
     }
+    let before = self.platform.own_shown(self.controller, window).await;
     let titles: HashMap<&str, &str> =
       open.iter().map(|one| (one.window.id.as_str(), one.window.title.as_str())).collect();
     let args = json!({ "path": browser.path, "additional_arguments": [address.as_str()] });
@@ -281,7 +322,9 @@ impl Launch for Launcher<'_> {
       });
       for one in changed {
         if self.platform.shows(self.controller, &one.window.id, address).await {
-          self.platform.retire(self.controller, &one.window.id).await;
+          // Only a tab of the window the address landed in is closed.
+          let before = before.filter(|_| one.window.id == window);
+          self.platform.retire(self.controller, &one.window.id, before, address).await;
           return Ok(one.window.id);
         }
       }
@@ -344,7 +387,7 @@ impl Desktop for Windows {
     let read = self.state(controller, window).await;
     let found =
       read.map_or_else(|_| Vec::new(), |(generation, state)| elements(&state, [left, top], generation));
-    locked(&self.read).insert(controller.to_owned(), found.clone());
+    locked(&self.read).insert(controller.to_owned(), (window.to_owned(), found.clone()));
     Ok(found)
   }
 
@@ -375,7 +418,10 @@ impl Hands for Windows {
     let open = input::target(window).map_err(Unperformed::Refused)?;
     match input {
       Input::Type { text } => self.enter(controller, &open, text).await,
-      Input::Keys { keys } => self.press(controller, &open, keys).await,
+      Input::Keys { keys } => {
+        locked(&self.focus).remove(controller);
+        self.press(controller, &open, keys).await
+      }
       _ => self.point(controller, &open, input, "background").await,
     }
   }

@@ -3,14 +3,15 @@
 use serde_json::{Map, Value, json};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  GA_ROOTOWNER, GetAncestor, GetForegroundWindow, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE,
-  SWP_NOSIZE, SetWindowPos, WindowFromPoint,
+  GA_ROOT, GUITHREADINFO, GW_OWNER, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
+  GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
+  SWP_NOSIZE, SetWindowPos, WM_CANCELMODE, WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WindowFromPoint,
 };
 
 use super::windows::{self, Open};
 use crate::input::Place;
 use crate::platform::Refusal;
-use crate::wire::{Code, Element, Input, Spot};
+use crate::wire::{Button, Code, Element, Input, Spot};
 
 /// The window an input is for, once nothing about it bars the input.
 pub fn target(window: &str) -> Result<Open, Refusal> {
@@ -65,18 +66,89 @@ fn place(spot: &Spot, read: &[Element]) -> Result<Place, Refusal> {
 }
 
 /// The places a pointer input names, resolved against the controls the controller was last answered.
-pub fn places(input: &Input, read: &[Element]) -> Result<Vec<Place>, Refusal> {
+pub fn places(input: &Input, read: &[Element], tokens: bool) -> Result<Vec<Place>, Refusal> {
   let spots = match input {
     Input::Move { at } | Input::Click { at, .. } | Input::Wheel { at, .. } => vec![at],
     Input::Drag { from, to } => vec![from, to],
     Input::Type { .. } | Input::Keys { .. } => Vec::new(),
   };
-  spots.into_iter().map(|spot| place(spot, read)).collect()
+  let resolved = spots.into_iter().map(|spot| place(spot, read));
+  resolved
+    .map(|place| {
+      place.map(|place| Place {
+        token: place.token.filter(|_| tokens),
+        ..place
+      })
+    })
+    .collect()
+}
+
+/// The element a left click named, kept for typing into a window that takes text only by element.
+pub fn clicked(input: &Input) -> Option<(u64, String)> {
+  let Input::Click {
+    at: Spot::Control(id),
+    button: Button::Left,
+    ..
+  } = input
+  else {
+    return None;
+  };
+  parts(id).and_then(|(generation, token)| Some((generation, token?.to_owned())))
 }
 
 fn shows_at(hwnd: HWND, point: POINT) -> bool {
   let top = unsafe { WindowFromPoint(point) };
-  !top.is_null() && unsafe { GetAncestor(top, GA_ROOTOWNER) } == hwnd
+  if top.is_null() {
+    return false;
+  }
+  let mut window = unsafe { GetAncestor(top, GA_ROOT) };
+  while !window.is_null() {
+    if window == hwnd {
+      return true;
+    }
+    window = unsafe { GetWindow(window, GW_OWNER) };
+  }
+  false
+}
+
+/// A background drag under way. Dropped before it is done, a cut's doing, it lets the window's button go.
+pub struct Dragging {
+  window: HWND,
+  pub done: bool,
+}
+
+// A window handle is a name the system reads, usable from any thread.
+unsafe impl Send for Dragging {}
+
+impl Dragging {
+  pub fn new(hwnd: u64) -> Self {
+    Self {
+      window: hwnd as usize as HWND,
+      done: false,
+    }
+  }
+}
+
+impl Drop for Dragging {
+  fn drop(&mut self) {
+    if self.done {
+      return;
+    }
+    unsafe {
+      let mut thread: GUITHREADINFO = std::mem::zeroed();
+      thread.cbSize = size_of::<GUITHREADINFO>() as u32;
+      let read = GetGUIThreadInfo(GetWindowThreadProcessId(self.window, std::ptr::null_mut()), &mut thread);
+      // The window that holds the mouse is the one the button went down in.
+      let held = if read != 0 && !thread.hwndCapture.is_null() {
+        thread.hwndCapture
+      } else {
+        self.window
+      };
+      for up in [WM_LBUTTONUP, WM_RBUTTONUP, WM_MBUTTONUP, WM_CANCELMODE] {
+        PostMessageW(held, up, 0, 0);
+      }
+    }
+  }
 }
 
 /// Make sure the window is what is seen at `at`, raising it without the keyboard only where that covers nothing

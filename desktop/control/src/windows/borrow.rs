@@ -13,7 +13,8 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
   GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
   KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP,
-  MOUSEINPUT, SendInput, VK_CONTROL, VK_LBUTTON, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
+  MOUSEINPUT, SendInput, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_MENU,
+  VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -21,6 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
   MSLLHOOKSTRUCT, SetForegroundWindow, SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL,
 };
 
+use crate::input::persons_own;
 use crate::platform::Refusal;
 use crate::wire::{Button, Code, Input};
 
@@ -65,14 +67,14 @@ fn person() {
 }
 
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-  if code >= 0 && unsafe { (*(lparam as *const KBDLLHOOKSTRUCT)).flags } & LLKHF_INJECTED == 0 {
+  if code >= 0 && persons_own(unsafe { (*(lparam as *const KBDLLHOOKSTRUCT)).flags }, LLKHF_INJECTED) {
     person();
   }
   unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-  if code >= 0 && unsafe { (*(lparam as *const MSLLHOOKSTRUCT)).flags } & LLMHF_INJECTED == 0 {
+  if code >= 0 && persons_own(unsafe { (*(lparam as *const MSLLHOOKSTRUCT)).flags }, LLMHF_INJECTED) {
     person();
   }
   unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
@@ -142,6 +144,25 @@ fn down(key: u16) -> bool {
   unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
 }
 
+// The virtual key of a chord's main key, as far as one can be left held.
+fn main_key(name: &str) -> Option<u16> {
+  match name {
+    "enter" | "return" => Some(VK_RETURN),
+    "tab" => Some(VK_TAB),
+    "space" => Some(VK_SPACE),
+    "backspace" => Some(VK_BACK),
+    "delete" | "del" => Some(VK_DELETE),
+    "left" => Some(VK_LEFT),
+    "up" => Some(VK_UP),
+    "right" => Some(VK_RIGHT),
+    "down" => Some(VK_DOWN),
+    one if one.len() == 1 && one.as_bytes()[0].is_ascii_alphanumeric() => {
+      Some(u16::from(one.as_bytes()[0].to_ascii_uppercase()))
+    }
+    _ => None,
+  }
+}
+
 /// One borrowing. Dropped, however it ended, it lets go of what the input may have left held and gives the
 /// front back to the window the person had there.
 pub struct Lent {
@@ -175,7 +196,7 @@ impl Lent {
           "ctrl" | "control" => Some(VK_CONTROL),
           "shift" => Some(VK_SHIFT),
           "alt" => Some(VK_MENU),
-          _ => None,
+          other => main_key(other),
         })
         .collect(),
       _ => Vec::new(),
