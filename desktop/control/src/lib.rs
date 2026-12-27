@@ -9,6 +9,7 @@ pub mod open;
 pub mod panel;
 pub mod platform;
 pub mod registry;
+pub mod relay;
 mod serve;
 pub mod tabs;
 pub mod text;

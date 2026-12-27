@@ -623,3 +623,23 @@ async fn the_app_answers_by_a_cut_written_after_it_loaded_its_cuts() {
   let asked = line(&streams, &format!("{}\n", request("a", json!([{ "kind": "windows" }])))).await;
   assert_eq!(answer(asked).await["code"], "cut");
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_engine_leaves_only_once_it_has_been_still_long_enough() {
+  let (pc, control, streams, serving) = engine("idle");
+  let most = Duration::from_secs(60);
+  let idle = Arc::clone(&control);
+  tokio::spawn(async move { idle.leave_when_idle(most).await });
+  let held = line(&streams, &wanting("new", "a", typing("one", &["held"]))).await;
+  pc.until("a types held").await;
+  tokio::time::sleep(most * 10).await;
+  assert!(!serving.is_finished());
+
+  pc.release.notify_one();
+  assert_eq!(answer(held).await["ok"], true);
+  // Still attached for its presence, and then still for less than asked.
+  tokio::time::sleep(Duration::from_secs(150)).await;
+  assert!(!serving.is_finished());
+  tokio::time::sleep(most).await;
+  serving.await.unwrap();
+}

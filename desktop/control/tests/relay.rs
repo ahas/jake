@@ -1,0 +1,178 @@
+// The relay over a stand-in PC: who may have an engine started, and what is sent once.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use jake_control::platform::Refusal;
+use jake_control::relay::{Host, Session, admit, carry, may_start};
+use jake_control::wire::Code;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+use tokio::net::{TcpListener, TcpStream};
+
+/// A PC where each link answers with the next of `answers`, or breaks without one for none.
+#[derive(Default)]
+struct Pc {
+  answers: Mutex<Vec<Option<&'static str>>>,
+  held: bool,
+  sessions: Vec<Session>,
+  started: AtomicUsize,
+  sent: std::sync::Arc<AtomicUsize>,
+}
+
+impl Pc {
+  fn link(&self) -> DuplexStream {
+    let answer = self.answers.lock().unwrap().remove(0);
+    let sent = self.sent.clone();
+    let (near, far) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+      let mut far = BufReader::new(far);
+      let mut line = String::new();
+      if far.read_line(&mut line).await.unwrap_or(0) == 0 {
+        return;
+      }
+      sent.fetch_add(1, Ordering::Relaxed);
+      if let Some(code) = answer {
+        let _ = far.write_all(format!("{}\n", json!({ "code": code })).as_bytes()).await;
+      }
+    });
+    near
+  }
+}
+
+impl Host for Pc {
+  type Link = DuplexStream;
+
+  async fn open(&self) -> Result<Option<DuplexStream>, Refusal> {
+    Ok(self.held.then(|| self.link()))
+  }
+
+  fn sessions(&self) -> Result<Vec<Session>, Refusal> {
+    Ok(self.sessions.clone())
+  }
+
+  async fn start(&self) -> Result<DuplexStream, Refusal> {
+    self.started.fetch_add(1, Ordering::Relaxed);
+    Ok(self.link())
+  }
+}
+
+const OWN: Session = Session {
+  own: true,
+  on_screen: true,
+  locked: Some(false),
+};
+
+fn pc(held: bool, answers: &[Option<&'static str>]) -> Pc {
+  Pc {
+    answers: Mutex::new(answers.to_vec()),
+    held,
+    sessions: vec![OWN],
+    ..Pc::default()
+  }
+}
+
+// The answer's line, empty where the relay closed without one.
+async fn asked(pc: &Pc, engine: &str) -> String {
+  let (mut near, far) = tokio::io::duplex(4096);
+  let (reader, writer) = tokio::io::split(far);
+  near.write_all(format!("{}\n", json!({ "engine": engine })).as_bytes()).await.unwrap();
+  let answer = async {
+    let mut answer = String::new();
+    BufReader::new(near).read_line(&mut answer).await.unwrap();
+    answer
+  };
+  let carried = carry(pc, "new", BufReader::new(reader), writer);
+  tokio::pin!(carried, answer);
+  tokio::select! {
+    answer = &mut answer => answer,
+    () = &mut carried => answer.await,
+  }
+}
+
+fn code(answer: &str) -> Value {
+  serde_json::from_str::<Value>(answer).unwrap()["code"].clone()
+}
+
+#[test]
+fn an_engine_starts_only_for_the_own_account_at_an_unlocked_screen() {
+  let other = Session { own: false, ..OWN };
+  let locked = Session {
+    locked: Some(true),
+    ..OWN
+  };
+  let unknown = Session {
+    locked: None,
+    ..OWN
+  };
+  let away = Session {
+    on_screen: false,
+    ..OWN
+  };
+  let refused = |sessions: &[Session]| may_start(sessions).err().and_then(|refusal| refusal.code);
+  assert_eq!(
+    refused(&[
+      OWN,
+      Session {
+        on_screen: false,
+        ..other
+      }
+    ]),
+    None
+  );
+  assert_eq!(refused(&[locked]), Some(Code::Locked));
+  assert_eq!(refused(&[unknown]), Some(Code::EngineNotStarted));
+  assert_eq!(refused(&[away]), Some(Code::Locked));
+  assert_eq!(refused(&[away, other]), Some(Code::OtherPerson));
+  assert_eq!(
+    refused(&[Session {
+      on_screen: false,
+      ..other
+    }]),
+    Some(Code::SignedOut)
+  );
+  assert_eq!(refused(&[]), Some(Code::SignedOut));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_session_and_another_version_start_nothing_and_send_nothing() {
+  let mut nobody = pc(false, &[]);
+  nobody.sessions.clear();
+  assert_eq!(code(&asked(&nobody, "new").await), "signed-out");
+  let older = pc(true, &[]);
+  assert_eq!(code(&asked(&older, "newer").await), "engine-outdated");
+  assert_eq!(nobody.started.load(Ordering::Relaxed) + older.sent.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outdated_answer_is_asked_again_once() {
+  let once = pc(false, &[Some("engine-outdated"), Some("done")]);
+  assert_eq!(code(&asked(&once, "new").await), "done");
+  assert_eq!((once.started.load(Ordering::Relaxed), once.sent.load(Ordering::Relaxed)), (2, 2));
+
+  let twice = pc(true, &[Some("engine-outdated"), Some("engine-outdated"), Some("done")]);
+  assert_eq!(code(&asked(&twice, "new").await), "engine-outdated");
+  assert_eq!(twice.sent.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_link_that_breaks_after_the_request_is_not_sent_again_and_answers_nothing() {
+  let broken = pc(true, &[None, Some("done")]);
+  assert_eq!(asked(&broken, "new").await, "");
+  assert_eq!(broken.sent.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn a_caller_with_the_wrong_token_is_not_admitted() {
+  for (sent, admitted) in [("secret", true), ("guess", false)] {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    let caller = tokio::spawn(async move {
+      let mut stream = TcpStream::connect(at).await.unwrap();
+      stream.write_all(format!("{sent}\n").as_bytes()).await.unwrap();
+      let _ = stream.read_to_end(&mut Vec::new()).await;
+    });
+    assert_eq!(admit(listener, "secret").await.is_some(), admitted, "{sent}");
+    caller.await.unwrap();
+  }
+}

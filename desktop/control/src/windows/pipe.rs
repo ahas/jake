@@ -2,20 +2,23 @@
 // turns and borrowing are never split in two.
 
 use std::io;
+use std::os::windows::io::AsRawHandle as _;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions};
 use tokio::time::{Instant, sleep, timeout};
 use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-  ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+  ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+  SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-  GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+  GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+  TOKEN_QUERY, TOKEN_USER, TokenUser,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -40,6 +43,68 @@ pub struct Pipe {
 /// The pipe's name for this user.
 pub fn name() -> io::Result<String> {
   Ok(named(&user()?))
+}
+
+/// A connection to whoever holds the pipe, refused where that is another user's.
+pub fn open(name: &str) -> io::Result<NamedPipeClient> {
+  let client = ClientOptions::new().open(name)?;
+  if owner(&client)? != user()? {
+    let why = "The pipe is another user's.";
+    return Err(io::Error::new(io::ErrorKind::PermissionDenied, why));
+  }
+  Ok(client)
+}
+
+// The SID's string of the user who made the pipe: only that user can have named themselves its owner.
+fn owner(pipe: &NamedPipeClient) -> io::Result<String> {
+  let mut sid: PSID = null_mut();
+  let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+  // SAFETY: the handle is the open client's; the descriptor the system writes holds the SID and is freed below.
+  unsafe {
+    let failed = GetSecurityInfo(
+      pipe.as_raw_handle(),
+      SE_KERNEL_OBJECT,
+      OWNER_SECURITY_INFORMATION,
+      &mut sid,
+      null_mut(),
+      null_mut(),
+      null_mut(),
+      &mut descriptor,
+    );
+    if failed != 0 {
+      return Err(io::Error::from_raw_os_error(failed as i32));
+    }
+    let written = sid_string(sid);
+    LocalFree(descriptor);
+    written
+  }
+}
+
+// SAFETY: `sid` points to a SID for the length of the call.
+unsafe fn sid_string(sid: PSID) -> io::Result<String> {
+  let mut text = null_mut();
+  // SAFETY: the string the system writes is read to its NUL and freed.
+  unsafe {
+    if ConvertSidToStringSidW(sid, &mut text) == 0 {
+      return Err(io::Error::last_os_error());
+    }
+    let written = wide_string(text);
+    LocalFree(text.cast());
+    Ok(written)
+  }
+}
+
+/// The words of a NUL-ended string of the system's.
+///
+/// # Safety
+///
+/// `text` points to such a string.
+pub(super) unsafe fn wide_string(text: *const u16) -> String {
+  // SAFETY: read up to the NUL the caller promises.
+  unsafe {
+    let length = (0..).take_while(|&at| *text.add(at) != 0).count();
+    String::from_utf16_lossy(std::slice::from_raw_parts(text, length))
+  }
 }
 
 fn named(user: &str) -> String {
@@ -85,7 +150,7 @@ pub async fn take() -> Result<Pipe, String> {
 
 // Whether the holder agreed; none where it answered nothing that reads.
 async fn ask_to_yield(name: &str) -> io::Result<Option<bool>> {
-  let mut holder = BufReader::new(ClientOptions::new().open(name)?);
+  let mut holder = BufReader::new(open(name)?);
   let mut line = String::new();
   let asked = async {
     holder.write_all(YIELD.as_bytes()).await?;
@@ -119,7 +184,7 @@ impl Pipe {
 
 // An instance only this user can open, from this PC alone, and that no child process inherits.
 fn instance(name: &str, user: &str, first: bool) -> io::Result<NamedPipeServer> {
-  let access: Vec<u16> = format!("D:P(A;;GA;;;{user})").encode_utf16().chain([0]).collect();
+  let access: Vec<u16> = format!("O:{user}D:P(A;;GA;;;{user})").encode_utf16().chain([0]).collect();
   let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
   // SAFETY: the text is NUL-ended, and the descriptor the system writes is freed below.
   let converted = unsafe {
@@ -151,7 +216,7 @@ fn instance(name: &str, user: &str, first: bool) -> io::Result<NamedPipeServer> 
 }
 
 // The string form of the user's SID this process runs as.
-fn user() -> io::Result<String> {
+pub(super) fn user() -> io::Result<String> {
   let mut token = null_mut();
   // SAFETY: the handle written is closed below.
   if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
@@ -168,17 +233,6 @@ fn user() -> io::Result<String> {
   // SAFETY: the handle was opened above and is used no further.
   unsafe { CloseHandle(token) };
   read?;
-  let mut text = null_mut();
-  // SAFETY: the buffer holds a TOKEN_USER whose SID points into it; the string the system writes is read to
-  // its NUL and freed.
-  unsafe {
-    let sid = (*held.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-    if ConvertSidToStringSidW(sid, &mut text) == 0 {
-      return Err(io::Error::last_os_error());
-    }
-    let written = (0..).take_while(|&at| *text.add(at) != 0).count();
-    let user = String::from_utf16_lossy(std::slice::from_raw_parts(text, written));
-    LocalFree(text.cast());
-    Ok(user)
-  }
+  // SAFETY: the buffer holds a TOKEN_USER whose SID points into it.
+  unsafe { sid_string((*held.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
 }

@@ -36,6 +36,8 @@ const RECHECK: Duration = Duration::from_secs(3);
 const STILL_MOST: Duration = Duration::from_secs(30);
 /// How long a caller is given to close once its answer is written.
 const CLOSE_MOST: Duration = Duration::from_secs(10);
+/// How often an engine looks whether it is still.
+const IDLE_POLL: Duration = Duration::from_secs(10);
 
 /// Whether a resident engine is leaving, and the requests and presses still under way.
 #[derive(Default)]
@@ -186,6 +188,26 @@ impl<P: Platform> Control<P> {
   /// Resolves once a resident engine is leaving and everything under way is done.
   pub async fn left(&self) {
     let _ = self.duty.subscribe().wait_for(|duty| duty.leaving && duty.under_way == 0).await;
+  }
+
+  /// Leave once nobody has been attached and no panel has stood for `most`, with nothing under way.
+  pub async fn leave_when_idle(&self, most: Duration) {
+    let mut still_since = Instant::now();
+    loop {
+      sleep(IDLE_POLL).await;
+      if self.standing().visible {
+        still_since = Instant::now();
+      } else if still_since.elapsed() >= most {
+        let leaves = self.duty.send_if_modified(|duty| {
+          let still = duty.under_way == 0 && !self.attached();
+          duty.leaving |= still;
+          still
+        });
+        if leaves {
+          return;
+        }
+      }
+    }
   }
 
   fn yield_asked(&self) -> Answer {

@@ -209,6 +209,9 @@ pub enum Code {
   UnsupportedPlatform,
   HumanCheck,
   EngineOutdated,
+  SignedOut,
+  OtherPerson,
+  EngineNotStarted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

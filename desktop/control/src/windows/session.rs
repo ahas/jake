@@ -7,15 +7,14 @@ use tokio::sync::watch;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
-  NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK,
-  WTS_SESSIONSTATE_UNLOCK, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
-  WTSRegisterSessionNotification, WTSSessionInfoEx,
+  NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SESSION, WTSRegisterSessionNotification,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, HWND_MESSAGE, MSG, RegisterClassW,
   WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
+use super::sessions;
 use crate::platform::LockNews;
 
 type Tell = Box<dyn Fn(LockNews) + Send + Sync>;
@@ -93,28 +92,5 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 
 /// Whether this session is locked now, where the system says.
 fn locked_now() -> Option<bool> {
-  let mut buffer = null_mut();
-  let mut length = 0u32;
-  // SAFETY: the system writes a buffer of its own, read here as the structure the class names and
-  // freed with the call that frees it.
-  unsafe {
-    if WTSQuerySessionInformationW(
-      WTS_CURRENT_SERVER_HANDLE,
-      WTS_CURRENT_SESSION,
-      WTSSessionInfoEx,
-      &mut buffer,
-      &mut length,
-    ) == 0
-    {
-      return None;
-    }
-    let info = &*(buffer as *const WTSINFOEXW);
-    let flags = (info.Level == 1).then_some(info.Data.WTSInfoExLevel1.SessionFlags as u32);
-    WTSFreeMemory(buffer.cast());
-    match flags? {
-      WTS_SESSIONSTATE_LOCK => Some(true),
-      WTS_SESSIONSTATE_UNLOCK => Some(false),
-      _ => None,
-    }
-  }
+  sessions::told(WTS_CURRENT_SESSION)?.locked
 }

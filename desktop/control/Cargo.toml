@@ -4,20 +4,37 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+# The engine a PC with no desktop app runs, and the relay a connection to it starts.
+[[bin]]
+name = "bmo-control"
+path = "src/main.rs"
+
+[[bin]]
+name = "bmo-control-relay"
+path = "src/bin/bmo-control-relay.rs"
+
 [dependencies]
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 unicode-normalization = "0.1"
 url = "2.5"
 
 [target.'cfg(windows)'.dependencies]
 cua-driver-core = { git = "https://github.com/trycua/cua", rev = "5ec156b9ffb5508857bfe5e04b1de6332cbbfb96" }
 platform-windows = { git = "https://github.com/trycua/cua", rev = "5ec156b9ffb5508857bfe5e04b1de6332cbbfb96" }
-tokio = { version = "1", features = ["io-util", "net", "process", "rt"] }
+tokio = { version = "1", features = ["io-std", "io-util", "net", "process", "rt", "rt-multi-thread"] }
 windows-capture = "2"
+# The desktop shell's COM interfaces, which `windows-sys` does not carry.
+windows = { version = "0.61", features = [
+  "Win32_System_Com",
+  "Win32_System_Ole",
+  "Win32_System_Variant",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
