@@ -169,8 +169,9 @@ mod tests {
 
   #[test]
   fn text_goes_in_as_composed_syllables_in_pieces() {
-    // A Hangul syllable sent as its two letters.
-    assert_eq!(pieces("\u{1112}\u{1161}"), ["\u{d558}"]);
+    // A Hangul syllable sent as its two letters, named by their code points.
+    let of = |points: &[u32]| points.iter().filter_map(|point| char::from_u32(*point)).collect::<String>();
+    assert_eq!(pieces(&of(&[0x1112, 0x1161])), [of(&[0xd558])]);
     let long = "a".repeat(PIECE + 1);
     assert_eq!(pieces(&long).iter().map(String::len).collect::<Vec<_>>(), [PIECE, 1]);
   }
