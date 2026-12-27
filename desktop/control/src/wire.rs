@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 /// The version of the request this app reads.
 const VERSION: u32 = 1;
+const WAIT_MOST_MS: u64 = 600_000;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +24,20 @@ impl Request {
       serde_json::from_slice(line).map_err(|error| format!("The request does not read: {error}."))?;
     if request.version != VERSION {
       return Err(format!("This app reads version {VERSION} of the request, not {}.", request.version));
+    }
+    if request.wait_ms > WAIT_MOST_MS {
+      return Err(format!("waitMs is at most {WAIT_MOST_MS}."));
+    }
+    for action in &request.actions {
+      match action {
+        Action::Input(Input::Click { count, .. }) if !(1..=3).contains(count) => {
+          return Err("A click's count is 1 to 3.".to_owned());
+        }
+        Action::Input(Input::Keys { keys }) if keys.is_empty() => {
+          return Err("keys names at least one key.".to_owned());
+        }
+        _ => {}
+      }
     }
     Ok(request)
   }
@@ -222,4 +237,104 @@ pub struct Answer {
   pub whole: Option<String>,
   pub changes: Vec<Change>,
   pub holders: Vec<Holder>,
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use serde_json::{Value, json};
+
+  fn read(action: Value, wait: u64) -> Result<Request, String> {
+    let request = json!({
+      "version": 1,
+      "controller": { "key": "a", "label": "A", "role": "worker" },
+      "actions": [action],
+      "waitMs": wait,
+    });
+    Request::read(request.to_string().as_bytes())
+  }
+
+  #[test]
+  fn each_action_the_tool_sends_reads_and_one_past_its_bounds_does_not() {
+    let point = || Spot::Point { x: 1, y: 2 };
+    let named = || Spot::Control("c".into());
+    let input = |input| format!("{:?}", Action::Input(input));
+    let sent = [
+      (json!({ "kind": "windows" }), format!("{:?}", Action::Windows)),
+      (json!({ "kind": "view" }), format!("{:?}", Action::View)),
+      (json!({ "kind": "wait" }), format!("{:?}", Action::Wait)),
+      (json!({ "kind": "done" }), format!("{:?}", Action::Done)),
+      (
+        json!({ "kind": "window", "id": "w" }),
+        format!("{:?}", Action::Window { id: "w".into() }),
+      ),
+      (
+        json!({ "kind": "open", "program": "editor" }),
+        format!("{:?}", Action::Open(Target::Program("editor".into()))),
+      ),
+      (
+        json!({ "kind": "open", "address": "example.com" }),
+        format!("{:?}", Action::Open(Target::Address("example.com".into()))),
+      ),
+      (json!({ "kind": "move", "control": "c" }), input(Input::Move { at: named() })),
+      (
+        json!({ "kind": "click", "x": 1, "y": 2 }),
+        input(Input::Click {
+          at: point(),
+          button: Button::Left,
+          count: 1,
+        }),
+      ),
+      (
+        json!({ "kind": "click", "control": "c", "button": "right", "count": 3 }),
+        input(Input::Click {
+          at: named(),
+          button: Button::Right,
+          count: 3,
+        }),
+      ),
+      (
+        json!({ "kind": "wheel", "x": 1, "y": 2, "dy": -3 }),
+        input(Input::Wheel {
+          at: point(),
+          dx: 0,
+          dy: -3,
+        }),
+      ),
+      (
+        json!({ "kind": "drag", "from": { "x": 1, "y": 2 }, "to": { "control": "c" } }),
+        input(Input::Drag {
+          from: point(),
+          to: named(),
+        }),
+      ),
+      (
+        json!({ "kind": "type", "text": "한글" }),
+        input(Input::Type {
+          text: "한글".into(),
+        }),
+      ),
+      (
+        json!({ "kind": "keys", "keys": ["ctrl", "l"] }),
+        input(Input::Keys {
+          keys: vec!["ctrl".into(), "l".into()],
+        }),
+      ),
+    ];
+    for (action, expected) in sent {
+      let request = read(action.clone(), 600_000).unwrap_or_else(|why| panic!("{action}: {why}"));
+      assert_eq!(format!("{:?}", request.actions[0]), expected, "{action}");
+    }
+
+    for action in [
+      json!({ "kind": "click", "x": 1, "y": 2, "count": 0 }),
+      json!({ "kind": "click", "x": 1, "y": 2, "count": 4 }),
+      json!({ "kind": "click", "x": 1, "y": 2, "control": "c" }),
+      json!({ "kind": "keys", "keys": [] }),
+      json!({ "kind": "open" }),
+    ] {
+      assert!(read(action.clone(), 0).is_err(), "{action}");
+    }
+    assert!(read(json!({ "kind": "view" }), 600_001).is_err());
+  }
 }

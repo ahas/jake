@@ -69,6 +69,11 @@ impl Registry {
   /// A call of the controller under way; its turn and presence count down once the call is dropped.
   pub fn enter(&self, key: &str) -> Call<'_> {
     let mut state = self.state();
+    // A turn that still stands holds for as long as this call runs, whether the call touches its window or not.
+    state.expire_turns(Instant::now());
+    for turn in state.turns.values_mut().filter(|turn| turn.controller.key == key) {
+      turn.until = None;
+    }
     let present = state.present.entry(key.to_owned()).or_default();
     present.calls += 1;
     present.done = false;
@@ -343,6 +348,19 @@ mod tests {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(registry.expire(), ["a"]);
     assert!(registry.attached().is_empty());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_window_stays_held_through_a_later_call_that_never_asks_for_it_again() {
+    let registry = Registry::default();
+    let call = registry.enter("a");
+    registry.turn(&controller("a"), "w", Duration::ZERO).await.unwrap();
+    drop(call);
+
+    let _later = registry.enter("a");
+    tokio::time::sleep(TURN * 2).await;
+    let _other = registry.enter("b");
+    assert_eq!(registry.turn(&controller("b"), "w", Duration::ZERO).await, Err(Some(controller("a"))));
   }
 
   #[test]

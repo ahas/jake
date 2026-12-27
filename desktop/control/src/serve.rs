@@ -226,11 +226,14 @@ impl<P: Platform> Control<P> {
           return Err(Refusal::coded(Code::Stale, format!("No window {id} is open now.")));
         }
         self.take(controller, id, wait).await?;
-        let opened = Opened {
-          window: id.clone(),
-          tab: None,
-        };
-        self.registry.remember(key, opened);
+        // The window chosen again keeps the tab it was left on.
+        if self.registry.remembered(key).is_none_or(|last| last.window != *id) {
+          let opened = Opened {
+            window: id.clone(),
+            tab: None,
+          };
+          self.registry.remember(key, opened);
+        }
       }
       Action::Open(target) => {
         let last = self.registry.remembered(key);
