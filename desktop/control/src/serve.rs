@@ -139,7 +139,13 @@ impl<P: Platform> Control<P> {
     S: AsyncRead + AsyncWrite + Send + 'static,
   {
     #[cfg(windows)]
-    match crate::windows::pipe::take().await {
+    let pipe = crate::windows::pipe::take().await;
+    // What the engine wrote while it left stands, before any caller is answered.
+    if let Some(reason) = self.cuts.reload() {
+      tell("control-cuts-unread", reason);
+    }
+    #[cfg(windows)]
+    match pipe {
       Ok(pipe) => {
         let (control, tell) = (Arc::clone(&self), tell.clone());
         tokio::spawn(async move {
@@ -149,10 +155,6 @@ impl<P: Platform> Control<P> {
         });
       }
       Err(reason) => tell("control-pipe-unheld", reason),
-    }
-    // What the engine wrote while it left stands.
-    if let Some(reason) = self.cuts.reload() {
-      tell("control-cuts-unread", reason);
     }
     self.serve(streams).await;
   }

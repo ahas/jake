@@ -611,3 +611,15 @@ async fn a_cut_kept_at_the_old_place_holds_once_moved() {
   assert!(!old.exists());
   assert!(Cuts::load(new).0.is_cut("a"));
 }
+
+#[tokio::test(start_paused = true)]
+async fn the_app_answers_by_a_cut_written_after_it_loaded_its_cuts() {
+  let path = kept("reload");
+  let (_lock, locked) = watch::channel(false);
+  let control = Control::new(Pc::default(), Cuts::load(path.clone()).0, locked);
+  Cuts::load(path).0.cut("a", "A").unwrap();
+  let (streams, handed) = mpsc::unbounded_channel();
+  tokio::spawn(control.serve_app(handed, |_, _| {}));
+  let asked = line(&streams, &format!("{}\n", request("a", json!([{ "kind": "windows" }])))).await;
+  assert_eq!(answer(asked).await["code"], "cut");
+}

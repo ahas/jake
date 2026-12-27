@@ -103,8 +103,9 @@ impl Pipe {
     loop {
       let connected = tokio::select! {
         biased;
-        () = control.leaving() => return Ok(()),
+        // A caller already connected is handed on, to be told the engine is leaving.
         connected = self.next.connect() => connected,
+        () = control.leaving() => return Ok(()),
       };
       // The next instance stands before this one is handed on, so the name never goes free between callers.
       let next = instance(&self.name, &self.user, false)?;
