@@ -5,11 +5,11 @@ use serde_json::Value;
 use crate::open::web_address;
 use crate::wire::{Element, Rect};
 
-fn rows<'a>(state: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
+pub(crate) fn rows<'a>(state: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
   state[key].as_array().into_iter().flatten()
 }
 
-fn text<'a>(row: &'a Value, key: &str) -> &'a str {
+pub(crate) fn text<'a>(row: &'a Value, key: &str) -> &'a str {
   row[key].as_str().unwrap_or_default().trim()
 }
 
@@ -25,7 +25,7 @@ fn name(row: &Value) -> String {
   }
 }
 
-fn element(row: &Value, id: String, origin: [i32; 2]) -> Option<Element> {
+pub(crate) fn element(row: &Value, id: String, origin: [i32; 2]) -> Option<Element> {
   let frame = |key: &str| row["frame"][key].as_f64().map(|at| at.round() as i32);
   let (width, height) = (frame("w")?, frame("h")?);
   (width > 0 && height > 0).then_some(Element {

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
+use crate::check::Found;
 use crate::panel::{Order, Standing};
 use crate::wire::{Change, Code, Controller, Element, Input, Target, Window};
 
@@ -60,6 +61,8 @@ pub struct Pictures {
 pub struct Reading {
   /// It reports no control of its own, as a game's window does.
   pub bare: bool,
+  /// The check for a person it shows.
+  pub check: Option<Found>,
 }
 
 pub trait Desktop {
@@ -143,6 +146,11 @@ pub trait Hands {
 pub trait Cursors {
   /// Show the controller's cursor and name by the window it takes; one already standing stays where it is.
   fn appear(&self, controller: &Controller, window: &str);
+
+  /// Bring the window forward, without the keyboard, and take the controller's cursor to `at` of its picture,
+  /// pressing nothing: what the person is asked about stands before them.
+  fn present(&self, controller: &Controller, window: &str, at: [i32; 2])
+  -> impl Future<Output = ()> + Send;
 
   /// The controller detached: its cursor goes, and whatever the platform keeps for it.
   fn leave(&self, controller: &str);
@@ -253,6 +261,8 @@ impl Hands for Unsupported {
 
 impl Cursors for Unsupported {
   fn appear(&self, _: &Controller, _: &str) {}
+
+  async fn present(&self, _: &Controller, _: &str, _: [i32; 2]) {}
 
   fn leave(&self, _: &str) {}
 

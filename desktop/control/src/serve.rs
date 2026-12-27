@@ -11,11 +11,12 @@ use tokio::io::{
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::check::{Checks, Shown, Stage, refusal};
 use crate::cuts::Cuts;
 use crate::panel::{Order, Standing};
-use crate::platform::{Opened, Platform, Refusal, Unperformed};
+use crate::platform::{Opened, Platform, Reading, Refusal, Unperformed};
 use crate::registry::{PRESENCE, Registry};
-use crate::wire::{Action, Answer, Code, Controller, Input, Opening, Request};
+use crate::wire::{Action, Answer, Button, Code, Controller, Input, Opening, Request, Role, Spot};
 
 /// The port the app serves through its agent.
 pub const PORT: u16 = 7575;
@@ -26,12 +27,15 @@ const REQUEST_WAIT: Duration = Duration::from_secs(30);
 const STILL: Duration = Duration::from_secs(3);
 /// How often the panel is brought up to what stands.
 const REFRESH: Duration = Duration::from_millis(300);
+/// How often a check nobody is reading is read again, so one the person answered leaves the panel.
+const RECHECK: Duration = Duration::from_secs(3);
 
 /// The PC's controls as every caller reaches them.
 pub struct Control<P> {
   platform: P,
   registry: Registry,
   cuts: Cuts,
+  checks: Checks,
   locked: watch::Receiver<bool>,
   // When the person last cut, or a cut controller last asked: the panel stays up for them to take it back.
   cut_at: Mutex<Option<Instant>>,
@@ -44,6 +48,7 @@ impl<P: Platform> Control<P> {
       platform,
       registry: Registry::default(),
       cuts,
+      checks: Checks::default(),
       locked,
       cut_at: Mutex::default(),
       unsaved: AtomicBool::new(false),
@@ -87,8 +92,19 @@ impl<P: Platform> Control<P> {
       .collect();
     attached.sort();
     let recent = self.cut_at().is_some_and(|at| at.elapsed() < PRESENCE);
+    let held = self.checks.all();
+    let asked = |stage| {
+      held
+        .iter()
+        .filter(move |held| held.shown.state == stage)
+        .map(|held| (held.shown.id.clone(), held.finder.label.clone()))
+        .collect::<Vec<_>>()
+    };
+    let (waiting, handed) = (asked(Stage::Waiting), asked(Stage::Person));
     Standing {
-      visible: !attached.is_empty() || recent,
+      visible: !attached.is_empty() || recent || !waiting.is_empty() || !handed.is_empty(),
+      checks: waiting,
+      handed,
       attached,
       cut: self.cuts.named().into_iter().collect(),
       all: self.cuts.all(),
@@ -97,8 +113,12 @@ impl<P: Platform> Control<P> {
   }
 
   /// Do what the person ordered on their own screen.
-  pub async fn obey(&self, order: Order) -> std::io::Result<()> {
+  pub async fn obey(self: &Arc<Self>, order: Order) -> std::io::Result<()> {
     let done = match order {
+      Order::Approve { id } => {
+        self.press_for_person(&id).await;
+        return Ok(());
+      }
       Order::Cut { key, label } => self.cut(&key, &label).await,
       Order::CutAll => self.cut_all().await,
       Order::Allow { key } => self.cuts.allow(&key),
@@ -113,18 +133,127 @@ impl<P: Platform> Control<P> {
     done
   }
 
+  // The yes given on the panel: the press is made as the controller that came upon the check, under every bar a
+  // call of its stands under. What refuses it leaves the check waiting on the panel.
+  async fn press_for_person(self: &Arc<Self>, id: &str) {
+    let Some(held) = self.checks.get(id) else {
+      return;
+    };
+    let key = held.finder.key.clone();
+    let lane = self.registry.lane(&key);
+    let pressed = async {
+      let _lane = lane.lock().await;
+      let _call = self.registry.enter(&key);
+      self.registry.name(&key, &held.finder.label);
+      self.take(&held.finder, &held.window, STILL).await?;
+      // The person's hand has just been on the panel; a borrowing waits until it is still.
+      sleep(STILL).await;
+      self.press_check(&held.finder, &held.window, id).await
+    };
+    let stopped = tokio::select! {
+      biased;
+      _ = self.barred(&key) => true,
+      _ = pressed => false,
+    };
+    if stopped {
+      self.platform.halt(&key).await;
+      if self.registry.borrows(&key) {
+        self.platform.returned();
+      }
+    }
+    self.tidy(&key);
+  }
+
+  // Read the window for a check and bring a new one before the person. A window that does not read keeps the
+  // check it held.
+  async fn checked(
+    &self,
+    controller: &Controller,
+    window: &str,
+    reading: Option<&Reading>,
+  ) -> Option<Shown> {
+    let Some(reading) = reading else {
+      return self.checks.on(window);
+    };
+    let (shown, fresh) = self.checks.see(window, reading.check.clone(), controller)?;
+    if fresh {
+      let [x, y, width, height] = shown.rect;
+      self.platform.present(controller, window, [x + width / 2, y + height / 2]).await;
+    }
+    Some(shown)
+  }
+
+  // The one press a yes gives, on the check and page it was given for.
+  async fn press_check(&self, controller: &Controller, window: &str, id: &str) -> Result<(), Refusal> {
+    let reading = self.platform.reading(window).await;
+    let Some(reading) = reading else {
+      return Err(Refusal::plain("The window could not be read again, so nothing was pressed."));
+    };
+    self.checked(controller, window, Some(&reading)).await;
+    if self.checks.get(id).is_none_or(|held| held.window != window) {
+      return Err(Refusal::coded(
+        Code::Stale,
+        "The page or its check changed, so the yes no longer holds.",
+      ));
+    }
+    let ([x, y, width, height], pressing) = self.checks.press(id)?;
+    let click = Input::Click {
+      at: Spot::Point {
+        x: x + width / 2,
+        y: y + height / 2,
+      },
+      button: Button::Left,
+      count: 1,
+    };
+    // A browser may drop a click from behind and say it was sent, which only the picture tells.
+    let pressed = self.input(controller, window, &click, true).await;
+    if pressed.is_err() {
+      pressing.refused();
+    }
+    pressed
+  }
+
+  async fn recheck(&self) {
+    let Ok(windows) = self.platform.windows().await else {
+      return;
+    };
+    for held in self.checks.all() {
+      if !windows.iter().any(|window| window.id == held.window) {
+        self.checks.close(&held.window);
+        continue;
+      }
+      let reading = self.platform.reading(&held.window).await;
+      self.checked(&held.finder, &held.window, reading.as_ref()).await;
+      // Nobody stays to take away a cursor brought up for one who left.
+      if !self.registry.present(&held.finder.key) {
+        self.platform.leave(&held.finder.key);
+      }
+    }
+  }
+
   async fn show(self: Arc<Self>, mut orders: mpsc::UnboundedReceiver<Order>) {
     let mut shown = Standing::default();
+    let mut rechecked = Instant::now();
     loop {
       tokio::select! {
         order = orders.recv() => {
           let Some(order) = order else {
             return;
           };
-          // The panel says so where it could not be written.
-          let _ = self.obey(order).await;
+          // A press takes seconds, and a cut must not wait behind it.
+          if matches!(order, Order::Approve { .. }) {
+            let control = Arc::clone(&self);
+            tokio::spawn(async move { control.obey(order).await });
+          } else {
+            // The panel says so where it could not be written.
+            let _ = self.obey(order).await;
+          }
         }
         () = sleep(REFRESH) => {}
+      }
+      if rechecked.elapsed() >= RECHECK {
+        rechecked = Instant::now();
+        self.recheck().await;
       }
       let standing = self.standing();
       if standing != shown {
@@ -301,6 +430,26 @@ impl<P: Platform> Control<P> {
         self.chosen(key)?;
       }
       Action::Done => self.registry.done(key),
+      Action::Approve {
+        check,
+        message,
+        ago_ms,
+      } => {
+        if controller.role != Role::Supervisor {
+          let message = "Only a supervisor carries the person's yes from the room.";
+          return Err(Refusal::coded(Code::HumanCheck, message));
+        }
+        let window = self.checks.said(check, message, Duration::from_millis(*ago_ms))?;
+        self.take(controller, &window, wait).await?;
+        if self.registry.remembered(key).is_none_or(|last| last.window != window) {
+          let opened = Opened {
+            window: window.clone(),
+            tab: None,
+          };
+          self.registry.remember(key, opened);
+        }
+        self.press_check(controller, &window, check).await?;
+      }
       Action::Wait => {
         let window = self.chosen(key)?.window;
         // A screen that stays as it was is waited for no longer than asked, and is no failure.
@@ -327,6 +476,11 @@ impl<P: Platform> Control<P> {
         let found = self.platform.find(key, target, last.as_ref()).await?;
         if let Some(found) = &found {
           self.take(controller, &found.window, wait).await?;
+          let reading = self.platform.reading(&found.window).await;
+          // Going elsewhere in the window would leave the check unanswered.
+          if let Some(check) = self.checked(controller, &found.window, reading.as_ref()).await {
+            return Err(refusal(check.state));
+          }
         }
         let before = self.platform.windows().await?;
         let opened = self.platform.open(key, target, found.as_ref()).await?;
@@ -340,7 +494,12 @@ impl<P: Platform> Control<P> {
       Action::Input(input) => {
         let window = self.chosen(key)?.window;
         self.take(controller, &window, wait).await?;
-        self.input(controller, &window, input).await?;
+        let reading = self.platform.reading(&window).await;
+        if let Some(check) = self.checked(controller, &window, reading.as_ref()).await {
+          return Err(refusal(check.state));
+        }
+        let bare = reading.is_some_and(|reading| reading.bare);
+        self.input(controller, &window, input, bare).await?;
       }
     }
     Ok(None)
@@ -363,9 +522,20 @@ impl<P: Platform> Control<P> {
     Ok(())
   }
 
-  async fn input(&self, controller: &Controller, window: &str, input: &Input) -> Result<(), Refusal> {
+  // `judged` has the picture say whether an input the engine sent was taken.
+  async fn input(
+    &self,
+    controller: &Controller,
+    window: &str,
+    input: &Input,
+    judged: bool,
+  ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
-    let watch = self.watched(key, window, input).await;
+    // A move is the cursor's own and reaches no window.
+    let watch = match judged && !matches!(input, Input::Move { .. }) {
+      true => self.platform.watch(key, window).await,
+      false => None,
+    };
     match self.platform.perform(key, window, input).await {
       Ok(()) => {
         // A game answers a background input as sent and takes nothing of it, which only its picture tells.
@@ -386,15 +556,6 @@ impl<P: Platform> Control<P> {
     let done = self.borrowed(controller, window, input).await;
     self.registry.give_back(key);
     done
-  }
-
-  // Only a window with no controls is judged by its picture: one with controls is borrowed for on the engine's
-  // word alone. A move is the cursor's own and reaches no window.
-  async fn watched(&self, key: &str, window: &str, input: &Input) -> Option<P::Watch> {
-    if matches!(input, Input::Move { .. }) || !self.platform.reading(window).await?.bare {
-      return None;
-    }
-    self.platform.watch(key, window).await
   }
 
   async fn borrowed(&self, controller: &Controller, window: &str, input: &Input) -> Result<(), Refusal> {
@@ -433,7 +594,10 @@ impl<P: Platform> Control<P> {
       return Ok(());
     }
     answer.controls = self.platform.controls(key, &chosen.window).await?;
-    let whole = request.whole_if_no_controls && answer.controls.is_empty();
+    let reading = self.platform.reading(&chosen.window).await;
+    answer.check = self.checked(&request.controller, &chosen.window, reading.as_ref()).await;
+    // A check is told with its picture.
+    let whole = answer.check.is_some() || request.whole_if_no_controls && answer.controls.is_empty();
     let pictures = self.platform.pictures(key, &chosen.window, whole).await?;
     answer.whole = pictures.whole;
     answer.changes = pictures.changes;

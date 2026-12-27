@@ -484,7 +484,23 @@ implements and the rules every system shares; Windows is the one implemented, an
   opens in a new tab, and only a tab the app opened itself is closed.
 - **Each controller has a cursor of its own** with its name, which moves to a place before anything is pressed
   there, passes clicks through and goes when the controller detaches.
-- **The panel stands at the screen's edge** while a controller is attached and for two minutes after a cut: 끊기
+- **A check for a person is the person's to answer.** Before every input, before `open` goes elsewhere in a
+  window and at every look, the window is read for a web page's "are you a person" box (reCAPTCHA, Turnstile,
+  hCaptcha) or picture puzzle, recognised by what its controls are called. On finding one the app brings the
+  window forward without the keyboard, moves the cursor onto the box, presses nothing, and answers `check` with
+  the whole picture. From then every input into that window, anyone's, is refused with `human-check`.
+- **One yes is one press of one box on one page.** It comes from the panel (눌러도 됨, pressed once the person's
+  hand has been still) or from the room, as the `approve` action a supervisor sends naming the person's message
+  (bmo-node's `docs/tools.md`, 「The PC tool」). A message answers one check, only one shown before it was sent,
+  and a changed page voids it. The press is the virtual cursor's; where the engine says it cannot reach the box,
+  or the picture shows nothing of it, the real mouse is borrowed as for a window without controls.
+- **A picture puzzle, and a box that stands again after its press, are handed to the person** as they stand, and
+  that page takes no further yes for ten minutes. Nothing solves a puzzle, disguises the input or the browser,
+  or retries past a refusal.
+- **What recognition cannot do:** a check whose controls the window does not report, or whose words are none the
+  app knows, is not seen.
+- **The panel stands at the screen's edge** while a controller is attached, a check waits or is handed over, and
+  for two minutes after a cut: 끊기
   by each name, 모두 끊기, and 다시 허락 for the cut ones. It moves to the other edge where a target lies under
   it. It says below its buttons that remote debugging, once on, reaches the pages the person is signed in to.
   It is pressed only by the person's own mouse, never by input a program made, nor by a touch or a pen, which

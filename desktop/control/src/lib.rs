@@ -1,6 +1,7 @@
 // Seeing and working the PC the app runs on: the wire a caller speaks, the platform boundary, turns and cuts.
 
 pub mod changes;
+pub mod check;
 pub mod controls;
 pub mod cuts;
 pub mod input;

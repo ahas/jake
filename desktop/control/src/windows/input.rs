@@ -4,8 +4,8 @@ use serde_json::{Map, Value, json};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   GA_ROOT, GUITHREADINFO, GW_OWNER, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
-  GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE,
-  SWP_NOSIZE, SetWindowPos, WM_CANCELMODE, WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP, WindowFromPoint,
+  GetWindowThreadProcessId, PostMessageW, WM_CANCELMODE, WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP,
+  WindowFromPoint,
 };
 
 use super::windows::{self, Open};
@@ -168,11 +168,7 @@ pub fn uncover(hwnd: u64, at: [i32; 2]) -> Result<(), Refusal> {
     && front != window
     && windows::overlap(windows::bounds(front as usize as u64), windows::bounds(hwnd));
   if !theirs {
-    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-    unsafe {
-      SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, flags);
-      SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-    }
+    windows::raise(hwnd);
     if shows_at(window, point) {
       return Ok(());
     }

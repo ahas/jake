@@ -25,6 +25,7 @@ use url::Url;
 pub use engine::engine_process;
 
 use crate::changes::{Feed, Watch};
+use crate::check;
 use crate::controls::{address_bar, bare, elements};
 use crate::input::{pointer_calls, unperformed, within};
 use crate::open::{self, Candidate, Launch};
@@ -424,8 +425,13 @@ impl Desktop for Windows {
   async fn reading(&self, window: &str) -> Option<Reading> {
     let (hwnd, _) = windows::parse(window).ok()?;
     let (_, state) = self.state(JUDGE, window).await.ok()?;
-    Some(Reading {
-      bare: bare(&state, windows::inside(hwnd))?,
+    let [left, top, ..] = windows::bounds(hwnd);
+    let check = check::find(&state, [left, top]);
+    let bare = bare(&state, windows::inside(hwnd));
+    // A read that tells of neither is none: it says nothing about a check held before.
+    (bare.is_some() || check.is_some()).then(|| Reading {
+      bare: bare.unwrap_or(false),
+      check,
     })
   }
 
@@ -564,6 +570,19 @@ impl Cursors for Windows {
       label: controller.label.clone(),
       at: [left.midpoint(right), top.midpoint(bottom)],
     });
+  }
+
+  async fn present(&self, controller: &Controller, window: &str, at: [i32; 2]) {
+    let Ok((hwnd, _)) = windows::parse(window) else {
+      return;
+    };
+    if windows::minimized(hwnd) {
+      windows::restore(hwnd);
+    }
+    windows::raise(hwnd);
+    self.appear(controller, window);
+    let [left, top, ..] = windows::bounds(hwnd);
+    self.glide(&controller.key, [left + at[0], top + at[1]], false).await;
   }
 
   fn leave(&self, controller: &str) {

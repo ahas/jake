@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::check::Shown;
+
 /// The version of the request this app reads.
 const VERSION: u32 = 1;
 const WAIT_MOST_MS: u64 = 600_000;
@@ -65,6 +67,13 @@ pub enum Action {
   View,
   Wait,
   Done,
+  /// The person's yes for one check, given in the room: the message it was said in and how long ago.
+  Approve {
+    check: String,
+    message: String,
+    #[serde(rename = "agoMs")]
+    ago_ms: u64,
+  },
   Window {
     id: String,
   },
@@ -182,6 +191,7 @@ pub enum Code {
   SecureDesktop,
   NoticeNotShown,
   UnsupportedPlatform,
+  HumanCheck,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -247,6 +257,9 @@ pub struct Answer {
   #[serde(skip_serializing_if = "Option::is_none")]
   pub whole: Option<String>,
   pub changes: Vec<Change>,
+  /// The check for a person the chosen window shows.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub check: Option<Shown>,
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub notes: Vec<String>,
   pub holders: Vec<Holder>,
@@ -288,6 +301,17 @@ mod tests {
       (
         json!({ "kind": "open", "address": "example.com" }),
         format!("{:?}", Action::Open(Target::Address("example.com".into()))),
+      ),
+      (
+        json!({ "kind": "approve", "check": "c", "message": "7", "agoMs": 5 }),
+        format!(
+          "{:?}",
+          Action::Approve {
+            check: "c".into(),
+            message: "7".into(),
+            ago_ms: 5,
+          }
+        ),
       ),
       (json!({ "kind": "move", "control": "c" }), input(Input::Move { at: named() })),
       (

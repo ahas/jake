@@ -22,9 +22,9 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow,
-  GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-  IsWindowVisible, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-  SetWindowPos, ShowWindowAsync, WS_EX_TOOLWINDOW,
+  GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
+  IsIconic, IsWindow, IsWindowVisible, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+  SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -157,6 +157,15 @@ pub fn inside(hwnd: u64) -> [i32; 4] {
     ClientToScreen(hwnd, &mut corner);
   }
   [corner.x, corner.y, corner.x + rect.right, corner.y + rect.bottom]
+}
+
+/// Bring the window above the others without giving it the keyboard.
+pub fn raise(hwnd: u64) {
+  let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+  unsafe {
+    SetWindowPos(handle(hwnd), HWND_TOPMOST, 0, 0, 0, 0, flags);
+    SetWindowPos(handle(hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, flags);
+  }
 }
 
 unsafe extern "system" fn collect_window(hwnd: HWND, into: LPARAM) -> BOOL {

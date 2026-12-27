@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use jake_control::Control;
+use jake_control::check::{Found, Kind};
 use jake_control::cuts::Cuts;
 use jake_control::panel::{Order, Standing};
 use jake_control::platform::{
@@ -26,6 +27,8 @@ struct Pc {
   happened: Arc<Notify>,
   started: Arc<AtomicBool>,
   unseen: Arc<AtomicBool>,
+  /// The page of the check window `two` shows.
+  check: Arc<Mutex<Option<String>>>,
 }
 
 impl Pc {
@@ -53,8 +56,15 @@ impl Pc {
 
 impl Desktop for Pc {
   async fn reading(&self, window: &str) -> Option<Reading> {
+    let page = self.check.lock().unwrap().clone().filter(|_| window == "two");
+    let check = page.map(|page| Found {
+      page,
+      rect: [10, 20, 30, 40],
+      kind: Kind::Box,
+    });
     (window != "dead").then(|| Reading {
       bare: window == "game",
+      check,
     })
   }
 
@@ -126,6 +136,9 @@ impl Screen for Pc {
 
 impl Hands for Pc {
   async fn perform(&self, key: &str, _: &str, input: &Input) -> Result<(), Unperformed> {
+    if matches!(input, Input::Click { .. }) {
+      self.note(format!("{key} clicks"));
+    }
     let Input::Type { text } = input else {
       return Ok(());
     };
@@ -155,6 +168,10 @@ impl Hands for Pc {
 
 impl Cursors for Pc {
   fn appear(&self, _: &Controller, _: &str) {}
+
+  async fn present(&self, controller: &Controller, window: &str, _: [i32; 2]) {
+    self.note(format!("{} shows {window}", controller.key));
+  }
 
   fn leave(&self, _: &str) {}
 
@@ -366,6 +383,65 @@ async fn a_window_without_controls_that_shows_nothing_of_an_input_is_borrowed_fo
 
   assert_eq!(app.ask("a", typing("game", &["unseen"])).await["ok"], true);
   assert_eq!(app.pc.did()[3..], ["a types unseen", "a borrows", "returned"]);
+}
+
+fn clicks(app: &App) -> usize {
+  app.pc.did().iter().filter(|done| done.ends_with(" clicks")).count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_with_a_check_is_touched_only_by_the_one_press_the_persons_yes_gives() {
+  let app = app_on(kept("check"));
+  *app.pc.check.lock().unwrap() = Some("page".into());
+  let click = json!([{ "kind": "window", "id": "two" }, { "kind": "click", "x": 1, "y": 1 }]);
+  let refused = app.ask("a", click.clone()).await;
+  assert_eq!(
+    (refused["code"].clone(), refused["whole"].clone()),
+    (json!("human-check"), json!("picture"))
+  );
+  let id = refused["check"]["id"].as_str().unwrap().to_owned();
+  app.ask("a", json!([{ "kind": "done" }])).await;
+  for actions in [
+    typing("two", &["x"]),
+    json!([{ "kind": "window", "id": "two" }, { "kind": "open", "program": "e" }]),
+  ] {
+    assert_eq!(app.ask("b", actions).await["code"], "human-check");
+    app.ask("b", json!([{ "kind": "done" }])).await;
+  }
+  assert_eq!(app.pc.did(), ["a shows two"]);
+
+  tokio::time::sleep(Duration::from_secs(5)).await;
+  let yes = json!([{ "kind": "approve", "check": id, "message": "7", "agoMs": 1000 }]);
+  let mut worker = request("w", yes.clone());
+  worker["controller"]["role"] = json!("worker");
+  assert_eq!(answer(app.send(worker).await).await["code"], "human-check");
+  assert_eq!(clicks(&app), 0);
+
+  assert_eq!(app.ask("a", yes.clone()).await["check"]["state"], "pressed");
+  assert_eq!(clicks(&app), 1);
+  assert_eq!(app.ask("a", yes).await["ok"], false);
+  // The box still standing after the page had its time is the person's to do.
+  tokio::time::sleep(Duration::from_secs(20)).await;
+  let back = app.ask("a", click.clone()).await;
+  assert_eq!(back["check"]["state"], "person", "{back}");
+  assert_eq!(clicks(&app), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_yes_on_the_panel_presses_once_and_none_where_the_page_changed() {
+  let app = app_on(kept("panel-check"));
+  *app.pc.check.lock().unwrap() = Some("page".into());
+  let view = json!([{ "kind": "window", "id": "two" }]);
+  app.ask("a", view.clone()).await;
+  let (stale, _) = app.control.standing().checks[0].clone();
+  *app.pc.check.lock().unwrap() = Some("other".into());
+  app.control.obey(Order::Approve { id: stale }).await.unwrap();
+  assert_eq!(clicks(&app), 0);
+
+  let (id, _) = app.control.standing().checks[0].clone();
+  app.control.obey(Order::Approve { id: id.clone() }).await.unwrap();
+  app.control.obey(Order::Approve { id }).await.unwrap();
+  assert_eq!(clicks(&app), 1);
 }
 
 #[tokio::test(start_paused = true)]

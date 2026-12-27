@@ -15,14 +15,27 @@ pub struct Standing {
   pub all: bool,
   /// A cut or a return that could not be written down.
   pub unsaved: bool,
+  /// Each check for a person waiting for their yes, its id and who came upon it.
+  pub checks: Vec<(String, String)>,
+  /// Each check only the person can do.
+  pub handed: Vec<(String, String)>,
 }
 
 /// What the person orders on the PC's own screen. No request makes one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Order {
-  Cut { key: String, label: String },
+  Cut {
+    key: String,
+    label: String,
+  },
+  /// Press the box of the check `id`, once.
+  Approve {
+    id: String,
+  },
   CutAll,
-  Allow { key: String },
+  Allow {
+    key: String,
+  },
   AllowAll,
 }
 
@@ -90,6 +103,13 @@ pub fn layout(standing: &Standing, marks: impl Fn(&str) -> Option<u32>) -> Layou
     }
     top += ROW + GAP;
   };
+  for (id, label) in &standing.checks {
+    let order = Order::Approve { id: id.clone() };
+    row(format!("사람 확인 · {label}"), None, Some(("눌러도 됨", order, false)));
+  }
+  for (_, label) in &standing.handed {
+    row(format!("직접 확인해 주세요 · {label}"), None, None);
+  }
   for (key, label) in &standing.attached {
     let order = Order::Cut {
       key: key.clone(),
@@ -166,10 +186,11 @@ mod tests {
       visible: true,
       attached: vec![("a".into(), "Alpha".into())],
       cut: vec![("b".into(), "Bravo".into())],
+      checks: vec![("check-1".into(), "Alpha".into())],
       ..Standing::default()
     };
     let layout = layout(&standing, |_| None);
-    assert_eq!(layout.buttons.len(), 3);
+    assert_eq!(layout.buttons.len(), 4);
     for button in &layout.buttons {
       let at = [button.rect[0] + 1, button.rect[1] + 1];
       let own = Press {
