@@ -334,7 +334,7 @@ describe("a Linux host under WSL that reaches its Windows", () => {
   });
 
   test("advertises Windows PowerShell beside its own shell", () => {
-    expect((connection.frames[0] as WireFrame).capabilities).toEqual(["exec:linux", "exec:powershell", "transfer", "stream:22"]);
+    expect((connection.frames[0] as WireFrame).capabilities).toEqual(["exec:linux", "exec:powershell", "transfer", "stream:22", "stream:7575"]);
   });
 
   test("runs a command naming PowerShell through the Windows beside it, the command intact in its script", async () => {
@@ -564,6 +564,45 @@ describe("file transfer", () => {
       connection.send({ type: "transfer-begin", id, direction: "download", path, total: null, checksum: null });
       expect(await connection.next((f) => f.id === id, `the ${code} error`)).toMatchObject({ type: "error", code });
     }
+  });
+});
+
+describe("the PC's controls on a Linux host under WSL", () => {
+  let connection: HubConnection;
+  let control: string;
+  let asked: string;
+
+  beforeAll(async () => {
+    const windows = tempDir();
+    const tools = standInWslpath(tempDir(), windows);
+    const powershell = join(tempDir(), "powershell");
+    writeFileSync(powershell, "#!/bin/sh\nprintf '%s' 'C:\\Users\\tester\\AppData\\Local'\n", { mode: 0o755 });
+    control = join(windows, "c", "Users", "tester", "AppData", "Local", "bmo", "control");
+    asked = join(tempDir(), "asked");
+    const hub = standInHub();
+    wslAgent(hub.url, powershell, { PATH: `${tools}:${process.env.PATH ?? ""}` });
+    connection = await hub.welcomed(0);
+  });
+
+  const answered = (id: string) => Buffer.concat(connection.all((f) => f.id === id && f.type === "stream-data").map(bytesOf)).toString();
+
+  async function ask(id: string, request: string): Promise<string> {
+    connection.send({ type: "stream-open", id, port: 7575 });
+    await connection.next((f) => f.id === id && f.type === "stream-opened", `${id} opened`);
+    const sent = Buffer.from(request);
+    connection.send({ type: "stream-data", id, seq: 0, chunk: { bytes: sent.length, base64: sent.toString("base64") } });
+    await connection.next((f) => f.id === id && f.type === "stream-close", `${id} closed`);
+    return answered(id);
+  }
+
+  test("answers that no engine is there until one is laid, then carries the request to the relay current.txt names", async () => {
+    expect(JSON.parse(await ask("c1", '{"n":1}\n'))).toMatchObject({ ok: false, code: "engine-absent", did: 0 });
+
+    mkdirSync(join(control, "v2"), { recursive: true });
+    writeFileSync(join(control, "current.txt"), "v2");
+    writeFileSync(join(control, "v2", "bmo-control-relay.exe"), `#!/bin/sh\nread -r line\nprintf '%s\\n' "$line" > '${asked}'\nprintf 'from the relay\\n'\n`, { mode: 0o755 });
+    expect(await ask("c2", '{"n":2}\n')).toBe("from the relay\n");
+    expect(readFileSync(asked, "utf8")).toBe('{"n":2}\n');
   });
 });
 

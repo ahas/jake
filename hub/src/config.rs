@@ -35,6 +35,8 @@ pub struct HubConfig {
   pub reverse_targets: Vec<String>,
   /// The agent build attached agents are ordered onto; none where the orders are turned off.
   pub agent_update: Option<AgentUpdate>,
+  /// Where the control engine handed to PCs stands: the `control` folder of the agent build, orders or none.
+  pub engine_dir: PathBuf,
   /// The desktop app's update feeds whose new versions are announced to the attached apps; none where turned off.
   pub desktop_feeds: Vec<String>,
   /// How often the desktop feeds are read.
@@ -194,8 +196,14 @@ fn control(env: &Source) -> Result<ControlConfig, String> {
   })
 }
 
+fn build_dir(env: &Source, release_build: &Path) -> PathBuf {
+  env
+    .present("JAKE_AGENT_BUILD_DIR")
+    .map_or_else(|| release_build.to_path_buf(), PathBuf::from)
+}
+
 // Whether and from where the hub orders agents onto an agent build.
-fn agent_update(env: &Source, release_build: PathBuf) -> Result<Option<AgentUpdate>, String> {
+fn agent_update(env: &Source, release_build: &Path) -> Result<Option<AgentUpdate>, String> {
   match env.present("JAKE_AGENT_UPDATE").unwrap_or("on") {
     "on" => {}
     "off" => return Ok(None),
@@ -207,7 +215,7 @@ fn agent_update(env: &Source, release_build: PathBuf) -> Result<Option<AgentUpda
      set JAKE_AGENT_UPDATE=off.",
   )?;
   Ok(Some(AgentUpdate {
-    build_dir: env.present("JAKE_AGENT_BUILD_DIR").map_or(release_build, PathBuf::from),
+    build_dir: build_dir(env, release_build),
     download_url: download_url.to_owned(),
   }))
 }
@@ -261,7 +269,8 @@ fn read(env: &Source, records_dir: &Path, release_build: PathBuf) -> Result<HubC
           .collect()
       })
       .unwrap_or_default(),
-    agent_update: agent_update(env, release_build)?,
+    engine_dir: build_dir(env, &release_build).join("control"),
+    agent_update: agent_update(env, &release_build)?,
     desktop_feeds: desktop_feeds(env),
     desktop_feed_interval: Duration::from_millis(
       env.count("JAKE_DESKTOP_FEED_INTERVAL_MS", DEFAULT_DESKTOP_FEED_INTERVAL_MS)? as u64,
@@ -354,7 +363,9 @@ mod tests {
     );
 
     let off = [REQUIRED[0], REQUIRED[1], ("JAKE_AGENT_UPDATE", "off")];
-    assert!(read(&source(&off), Path::new(""), release).expect("loads").agent_update.is_none());
+    let unordered = read(&source(&off), Path::new(""), release).expect("loads");
+    assert!(unordered.agent_update.is_none());
+    assert_eq!(unordered.engine_dir, PathBuf::from("/release/agents/control"));
     assert_eq!(
       error_of(&[REQUIRED[0], REQUIRED[1], ("JAKE_AGENT_UPDATE", "yes")]),
       "JAKE_AGENT_UPDATE must be on or off."

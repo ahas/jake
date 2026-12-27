@@ -14,6 +14,7 @@ mod control;
 mod control_client;
 mod core;
 mod credential;
+mod engine;
 mod exec;
 mod link;
 mod releases;
@@ -91,9 +92,11 @@ async fn run() -> Result<(), String> {
   let control_port = control_listener.local_addr().map_err(|error| error.to_string())?.port();
 
   let agents = Router::new().fallback(agent_server::entry).with_state(hub.clone());
-  let control = Router::new()
-    .fallback(control::entry)
-    .with_state(control::Control::new(hub.clone(), &config.control_token));
+  let control = Router::new().fallback(control::entry).with_state(control::Control::new(
+    hub.clone(),
+    &config.control_token,
+    config.engine_dir,
+  ));
   tokio::spawn(async move {
     let _ = axum::serve(agent_listener, agents.into_make_service_with_connect_info::<SocketAddr>()).await;
   });

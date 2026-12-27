@@ -11,7 +11,7 @@ use jake_agent::pair::{self, GUARD_MODE_FLAG, Watchdog};
 use jake_agent::platform::{self, Platform, Role};
 use jake_agent::uninstall::{self, Outcome, UNINSTALL_COMMAND, Voice};
 use jake_agent::wsl::{self, HOLD_WSL_FLAG};
-use jake_agent::{Agent, Ended, Log, VERSION, config, departure, instance, machine};
+use jake_agent::{Agent, Ended, Log, VERSION, config, control, departure, instance, machine};
 use serde_json::json;
 
 /// The argument that has the executable tell the hub it was uninstalled, and exit.
@@ -193,6 +193,10 @@ async fn run_agent(start: Start) -> ExitCode {
   let agent = Agent::new(start.config.clone(), VERSION.to_owned(), log.clone())
     .instance(start.instance())
     .machine(start.machine());
+  let agent = match control::served() {
+    Some(relayed) => agent.serves(control::PORT, relayed),
+    None => agent,
+  };
   // The tunnel ends only on a hub's leave; by then every run and transfer it carried has ended.
   let leave = jake_agent::run(&agent, stop_requested(&log)).await == Ended::Left;
   // The watchdog stops before anything is torn down, so it neither rewrites an anchor nor revives the guard.

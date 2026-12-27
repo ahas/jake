@@ -53,10 +53,10 @@ function git(args: string[]): string | null {
   return result.stdout.trim();
 }
 
-/** Cargo's target directory for the workspace, as Cargo itself resolves it. */
-function cargoTargetDir(): string {
+/** Cargo's target directory for the workspace at `workspace`, as Cargo itself resolves it. */
+function cargoTargetDir(workspace: string): string {
   const result = spawnSync("cargo", ["metadata", "--format-version", "1", "--no-deps", "--offline"], {
-    cwd: repoRoot,
+    cwd: workspace,
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -88,6 +88,40 @@ function place(relSource: string, destName: string): void {
   cpSync(join(repoRoot, relSource), join(layoutDir, destName));
 }
 
+/** The folder of the layout that holds the control engine the hub hands to PCs without the desktop app. */
+const ENGINE_DIR = "control";
+const ENGINE_TARGET = "x86_64-pc-windows-gnu";
+const ENGINE_BINARIES = ["bmo-control.exe", "bmo-control-relay.exe"];
+const ENGINE_NOTICES = "desktop/THIRD_PARTY_NOTICES.md";
+
+/** The last commit that changed what the engine is built from, so a PC is laid again only when that changes. */
+function engineVersion(): string {
+  const hash = git(["log", "-1", "--abbrev=12", "--format=%h", "--", "desktop/control", "desktop/Cargo.toml", "desktop/Cargo.lock"]);
+  if (!hash) {
+    throw new Error("the engine's version is read from git, which names no commit of its sources");
+  }
+  return hash;
+}
+
+/** Cross-compile the control engine and its relay into the layout, with the version they are laid under. */
+function compileEngine(): void {
+  const desktop = join(repoRoot, "desktop");
+  // Not offline: the desktop workspace pins a git dependency the agent's workspace never fetches.
+  const result = spawnSync("cargo", ["zigbuild", "--release", "--package", "jake-control", "--target", ENGINE_TARGET], {
+    cwd: desktop,
+    stdio: "inherit",
+  });
+  if (result.status !== 0) {
+    throw new Error(`compile failed for the control engine (exit ${result.status ?? "signal"})`);
+  }
+  const out = join(layoutDir, ENGINE_DIR);
+  mkdirSync(out, { recursive: true });
+  const built = join(cargoTargetDir(desktop), ENGINE_TARGET, "release");
+  for (const name of ENGINE_BINARIES) cpSync(join(built, name), join(out, name));
+  place(ENGINE_NOTICES, join(ENGINE_DIR, "THIRD_PARTY_NOTICES.md"));
+  writeFileSync(join(out, VERSION_FILE), `${engineVersion()}\n`);
+}
+
 /** A human-readable size for the manifest. */
 function sizeOf(path: string): string {
   const bytes = statSync(path).size;
@@ -102,11 +136,14 @@ async function main(): Promise<void> {
   rmSync(layoutDir, { recursive: true, force: true });
   mkdirSync(layoutDir, { recursive: true });
 
-  const targetDir = cargoTargetDir();
+  const targetDir = cargoTargetDir(repoRoot);
   for (const { target, outName } of BINARIES) {
     console.log(`· compiling ${outName} (${target})`);
     compile(target, outName, version, targetDir);
   }
+
+  console.log("· compiling the control engine and its relay");
+  compileEngine();
 
   console.log("· placing the example config, the install scripts, and the systemd unit");
   place("agent.env.example", "agent.env.example");
@@ -121,6 +158,9 @@ async function main(): Promise<void> {
   console.log("\nlayout:");
   for (const { outName } of BINARIES) {
     console.log(`  ${outName}  ${sizeOf(join(layoutDir, outName))}`);
+  }
+  for (const name of ENGINE_BINARIES) {
+    console.log(`  ${ENGINE_DIR}/${name}  ${sizeOf(join(layoutDir, ENGINE_DIR, name))}`);
   }
   console.log(`  agent.env.example, install.ps1, uninstall.ps1, install.sh, uninstall.sh, jake-agent.service, INSTALL.md, ${VERSION_FILE}`);
   console.log(`\ndone. version ${version} stamped into each executable.`);

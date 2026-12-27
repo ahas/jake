@@ -77,6 +77,11 @@ pub fn is_windows_absolute(path: &str) -> bool {
   drive || path.starts_with("\\\\")
 }
 
+/// A Windows path as this Linux host under WSL names it, or why `wslpath` cannot say.
+pub(crate) async fn mapped(path: &str) -> Result<PathBuf, String> {
+  on_host(path, || true).await.map_err(|failure| failure.message)
+}
+
 /// Where a transfer's path stands on this host. On a host that maps Windows paths, asked of `maps` for each
 /// transfer as the shells are asked for each run, a Windows path is the same file reached through WSL's mount.
 /// Its folder is mapped by WSL's own `wslpath` and its name joined after, so a file not written yet maps as

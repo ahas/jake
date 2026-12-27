@@ -1323,6 +1323,33 @@ describe("revoke", () => {
   });
 });
 
+describe("the control engine", () => {
+  test("is listed with each file's hash and handed out to the control token alone, by the names listed", async () => {
+    const agentBuildDir = mkdtempSync(join(tmpdir(), "jake-agent-build-"));
+    dirs.push(agentBuildDir);
+    await Bun.write(join(agentBuildDir, "version.txt"), "0.1.0+gnew1234\n");
+    await Bun.write(join(agentBuildDir, "control", "version.txt"), "abc123\n");
+    await Bun.write(join(agentBuildDir, "control", "bmo-control.exe"), "engine bytes");
+    const hub = await launch({ agentBuildDir, controlKey: "ck" });
+    const get = (path: string, token?: string) =>
+      fetch(`http://127.0.0.1:${hub.controlPort}${path}`, token ? { headers: { Authorization: `Bearer ${token}` } } : {});
+
+    const listed = await (await get("/control-engine", CONTROL)).json();
+    const sha256 = new Bun.CryptoHasher("sha256").update("engine bytes").digest("hex");
+    expect(listed).toEqual({ version: "abc123", files: [{ name: "bmo-control.exe", size: 12, sha256 }] });
+    expect(await (await get("/control-engine/bmo-control.exe", CONTROL)).text()).toBe("engine bytes");
+
+    const scoped = await mint(hub, "ck", ["u4"]);
+    for (const path of ["/control-engine", "/control-engine/bmo-control.exe"]) {
+      expect((await get(path)).status).toBe(401);
+      expect((await get(path, scoped)).status).toBe(403);
+    }
+    for (const name of ["version.txt", "..%2Fversion.txt", "other.exe"]) {
+      expect((await get(`/control-engine/${name}`, CONTROL)).status).toBe(404);
+    }
+  });
+});
+
 describe("agent updates", () => {
   const BUILD = "0.1.0+gnew1234";
 

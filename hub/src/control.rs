@@ -1,6 +1,8 @@
 // The loopback control API the console and BMO drive the hub through, and its read-only page.
 
 use std::convert::Infallible;
+use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +24,8 @@ use crate::config::leading_int;
 use crate::core::{
   Event, Events, ExecParams, Hub, ListenOutcome, ListenRefusal, Refusal, StreamEvent, UploadParams,
 };
+use crate::credential::Reach;
+use crate::engine::Engine;
 use crate::protocol::{checksum, is_shell_kind, shell_kinds};
 
 /// A stream sends nothing between events, so a comment holds the connection open through a quiet stretch.
@@ -31,15 +35,17 @@ const PAGE_TOKEN: &str = "\"__JAKE_CONTROL_TOKEN__\"";
 
 pub struct Control {
   hub: Arc<Hub>,
+  engine: Engine,
   page: String,
 }
 
 impl Control {
   /// The control API over a hub, with the page's token embedded once.
-  pub fn new(hub: Arc<Hub>, control_token: &str) -> Arc<Self> {
+  pub fn new(hub: Arc<Hub>, control_token: &str, engine_dir: PathBuf) -> Arc<Self> {
     let token = serde_json::to_string(control_token).unwrap_or_default();
     Arc::new(Self {
       hub,
+      engine: Engine::at(engine_dir),
       page: PAGE.replacen(PAGE_TOKEN, &token, 1),
     })
   }
@@ -303,6 +309,30 @@ async fn carry_stream(hub: Arc<Hub>, socket: WebSocket, name: String, port: u16)
   }
 }
 
+// The engine's list, or with a name one of its files. It runs on a PC, so the control token alone reads it.
+fn engine_response(engine: &Engine, reach: &Reach, name: Option<&str>) -> Response {
+  if !matches!(reach, Reach::All) {
+    return error(403, "a scoped credential reads no engine");
+  }
+  let found: io::Result<Option<Response>> = match name {
+    None => engine.listed().map(|listed| listed.map(|listed| json(200, &*listed))),
+    Some(name) => engine.file(name).map(|bytes| {
+      bytes.map(|bytes| {
+        let mut response = Response::new(Body::from(bytes));
+        response
+          .headers_mut()
+          .insert(CONTENT_TYPE, "application/octet-stream".parse().expect("static header"));
+        response
+      })
+    }),
+  };
+  match found {
+    Ok(Some(response)) => response,
+    Ok(None) => error(404, "no build of the control engine holds that"),
+    Err(failed) => error(500, &format!("the control engine's build cannot be read: {failed}")),
+  }
+}
+
 /// Every request to the control API.
 pub async fn entry(State(control): State<Arc<Control>>, request: Request) -> Response {
   let method = request.method().clone();
@@ -328,6 +358,10 @@ pub async fn entry(State(control): State<Arc<Control>>, request: Request) -> Res
 
   match (method.clone(), path.as_str()) {
     (Method::GET, "/status") => json(200, &hub.status(&reach)),
+    (Method::GET, "/control-engine") => engine_response(&control.engine, &reach, None),
+    (Method::GET, path) if path.starts_with("/control-engine/") => {
+      engine_response(&control.engine, &reach, path.strip_prefix("/control-engine/"))
+    }
     (Method::GET, "/events") => {
       let after = query.get("after").and_then(leading_int).unwrap_or(0).max(0) as u64;
       let (replay, live) = hub.tail(after);
