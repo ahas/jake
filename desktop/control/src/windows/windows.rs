@@ -3,12 +3,12 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
   DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-  EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+  ClientToScreen, EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 };
 use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -21,10 +21,10 @@ use windows_sys::Win32::System::Threading::{
   OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
-  GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-  SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-  ShowWindowAsync, WS_EX_TOOLWINDOW,
+  EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow,
+  GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+  IsWindowVisible, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+  SetWindowPos, ShowWindowAsync, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -140,6 +140,23 @@ pub fn bounds(hwnd: u64) -> [i32; 4] {
   };
   unsafe { GetWindowRect(hwnd, &mut rect) };
   [rect.left, rect.top, rect.right, rect.bottom]
+}
+
+/// The inside of the window, apart from its frame, as left, top, right and bottom on the screen.
+pub fn inside(hwnd: u64) -> [i32; 4] {
+  let hwnd = handle(hwnd);
+  let mut rect = RECT {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+  };
+  let mut corner = POINT { x: 0, y: 0 };
+  unsafe {
+    GetClientRect(hwnd, &mut rect);
+    ClientToScreen(hwnd, &mut corner);
+  }
+  [corner.x, corner.y, corner.x + rect.right, corner.y + rect.bottom]
 }
 
 unsafe extern "system" fn collect_window(hwnd: HWND, into: LPARAM) -> BOOL {

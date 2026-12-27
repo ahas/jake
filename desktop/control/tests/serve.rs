@@ -10,13 +10,14 @@ use jake_control::Control;
 use jake_control::cuts::Cuts;
 use jake_control::panel::{Order, Standing};
 use jake_control::platform::{
-  Cursors, Desktop, Hands, Opened, Person, Pictures, Refusal, Screen, Unperformed,
+  Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
 };
 use jake_control::wire::{Controller, Element, Input, Target, Window};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 use tokio::sync::{Notify, mpsc, watch};
 
+/// Window `game` reports no controls and `dead` does not read; no window's picture shows typed `unseen`.
 /// Typed text `hang` never ends, `real` asks for the real keyboard and `real-hang` never gives it back.
 #[derive(Clone, Default)]
 struct Pc {
@@ -24,6 +25,7 @@ struct Pc {
   person: Arc<Notify>,
   happened: Arc<Notify>,
   started: Arc<AtomicBool>,
+  unseen: Arc<AtomicBool>,
 }
 
 impl Pc {
@@ -50,10 +52,16 @@ impl Pc {
 }
 
 impl Desktop for Pc {
+  async fn reading(&self, window: &str) -> Option<Reading> {
+    (window != "dead").then(|| Reading {
+      bare: window == "game",
+    })
+  }
+
   async fn windows(&self) -> Result<Vec<Window>, Refusal> {
     let started = self.started.load(Ordering::Relaxed).then_some("three");
     Ok(
-      ["one", "two"]
+      ["one", "two", "game", "dead"]
         .into_iter()
         .chain(started)
         .map(|id| Window {
@@ -94,6 +102,16 @@ impl Desktop for Pc {
 }
 
 impl Screen for Pc {
+  type Watch = ();
+
+  async fn watch(&self, _: &str, _: &str) -> Option<()> {
+    Some(())
+  }
+
+  async fn answered(&self, (): ()) -> bool {
+    !self.unseen.load(Ordering::Relaxed)
+  }
+
   async fn settled(&self, _: &str, _: &str) -> Result<(), Refusal> {
     Ok(())
   }
@@ -114,6 +132,7 @@ impl Hands for Pc {
     if text.starts_with("real") {
       return Err(Unperformed::NeedsRealInput);
     }
+    self.unseen.store(text == "unseen", Ordering::Relaxed);
     self.note(format!("{key} types {text}"));
     if text == "hang" {
       std::future::pending::<()>().await;
@@ -334,6 +353,19 @@ async fn the_real_keyboard_goes_to_one_controller_and_back_at_the_persons_touch(
   assert_eq!(answer(first).await["code"], "person-active");
   assert_eq!(app.pc.did(), ["a borrows", "a halted", "returned"]);
   assert_eq!(app.ask("b", typing("two", &["real"])).await["ok"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_without_controls_that_shows_nothing_of_an_input_is_borrowed_for() {
+  let app = app_on(kept("unseen"));
+  for window in ["one", "dead"] {
+    assert_eq!(app.ask("a", typing(window, &["unseen"])).await["ok"], true);
+  }
+  assert_eq!(app.ask("a", typing("game", &["seen"])).await["ok"], true);
+  assert_eq!(app.pc.did(), ["a types unseen", "a types unseen", "a types seen"]);
+
+  assert_eq!(app.ask("a", typing("game", &["unseen"])).await["ok"], true);
+  assert_eq!(app.pc.did()[3..], ["a types unseen", "a borrows", "returned"]);
 }
 
 #[tokio::test(start_paused = true)]

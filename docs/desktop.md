@@ -466,9 +466,15 @@ implements and the rules every system shares; Windows is the one implemented, an
   open window or browser where one serves the request.
 - **Input goes in from behind.** The engine tries UI Automation, window messages and touch or pen without taking
   the keyboard or the person's cursor, raising a covered window only where one must be seen.
-- **The real mouse and keyboard are borrowed** only where the engine answers `background_unavailable`: by one
-  controller, after three still seconds, with the notice on screen, stopping at the person's first own input.
-  Nothing is borrowed where the notice cannot be shown, a full-screen program among the reasons.
+- **The real mouse and keyboard are borrowed** where the engine answers `background_unavailable`, and where a
+  window that reports no controls, as a game's does, took an input as sent and its picture showed nothing of it.
+  What moves in that picture by itself is told apart by watching it before the input; a window that moves all over
+  cannot be judged, so nothing is borrowed for it and the answer says so. A window with controls, or one that does
+  not read, is never borrowed for by its picture. No caller asks for borrowing. It is one controller's at a time,
+  after three still seconds, with the notice on screen, stopping at the person's first own input. Nothing is
+  borrowed where the notice cannot be shown, a full-screen program among the reasons.
+- **What the picture cannot tell:** an input a bare window took without showing anything is sent a second time
+  with the real mouse and keyboard.
 - **A browser's current tab is worked over its debugging protocol** where the person turned remote debugging
   on, through one connection every controller shares. Where it is off, the app never turns it on: an address
   opens in a new tab, and only a tab the app opened itself is closed.

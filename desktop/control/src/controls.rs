@@ -49,6 +49,28 @@ pub fn elements(state: &Value, origin: [i32; 2], generation: u64) -> Vec<Element
   controls.chain(texts).collect()
 }
 
+// Parts every window has or is, none of them a control of what it shows.
+const FRAME_ROLES: [&str; 3] = ["Window", "Pane", "TitleBar"];
+
+/// Whether a window reports no control within its inside, `client` as left, top, right and bottom on the screen,
+/// as a game's window does; none where the read cannot tell.
+pub fn bare(state: &Value, client: [i32; 4]) -> Option<bool> {
+  let empty = text(state, "degraded_reason").starts_with("ax_tree_empty");
+  if state["degraded"] == true && !empty {
+    return None;
+  }
+  let [left, top, right, bottom] = client.map(f64::from);
+  // A control that says nothing of its place is taken to stand inside.
+  let inside = |row: &Value| {
+    let side = |key: &str| row["frame"][key].as_f64();
+    let middle = side("x").zip(side("w")).zip(side("y").zip(side("h")));
+    middle.is_none_or(|((x, width), (y, height))| {
+      (left..right).contains(&(x + width / 2.0)) && (top..bottom).contains(&(y + height / 2.0))
+    })
+  };
+  Some(!rows(state, "elements").any(|row| !FRAME_ROLES.contains(&text(row, "role")) && inside(row)))
+}
+
 /// The address a browser window shows: its own field, not one of the page's, that holds a web address.
 pub fn address_bar(state: &Value) -> Option<String> {
   rows(state, "elements")
@@ -64,6 +86,24 @@ mod tests {
   use serde_json::json;
 
   use super::*;
+
+  #[test]
+  fn a_window_with_only_its_frame_is_bare_and_one_that_does_not_read_is_not_judged() {
+    let at = |role: &str, y: i32| json!({ "role": role, "frame": { "x": 10, "y": y, "w": 20, "h": 20 } });
+    let bare_of = |state: Value| bare(&state, [0, 30, 800, 600]);
+    // The title bar's buttons stand above the inside, and the surface itself is no control.
+    let game = json!({ "elements": [at("Button", 5), at("Pane", 100)] });
+    assert_eq!(bare_of(game), Some(true));
+    assert_eq!(
+      bare_of(json!({ "degraded": true, "degraded_reason": "ax_tree_empty: none" })),
+      Some(true)
+    );
+    assert_eq!(bare_of(json!({ "elements": [at("Button", 100)] })), Some(false));
+    assert_eq!(
+      bare_of(json!({ "degraded": true, "degraded_reason": "the provider did not answer" })),
+      None
+    );
+  }
 
   #[test]
   fn controls_are_placed_in_the_picture_keep_passwords_and_the_address_is_the_browsers_own() {

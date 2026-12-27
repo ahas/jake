@@ -24,11 +24,14 @@ use url::Url;
 
 pub use engine::engine_process;
 
-use crate::controls::{address_bar, elements};
+use crate::changes::{Feed, Watch};
+use crate::controls::{address_bar, bare, elements};
 use crate::input::{pointer_calls, unperformed, within};
 use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
-use crate::platform::{Cursors, Desktop, Hands, Opened, Person, Pictures, Refusal, Screen, Unperformed};
+use crate::platform::{
+  Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
+};
 use crate::tabs;
 use crate::wire::{Code, Controller, Element, Input, Spot, Target, Window};
 
@@ -41,6 +44,9 @@ const POLL: Duration = Duration::from_millis(200);
 const RESTORE_MOST: Duration = Duration::from_secs(2);
 /// How long a cursor's move and the borrowing notice are waited for.
 const DRAWN_MOST: Duration = Duration::from_secs(1);
+/// The key of the engine that reads a window to judge it: the app's own, so no controller's controls are
+/// numbered anew. No controller's key holds a NUL.
+const JUDGE: &str = "\0judge";
 /// The host of packaged apps' windows, which only their titles tell apart.
 const FRAME_HOST: &str = "ApplicationFrameHost.exe";
 
@@ -390,6 +396,14 @@ impl Launch for Launcher<'_> {
 }
 
 impl Desktop for Windows {
+  async fn reading(&self, window: &str) -> Option<Reading> {
+    let (hwnd, _) = windows::parse(window).ok()?;
+    let (_, state) = self.state(JUDGE, window).await.ok()?;
+    Some(Reading {
+      bare: bare(&state, windows::inside(hwnd))?,
+    })
+  }
+
   async fn windows(&self) -> Result<Vec<Window>, Refusal> {
     Ok(windows::list()?.into_iter().map(|open| open.window).collect())
   }
@@ -438,6 +452,26 @@ impl Desktop for Windows {
 }
 
 impl Screen for Windows {
+  type Watch = (Arc<Feed>, Watch);
+
+  async fn watch(&self, controller: &str, window: &str) -> Option<Self::Watch> {
+    let (hwnd, _) = windows::parse(window).ok()?;
+    let feed = self.streams.feed(window, hwnd).await.ok()?;
+    let watch = feed.watch().await;
+    if watch.is_none() {
+      self.note(
+        controller,
+        "The window reports no controls and its picture cannot show whether an input was taken, so the real \
+         mouse and keyboard were not tried: look before going on.",
+      );
+    }
+    Some((feed, watch?))
+  }
+
+  async fn answered(&self, (feed, watch): Self::Watch) -> bool {
+    feed.answered(&watch).await
+  }
+
   async fn settled(&self, controller: &str, window: &str) -> Result<(), Refusal> {
     let (hwnd, _) = windows::parse(window)?;
     self.streams.feed(window, hwnd).await?.settled(controller).await

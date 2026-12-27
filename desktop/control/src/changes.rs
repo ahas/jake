@@ -1,6 +1,6 @@
 // One window's picture as its stream delivers it, shared by every controller, and what each has not seen of it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD;
 use image::codecs::jpeg::JpegEncoder;
 use image::{RgbImage, imageops};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
 
 use crate::platform::{Pictures, Refusal};
 use crate::wire::{Change, Code, Rect};
@@ -20,6 +20,10 @@ const QUIET: Duration = Duration::from_millis(400);
 const GRACE: Duration = Duration::from_millis(200);
 /// How long typed text is given to show.
 const MOVE_MOST: Duration = Duration::from_secs(1);
+/// How long a picture is watched ahead of an input, to learn what moves in it by itself.
+const AMBIENT: Duration = Duration::from_millis(500);
+/// The share of the picture's squares, in percent, past which what moves by itself hides an input's effect.
+const AMBIENT_PERCENT: usize = 50;
 /// The longest a picture that keeps changing, a video's, is waited for.
 const SETTLE_MOST: Duration = Duration::from_secs(2);
 /// How long a new stream is given to deliver its first picture.
@@ -94,6 +98,45 @@ impl Feed {
     matches!(timeout(MOVE_MOST, moved).await, Ok(Ok(_)))
   }
 
+  /// The picture watched ahead of an input; none where it has no picture, or so much of it moves by itself that
+  /// no change could be laid to the input.
+  pub async fn watch(&self) -> Option<Watch> {
+    let mut latest = self.latest.subscribe();
+    let first = latest.wait_for(|latest| latest.picture.is_some());
+    timeout(FIRST_MOST, first).await.ok()?.ok()?;
+    let first = self.current()?;
+    let mut ambient = HashSet::new();
+    let until = Instant::now() + AMBIENT;
+    latest.mark_unchanged();
+    while let Ok(Ok(())) = timeout_at(until, latest.changed()).await {
+      let now = latest.borrow_and_update().picture.clone()?;
+      ambient.extend(changed_tiles(&first, &now)?);
+    }
+    let (width, height) = first.dimensions();
+    let tiles = (width.div_ceil(TILE) * height.div_ceil(TILE)) as usize;
+    if self.closed() || ambient.len() * 100 > tiles * AMBIENT_PERCENT {
+      return None;
+    }
+    Some(Watch {
+      before: self.current()?,
+      ambient,
+    })
+  }
+
+  /// Whether, within a moment, the picture changes where it did not move by itself. A window that closed or was
+  /// resized answered too.
+  pub async fn answered(&self, watch: &Watch) -> bool {
+    let mut latest = self.latest.subscribe();
+    let answered = latest.wait_for(|latest| {
+      latest.closed
+        || latest.picture.as_ref().is_some_and(|now| {
+          changed_tiles(&watch.before, now)
+            .is_none_or(|mut tiles| tiles.any(|at| !watch.ambient.contains(&at)))
+        })
+    });
+    matches!(timeout(MOVE_MOST, answered).await, Ok(Ok(_)))
+  }
+
   /// Resolves once the picture differs from what the controller last saw and has settled. A change that came
   /// before the call counts.
   pub async fn settled(&self, controller: &str) -> Result<(), Refusal> {
@@ -144,6 +187,12 @@ impl Feed {
       .await
       .map_err(|error| Refusal::plain(format!("The pictures could not be made: {error}.")))?
   }
+}
+
+/// A picture as it stood ahead of an input, and the squares that were moving in it by themselves.
+pub struct Watch {
+  before: Arc<RgbImage>,
+  ambient: HashSet<(u32, u32)>,
 }
 
 fn gone() -> Refusal {
@@ -199,12 +248,18 @@ fn jpeg(picture: &RgbImage) -> Result<String, Refusal> {
   Err(Refusal::plain("The window's picture is too large to send."))
 }
 
-// The rectangles around the squares that differ, neighbouring squares joined.
-fn changed_places(before: &RgbImage, after: &RgbImage) -> Vec<Rect> {
+// The squares two pictures differ in, by column and row, read as they are asked for; none where the two are
+// not of one size.
+fn changed_tiles<'a>(
+  before: &'a RgbImage,
+  after: &'a RgbImage,
+) -> Option<impl Iterator<Item = (u32, u32)> + 'a> {
+  if before.dimensions() != after.dimensions() {
+    return None;
+  }
   let (width, height) = after.dimensions();
-  let (columns, rows) = (width.div_ceil(TILE), height.div_ceil(TILE));
   let row = width as usize * 3;
-  let differs = |column: u32, line: u32| {
+  let differs = move |&(column, line): &(u32, u32)| {
     let (from, to) = (column * TILE, ((column + 1) * TILE).min(width));
     (line * TILE..((line + 1) * TILE).min(height)).any(|y| {
       let start = y as usize * row;
@@ -212,13 +267,17 @@ fn changed_places(before: &RgbImage, after: &RgbImage) -> Vec<Rect> {
       before.as_raw()[span.clone()] != after.as_raw()[span]
     })
   };
+  let squares = (0..height.div_ceil(TILE))
+    .flat_map(move |line| (0..width.div_ceil(TILE)).map(move |column| (column, line)));
+  Some(squares.filter(differs))
+}
+
+// The rectangles around the squares that differ, neighbouring squares joined.
+fn changed_places(before: &RgbImage, after: &RgbImage) -> Vec<Rect> {
+  let (width, height) = after.dimensions();
   let mut places: Vec<[u32; 4]> = Vec::new();
-  for line in 0..rows {
-    for column in 0..columns {
-      if differs(column, line) {
-        join(&mut places, [column, line, column + 1, line + 1]);
-      }
-    }
+  for (column, line) in changed_tiles(before, after).into_iter().flatten() {
+    join(&mut places, [column, line, column + 1, line + 1]);
   }
   if places.len() > PLACES_MOST {
     places = places.into_iter().reduce(union).into_iter().collect();
@@ -333,6 +392,35 @@ mod tests {
     feed.pictures("a", false).await.unwrap();
     assert_eq!(Instant::now() - asked, GRACE + SETTLE_MOST);
     playing.abort();
+
+    // What moves by itself is no answer to an input; a change elsewhere is.
+    let feed = Arc::new(Feed::default());
+    feed.push(blank());
+    let blinking = Arc::clone(&feed);
+    let blink = tokio::spawn(async move {
+      for lit in [true, false].into_iter().cycle() {
+        tokio::time::sleep(AMBIENT / 5).await;
+        blinking.push(if lit { painted(0, 0, 10, 10) } else { blank() });
+      }
+    });
+    let watch = feed.watch().await.unwrap();
+    assert!(!feed.answered(&watch).await);
+    blink.abort();
+    feed.push(painted(400, 400, 10, 10));
+    assert!(feed.answered(&watch).await);
+
+    // A picture that moves all over tells nothing.
+    let playing = Arc::clone(&feed);
+    let video = tokio::spawn(async move {
+      for height in [480, 400].into_iter().cycle() {
+        tokio::time::sleep(AMBIENT / 5).await;
+        playing.push(painted(0, 0, 640, height));
+        tokio::time::sleep(AMBIENT / 5).await;
+        playing.push(blank());
+      }
+    });
+    assert!(feed.watch().await.is_none());
+    video.abort();
 
     feed.close();
     assert_eq!(feed.pictures("a", false).await.unwrap_err().code, Some(Code::Stale));

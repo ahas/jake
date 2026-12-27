@@ -55,7 +55,18 @@ pub struct Pictures {
   pub changes: Vec<Change>,
 }
 
+/// What a window reports of itself, as far as an input is judged by it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Reading {
+  /// It reports no control of its own, as a game's window does.
+  pub bare: bool,
+}
+
 pub trait Desktop {
+  /// The window read anew, leaving what controllers were answered as it was; none where it does not read, and
+  /// then nothing is concluded about it.
+  fn reading(&self, window: &str) -> impl Future<Output = Option<Reading>> + Send;
+
   fn windows(&self) -> impl Future<Output = Result<Vec<Window>, Refusal>> + Send;
 
   /// The open window or tab that already serves `target`, the one `last` used first; nothing is changed.
@@ -86,6 +97,16 @@ pub trait Desktop {
 }
 
 pub trait Screen {
+  /// The window's picture watched from before an input.
+  type Watch: Send;
+
+  /// Watch the picture ahead of an input; none where a later change could not be laid to the input, the reason
+  /// noted for `controller`.
+  fn watch(&self, controller: &str, window: &str) -> impl Future<Output = Option<Self::Watch>> + Send;
+
+  /// Whether the picture showed anything of the input within a moment.
+  fn answered(&self, watch: Self::Watch) -> impl Future<Output = bool> + Send;
+
   /// Resolves once the window's picture differs from what `controller` last saw and has settled.
   fn settled(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
 
@@ -173,6 +194,10 @@ fn unsupported() -> Refusal {
 }
 
 impl Desktop for Unsupported {
+  async fn reading(&self, _: &str) -> Option<Reading> {
+    None
+  }
+
   async fn windows(&self) -> Result<Vec<Window>, Refusal> {
     Err(unsupported())
   }
@@ -195,6 +220,16 @@ impl Desktop for Unsupported {
 }
 
 impl Screen for Unsupported {
+  type Watch = ();
+
+  async fn watch(&self, _: &str, _: &str) -> Option<()> {
+    None
+  }
+
+  async fn answered(&self, (): ()) -> bool {
+    true
+  }
+
   async fn settled(&self, _: &str, _: &str) -> Result<(), Refusal> {
     Err(unsupported())
   }

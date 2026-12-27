@@ -365,8 +365,17 @@ impl<P: Platform> Control<P> {
 
   async fn input(&self, controller: &Controller, window: &str, input: &Input) -> Result<(), Refusal> {
     let key = controller.key.as_str();
+    let watch = self.watched(key, window, input).await;
     match self.platform.perform(key, window, input).await {
-      Ok(()) => return Ok(()),
+      Ok(()) => {
+        // A game answers a background input as sent and takes nothing of it, which only its picture tells.
+        let Some(watch) = watch else {
+          return Ok(());
+        };
+        if self.platform.answered(watch).await {
+          return Ok(());
+        }
+      }
       Err(Unperformed::Refused(refusal)) => return Err(refusal),
       Err(Unperformed::NeedsRealInput) => {}
     }
@@ -377,6 +386,15 @@ impl<P: Platform> Control<P> {
     let done = self.borrowed(controller, window, input).await;
     self.registry.give_back(key);
     done
+  }
+
+  // Only a window with no controls is judged by its picture: one with controls is borrowed for on the engine's
+  // word alone. A move is the cursor's own and reaches no window.
+  async fn watched(&self, key: &str, window: &str, input: &Input) -> Option<P::Watch> {
+    if matches!(input, Input::Move { .. }) || !self.platform.reading(window).await?.bare {
+      return None;
+    }
+    self.platform.watch(key, window).await
   }
 
   async fn borrowed(&self, controller: &Controller, window: &str, input: &Input) -> Result<(), Refusal> {
