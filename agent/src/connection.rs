@@ -1,6 +1,6 @@
 // The agent's tunnel: dialing the hub, serving one connection's frames, and redialing without end.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
@@ -200,8 +200,9 @@ impl Agent {
       .copied()
       .chain(windows)
       .map(|shell| format!("exec:{shell}"));
-    let streamed: BTreeSet<&u16> = self.config.stream_ports.iter().chain(self.served.keys()).collect();
-    let ports = streamed.into_iter().map(|port| format!("stream:{port}"));
+    let configured = &self.config.stream_ports;
+    let served = self.served.keys().filter(|port| !configured.contains(port));
+    let ports = configured.iter().chain(served).map(|port| format!("stream:{port}"));
     let listens = self.config.listen_ports.iter().map(|port| format!("listen:{port}"));
     let release = self.takes_releases.then(|| RELEASE_CAPABILITY.to_owned());
     shells
