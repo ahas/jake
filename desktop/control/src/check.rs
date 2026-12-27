@@ -2,10 +2,10 @@
 // answer: one yes of theirs presses one box on one page once, and everything else is handed to them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::Instant;
 
@@ -18,31 +18,20 @@ const VERIFIES: Duration = Duration::from_secs(10);
 /// How long a page whose check was pressed takes no further yes for one.
 const SPENT: Duration = Duration::from_secs(600);
 
-// What the checkbox of reCAPTCHA, Turnstile and hCaptcha is called, in the languages the app is used in.
-const BOXES: [&str; 11] = [
-  "verify you are human",
-  "i'm not a robot",
-  "i’m not a robot",
-  "i am human",
-  "hcaptcha checkbox",
-  "로봇이 아닙니다",
-  "사람인지 확인",
-  "사람입니다",
-  "ロボットではありません",
-  "人間であることを確認",
-  "确认您是真人",
-];
-// The frame Turnstile stands in, whose box carries no name of its own in some browsers.
-const FRAME: &str = "cloudflare security challenge";
-// What a picture puzzle asks.
-const PUZZLES: [&str; 6] = [
-  "select all images",
-  "select all squares",
-  "click verify once there are none left",
-  "please click each image",
-  "이미지를 모두 선택",
-  "이미지 모두 선택",
-];
+/// The words a check is recognised by, in the languages the app is used in.
+#[derive(Deserialize)]
+struct Words {
+  /// What the checkbox of reCAPTCHA, Turnstile and hCaptcha is called.
+  boxes: Vec<String>,
+  /// The frame Turnstile stands in, whose box carries no name of its own in some browsers.
+  frame: String,
+  /// What a picture puzzle asks.
+  puzzles: Vec<String>,
+}
+
+static WORDS: LazyLock<Words> = LazyLock::new(|| {
+  serde_json::from_str(include_str!("../words/check.json")).expect("words/check.json reads")
+});
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -67,7 +56,7 @@ pub fn find(state: &Value, origin: [i32; 2]) -> Option<Found> {
       .chain(rows(state, "observations"))
       .filter(|row| row["in_web_content"] == true)
   };
-  let says = |row: &Value, phrases: &[&str]| {
+  let says = |row: &Value, phrases: &[String]| {
     let label = text(row, "label").to_lowercase();
     phrases.iter().any(|phrase| label.contains(phrase))
   };
@@ -79,17 +68,17 @@ pub fn find(state: &Value, origin: [i32; 2]) -> Option<Found> {
       kind,
     })
   };
-  if let Some(puzzle) = web().find(|row| says(row, &PUZZLES)) {
+  if let Some(puzzle) = web().find(|row| says(row, &WORDS.puzzles)) {
     return found(puzzle, Kind::Puzzle).or(Some(Found {
       page: page.clone(),
       rect: [0; 4],
       kind: Kind::Puzzle,
     }));
   }
-  let framed = web().any(|row| says(row, &[FRAME]));
+  let framed = web().any(|row| says(row, std::slice::from_ref(&WORDS.frame)));
   web()
     .filter(|row| row["role"] == "CheckBox" && row["checked"] != true)
-    .filter(|row| says(row, &BOXES) || framed && text(row, "label").is_empty())
+    .filter(|row| says(row, &WORDS.boxes) || framed && text(row, "label").is_empty())
     .find_map(|row| found(row, Kind::Box))
 }
 

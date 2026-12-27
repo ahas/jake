@@ -1,0 +1,24 @@
+{
+  "boxes": [
+    "verify you are human",
+    "i'm not a robot",
+    "i’m not a robot",
+    "i am human",
+    "hcaptcha checkbox",
+    "로봇이 아닙니다",
+    "사람인지 확인",
+    "사람입니다",
+    "ロボットではありません",
+    "人間であることを確認",
+    "确认您是真人"
+  ],
+  "frame": "cloudflare security challenge",
+  "puzzles": [
+    "select all images",
+    "select all squares",
+    "click verify once there are none left",
+    "please click each image",
+    "이미지를 모두 선택",
+    "이미지 모두 선택"
+  ]
+}

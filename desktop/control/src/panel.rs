@@ -1,6 +1,10 @@
 // What the person at the PC sees of the controllers, apart from how a system draws it: the panel's words and
 // places, what a press on it orders, and the colours controllers are told apart by.
 
+use std::sync::LazyLock;
+
+use serde::Deserialize;
+
 use crate::input::persons_own;
 
 /// Who is at work on the PC and who is cut off, as the screen shows it.
@@ -72,8 +76,19 @@ const ROW: i32 = 32;
 const GAP: i32 = 8;
 const BUTTON: i32 = 88;
 const LINE: i32 = 20;
-// What the person's own remote debugging switch opens, said where they watch the work.
-const DEBUGGING: [&str; 2] = ["브라우저의 원격 디버깅을 켜면", "로그인한 페이지에도 조작이 닿습니다."];
+
+/// The words of a check for a person, and of what the person's own remote debugging switch opens.
+#[derive(Deserialize)]
+struct Words {
+  check: String,
+  approve: String,
+  handed: String,
+  debugging: Vec<String>,
+}
+
+static WORDS: LazyLock<Words> = LazyLock::new(|| {
+  serde_json::from_str(include_str!("../words/panel.json")).expect("words/panel.json reads")
+});
 
 /// The colour of the `at`th controller, each read under white words; written red, green, blue.
 pub fn colour(at: usize) -> u32 {
@@ -105,10 +120,10 @@ pub fn layout(standing: &Standing, marks: impl Fn(&str) -> Option<u32>) -> Layou
   };
   for (id, label) in &standing.checks {
     let order = Order::Approve { id: id.clone() };
-    row(format!("사람 확인 · {label}"), None, Some(("눌러도 됨", order, false)));
+    row(format!("{} · {label}", WORDS.check), None, Some((WORDS.approve.as_str(), order, false)));
   }
   for (_, label) in &standing.handed {
-    row(format!("직접 확인해 주세요 · {label}"), None, None);
+    row(format!("{} · {label}", WORDS.handed), None, None);
   }
   for (key, label) in &standing.attached {
     let order = Order::Cut {
@@ -137,10 +152,10 @@ pub fn layout(standing: &Standing, marks: impl Fn(&str) -> Option<u32>) -> Layou
     });
     top += ROW + GAP;
   }
-  for words in DEBUGGING {
+  for words in &WORDS.debugging {
     layout.texts.push(Text {
       rect: [PAD, top - GAP / 2, WIDTH - 2 * PAD, LINE],
-      words: words.to_owned(),
+      words: words.clone(),
       mark: None,
     });
     top += LINE;
