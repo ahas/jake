@@ -1,0 +1,209 @@
+// What an operating system gives: windows and their controls, the screen, input, the cursors shown and the
+// person's own input. Everything only one system has stands behind these.
+
+use std::future::Future;
+use std::time::Duration;
+
+use crate::wire::{Change, Code, Controller, Element, Input, Target, Window};
+
+/// Why something was not done; `code` where a program is to tell it apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refusal {
+  pub code: Option<Code>,
+  pub message: String,
+}
+
+impl Refusal {
+  pub fn coded(code: Code, message: impl Into<String>) -> Self {
+    Self {
+      code: Some(code),
+      message: message.into(),
+    }
+  }
+
+  pub fn plain(message: impl Into<String>) -> Self {
+    Self {
+      code: None,
+      message: message.into(),
+    }
+  }
+}
+
+/// Why the virtual mouse and keyboard did not carry an input out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unperformed {
+  Refused(Refusal),
+  /// The window takes no virtual input, only the real mouse and keyboard.
+  NeedsRealInput,
+}
+
+/// A window, and the tab in it where it holds tabs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opened {
+  pub window: String,
+  pub tab: Option<String>,
+}
+
+/// What a controller has not seen of a window yet.
+#[derive(Debug, Default)]
+pub struct Pictures {
+  /// The whole window, on a first look, on a full change and where it is asked for.
+  pub whole: Option<String>,
+  pub changes: Vec<Change>,
+}
+
+pub trait Desktop {
+  fn windows(&self) -> impl Future<Output = Result<Vec<Window>, Refusal>> + Send;
+
+  /// The open window or tab that already serves `target`, the one `last` used first; nothing is changed.
+  fn find(
+    &self,
+    target: &Target,
+    last: Option<&Opened>,
+  ) -> impl Future<Output = Result<Option<Opened>, Refusal>> + Send;
+
+  /// Bring `target` up in `found`, or in a new window where nothing was found.
+  fn open(
+    &self,
+    target: &Target,
+    found: Option<&Opened>,
+  ) -> impl Future<Output = Result<Opened, Refusal>> + Send;
+
+  fn controls(&self, window: &str) -> impl Future<Output = Result<Vec<Element>, Refusal>> + Send;
+}
+
+pub trait Screen {
+  /// Resolves once the window's picture has changed and settled.
+  fn settled(&self, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// What `controller` has not seen of the window, the whole of it too where `whole` asks.
+  fn pictures(
+    &self,
+    controller: &str,
+    window: &str,
+    whole: bool,
+  ) -> impl Future<Output = Result<Pictures, Refusal>> + Send;
+}
+
+pub trait Hands {
+  /// Carry `input` out with the controller's virtual mouse and keyboard.
+  fn perform(
+    &self,
+    controller: &str,
+    window: &str,
+    input: &Input,
+  ) -> impl Future<Output = Result<(), Unperformed>> + Send;
+
+  /// Carry `input` out with the real mouse and keyboard.
+  fn borrow(
+    &self,
+    controller: &str,
+    window: &str,
+    input: &Input,
+  ) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// Stop whatever is under way for the controller and let go of every button and key it holds down.
+  fn halt(&self, controller: &str) -> impl Future<Output = ()> + Send;
+}
+
+pub trait Cursors {
+  /// Show the controller's cursor and name, which may already stand.
+  fn appear(&self, controller: &Controller);
+
+  fn leave(&self, controller: &str);
+
+  /// Show that the real mouse and keyboard are borrowed; answers once the notice is on the screen.
+  fn borrowing(&self, controller: &Controller) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// Take the borrowing notice down.
+  fn returned(&self);
+}
+
+pub trait Person {
+  /// How long the person's own mouse and keyboard have been still.
+  fn still_for(&self) -> Duration;
+
+  /// Resolves at the person's next own input, never at input this program makes; it listens from the call on,
+  /// before it is first polled.
+  fn touched(&self) -> impl Future<Output = ()> + Send;
+}
+
+pub trait Platform: Desktop + Screen + Hands + Cursors + Person + Send + Sync + 'static {}
+
+impl<P: Desktop + Screen + Hands + Cursors + Person + Send + Sync + 'static> Platform for P {}
+
+/// The platform of the system this build runs on.
+pub type Native = Unsupported;
+
+pub fn native() -> Native {
+  Unsupported
+}
+
+/// A system nothing of the PC can be seen or worked on.
+pub struct Unsupported;
+
+fn unsupported() -> Refusal {
+  Refusal::coded(Code::UnsupportedPlatform, "This app cannot see or work the PC on this system.")
+}
+
+impl Desktop for Unsupported {
+  async fn windows(&self) -> Result<Vec<Window>, Refusal> {
+    Err(unsupported())
+  }
+
+  async fn find(&self, _: &Target, _: Option<&Opened>) -> Result<Option<Opened>, Refusal> {
+    Err(unsupported())
+  }
+
+  async fn open(&self, _: &Target, _: Option<&Opened>) -> Result<Opened, Refusal> {
+    Err(unsupported())
+  }
+
+  async fn controls(&self, _: &str) -> Result<Vec<Element>, Refusal> {
+    Err(unsupported())
+  }
+}
+
+impl Screen for Unsupported {
+  async fn settled(&self, _: &str) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  async fn pictures(&self, _: &str, _: &str, _: bool) -> Result<Pictures, Refusal> {
+    Err(unsupported())
+  }
+}
+
+impl Hands for Unsupported {
+  async fn perform(&self, _: &str, _: &str, _: &Input) -> Result<(), Unperformed> {
+    Err(Unperformed::Refused(unsupported()))
+  }
+
+  async fn borrow(&self, _: &str, _: &str, _: &Input) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  async fn halt(&self, _: &str) {}
+}
+
+impl Cursors for Unsupported {
+  fn appear(&self, _: &Controller) {}
+
+  fn leave(&self, _: &str) {}
+
+  async fn borrowing(&self, _: &Controller) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  fn returned(&self) {}
+}
+
+impl Person for Unsupported {
+  fn still_for(&self) -> Duration {
+    Duration::ZERO
+  }
+
+  async fn touched(&self) {
+    std::future::pending().await
+  }
+}

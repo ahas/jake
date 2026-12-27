@@ -1,0 +1,312 @@
+// The rules of the PC's controls over a stand-in platform, spoken to over the wire.
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use jake_control::Control;
+use jake_control::cuts::Cuts;
+use jake_control::platform::{
+  Cursors, Desktop, Hands, Opened, Person, Pictures, Refusal, Screen, Unperformed,
+};
+use jake_control::wire::{Controller, Element, Input, Target, Window};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+use tokio::sync::{Notify, mpsc, watch};
+
+/// Typed text `hang` never ends, `real` asks for the real keyboard and `real-hang` never gives it back.
+#[derive(Clone, Default)]
+struct Pc {
+  did: Arc<Mutex<Vec<String>>>,
+  person: Arc<Notify>,
+  happened: Arc<Notify>,
+}
+
+impl Pc {
+  fn note(&self, what: String) {
+    self.did.lock().unwrap().push(what);
+    self.happened.notify_waiters();
+  }
+
+  fn did(&self) -> Vec<String> {
+    self.did.lock().unwrap().clone()
+  }
+
+  async fn until(&self, what: &str) {
+    loop {
+      let happened = self.happened.notified();
+      tokio::pin!(happened);
+      happened.as_mut().enable();
+      if self.did().iter().any(|done| done == what) {
+        return;
+      }
+      happened.await;
+    }
+  }
+}
+
+impl Desktop for Pc {
+  async fn windows(&self) -> Result<Vec<Window>, Refusal> {
+    Ok(
+      ["one", "two"]
+        .map(|id| Window {
+          id: id.into(),
+          program: "editor".into(),
+          title: id.into(),
+          monitor: 0,
+          minimized: false,
+          covered: false,
+          elevated: false,
+          blocked_by: None,
+        })
+        .into(),
+    )
+  }
+
+  async fn find(&self, _: &Target, last: Option<&Opened>) -> Result<Option<Opened>, Refusal> {
+    Ok(last.cloned())
+  }
+
+  async fn open(&self, _: &Target, found: Option<&Opened>) -> Result<Opened, Refusal> {
+    Ok(found.cloned().unwrap_or(Opened {
+      window: "one".into(),
+      tab: None,
+    }))
+  }
+
+  async fn controls(&self, _: &str) -> Result<Vec<Element>, Refusal> {
+    Ok(Vec::new())
+  }
+}
+
+impl Screen for Pc {
+  async fn settled(&self, _: &str) -> Result<(), Refusal> {
+    Ok(())
+  }
+
+  async fn pictures(&self, _: &str, _: &str, whole: bool) -> Result<Pictures, Refusal> {
+    Ok(Pictures {
+      whole: whole.then(|| "picture".into()),
+      changes: Vec::new(),
+    })
+  }
+}
+
+impl Hands for Pc {
+  async fn perform(&self, key: &str, _: &str, input: &Input) -> Result<(), Unperformed> {
+    let Input::Type { text } = input else {
+      return Ok(());
+    };
+    if text.starts_with("real") {
+      return Err(Unperformed::NeedsRealInput);
+    }
+    self.note(format!("{key} types {text}"));
+    if text == "hang" {
+      std::future::pending::<()>().await;
+    }
+    Ok(())
+  }
+
+  async fn borrow(&self, key: &str, _: &str, input: &Input) -> Result<(), Refusal> {
+    self.note(format!("{key} borrows"));
+    if matches!(input, Input::Type { text } if text == "real-hang") {
+      std::future::pending::<()>().await;
+    }
+    Ok(())
+  }
+
+  async fn halt(&self, key: &str) {
+    self.note(format!("{key} halted"));
+  }
+}
+
+impl Cursors for Pc {
+  fn appear(&self, _: &Controller) {}
+
+  fn leave(&self, _: &str) {}
+
+  async fn borrowing(&self, _: &Controller) -> Result<(), Refusal> {
+    Ok(())
+  }
+
+  fn returned(&self) {
+    self.note("returned".into());
+  }
+}
+
+impl Person for Pc {
+  fn still_for(&self) -> Duration {
+    Duration::from_secs(60)
+  }
+
+  // `notify_waiters` reaches a `Notified` from its making on, polled or not.
+  fn touched(&self) -> impl Future<Output = ()> + Send {
+    self.person.notified()
+  }
+}
+
+struct App {
+  pc: Pc,
+  control: Arc<Control<Pc>>,
+  streams: mpsc::UnboundedSender<DuplexStream>,
+  lock: watch::Sender<bool>,
+  kept: PathBuf,
+}
+
+fn kept(test: &str) -> PathBuf {
+  let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("control-cuts-{test}.json"));
+  let _ = std::fs::remove_file(&path);
+  path
+}
+
+fn app_on(kept: PathBuf) -> App {
+  let pc = Pc::default();
+  let (lock, locked) = watch::channel(false);
+  let control = Control::new(pc.clone(), Cuts::load(kept.clone()).0, locked);
+  let (streams, handed) = mpsc::unbounded_channel();
+  tokio::spawn(Arc::clone(&control).serve(handed));
+  App {
+    pc,
+    control,
+    streams,
+    lock,
+    kept,
+  }
+}
+
+impl App {
+  async fn send(&self, request: Value) -> BufReader<DuplexStream> {
+    let (mut near, far) = tokio::io::duplex(64 * 1024);
+    self.streams.send(far).unwrap();
+    near.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+    BufReader::new(near)
+  }
+
+  async fn ask(&self, key: &str, actions: Value) -> Value {
+    answer(self.send(request(key, actions)).await).await
+  }
+}
+
+fn request(key: &str, actions: Value) -> Value {
+  json!({
+    "version": 1,
+    "controller": { "key": key, "label": key.to_uppercase(), "role": "supervisor" },
+    "actions": actions,
+    "waitMs": 1000,
+  })
+}
+
+async fn answer(mut stream: BufReader<DuplexStream>) -> Value {
+  let mut line = String::new();
+  stream.read_line(&mut line).await.unwrap();
+  serde_json::from_str(&line).unwrap()
+}
+
+fn typing(window: &str, texts: &[&str]) -> Value {
+  let mut actions = vec![json!({ "kind": "window", "id": window })];
+  actions.extend(texts.iter().map(|text| json!({ "kind": "type", "text": text })));
+  Value::Array(actions)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_takes_one_controller_and_tells_the_other_who_has_it() {
+  let app = app_on(kept("busy"));
+  assert_eq!(app.ask("a", typing("one", &["first"])).await["ok"], true);
+  let refused = app.ask("b", typing("one", &["second"])).await;
+  assert_eq!(refused["code"], "window-busy", "{refused}");
+  assert_eq!(refused["holders"][0]["label"], "A");
+  assert_eq!(app.pc.did(), ["a types first"]);
+
+  assert_eq!(app.ask("a", json!([{ "kind": "done" }])).await["ok"], true);
+  assert_eq!(app.ask("b", typing("one", &["second"])).await["ok"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cut_stops_the_action_under_way_and_stays_until_the_person_lifts_it() {
+  let app = app_on(kept("cut"));
+  let stream = app.send(request("a", typing("one", &["hang", "after"]))).await;
+  app.pc.until("a types hang").await;
+  app.control.cut("a", "A").await.unwrap();
+
+  let stopped = answer(stream).await;
+  assert_eq!((stopped["code"].clone(), stopped["did"].clone()), (json!("cut"), json!(1)), "{stopped}");
+  assert_eq!(app.pc.did(), ["a types hang", "a halted"]);
+  assert!(!app.control.attached());
+
+  // No action of the wire lifts a cut, and the app started again keeps it.
+  let again = app_on(app.kept.clone());
+  for actions in [json!([{ "kind": "done" }]), typing("one", &["again"])] {
+    assert_eq!(again.ask("a", actions).await["code"], "cut");
+  }
+  assert_eq!(again.ask("b", typing("one", &["other"])).await["ok"], true);
+  assert!(!again.ask("b", json!([{ "kind": "allow" }])).await["ok"].as_bool().unwrap());
+  assert_eq!(again.ask("a", typing("two", &["again"])).await["code"], "cut");
+
+  again.control.cuts().allow("a").unwrap();
+  assert_eq!(again.ask("a", typing("two", &["back"])).await["ok"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn everybody_is_cut_by_cut_all_and_by_a_cuts_file_that_does_not_read() {
+  let app = app_on(kept("all"));
+  app.control.cut_all().await.unwrap();
+  assert_eq!(app.ask("a", typing("one", &["x"])).await["code"], "cut");
+  assert_eq!(app_on(app.kept.clone()).ask("b", json!([{ "kind": "windows" }])).await["code"], "cut");
+
+  let broken = kept("broken");
+  std::fs::write(&broken, "{").unwrap();
+  assert_eq!(app_on(broken).ask("a", json!([{ "kind": "windows" }])).await["code"], "cut");
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_seen_or_worked_while_the_pc_is_locked() {
+  let app = app_on(kept("locked"));
+  let stream = app.send(request("a", typing("one", &["hang", "after"]))).await;
+  app.pc.until("a types hang").await;
+  app.lock.send_replace(true);
+  assert_eq!(answer(stream).await["code"], "locked");
+
+  for actions in [json!([{ "kind": "windows" }]), typing("two", &["x"])] {
+    let refused = app.ask("b", actions).await;
+    assert_eq!(refused["code"], "locked");
+    assert_eq!(refused["windows"], json!([]));
+  }
+  assert_eq!(app.pc.did(), ["a types hang", "a halted"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_caller_that_leaves_has_its_action_stopped() {
+  let app = app_on(kept("gone"));
+  let stream = app.send(request("a", typing("one", &["hang", "after"]))).await;
+  app.pc.until("a types hang").await;
+  drop(stream);
+  app.pc.until("a halted").await;
+  assert_eq!(app.pc.did(), ["a types hang", "a halted"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_real_keyboard_goes_to_one_controller_and_back_at_the_persons_touch() {
+  let app = app_on(kept("borrow"));
+  let first = app.send(request("a", typing("one", &["real-hang", "real"]))).await;
+  app.pc.until("a borrows").await;
+  assert_eq!(app.ask("b", typing("two", &["real"])).await["code"], "borrow-busy");
+
+  app.pc.person.notify_waiters();
+  assert_eq!(answer(first).await["code"], "person-active");
+  assert_eq!(app.pc.did(), ["a borrows", "a halted", "returned"]);
+  assert_eq!(app.ask("b", typing("two", &["real"])).await["ok"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_with_one_action_that_does_not_read_does_nothing() {
+  let app = app_on(kept("unread"));
+  let actions = json!([
+    { "kind": "window", "id": "one" },
+    { "kind": "type", "text": "x" },
+    { "kind": "click", "x": 1 },
+  ]);
+  let refused = app.ask("a", actions).await;
+  assert_eq!((refused["ok"].clone(), refused["did"].clone()), (json!(false), json!(0)), "{refused}");
+  assert!(app.pc.did().is_empty());
+}

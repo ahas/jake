@@ -1,0 +1,362 @@
+// Each stream's one request carried out under the rules every platform shares: one controller to a window, the
+// person's cuts and lock, and one borrower of the real mouse and keyboard.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use tokio::io::{
+  AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
+use tokio::sync::{mpsc, watch};
+use tokio::time::{sleep, timeout};
+
+use crate::cuts::Cuts;
+use crate::platform::{Opened, Platform, Refusal, Unperformed};
+use crate::registry::{PRESENCE, Registry};
+use crate::wire::{Action, Answer, Code, Controller, Input, Request};
+
+/// The port the app serves through its agent.
+pub const PORT: u16 = 7575;
+
+const REQUEST_MOST: u64 = 1024 * 1024;
+const REQUEST_WAIT: Duration = Duration::from_secs(30);
+/// How long the person's mouse and keyboard are still before they are borrowed.
+const STILL: Duration = Duration::from_secs(3);
+
+/// The PC's controls as every caller reaches them.
+pub struct Control<P> {
+  platform: P,
+  registry: Registry,
+  cuts: Cuts,
+  locked: watch::Receiver<bool>,
+}
+
+impl<P: Platform> Control<P> {
+  pub fn new(platform: P, cuts: Cuts, locked: watch::Receiver<bool>) -> Arc<Self> {
+    Arc::new(Self {
+      platform,
+      registry: Registry::default(),
+      cuts,
+      locked,
+    })
+  }
+
+  /// Answer every stream handed over, each on a task of its own.
+  pub async fn serve<S>(self: Arc<Self>, mut streams: mpsc::UnboundedReceiver<S>)
+  where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+  {
+    while let Some(stream) = streams.recv().await {
+      tokio::spawn(Arc::clone(&self).answer(stream));
+    }
+  }
+
+  /// Whether any controller is attached.
+  pub fn attached(&self) -> bool {
+    !self.registry.attached().is_empty()
+  }
+
+  /// The person's cuts, which the app's screen code lifts.
+  pub fn cuts(&self) -> &Cuts {
+    &self.cuts
+  }
+
+  /// Cut one controller off, in the middle of an action too.
+  pub async fn cut(&self, key: &str, label: &str) -> std::io::Result<()> {
+    let written = self.cuts.cut(key, label);
+    self.drop_still(key).await;
+    written
+  }
+
+  /// Cut every controller off.
+  pub async fn cut_all(&self) -> std::io::Result<()> {
+    let written = self.cuts.cut_all();
+    for key in self.registry.attached() {
+      self.drop_still(&key).await;
+    }
+    written
+  }
+
+  // A controller with a call under way is stopped by that call; a still one is detached here.
+  async fn drop_still(&self, key: &str) {
+    if !self.registry.in_call(key) {
+      self.platform.halt(key).await;
+      self.registry.release(key);
+      self.platform.leave(key);
+    }
+  }
+
+  async fn answer<S: AsyncRead + AsyncWrite + Send>(self: Arc<Self>, stream: S) {
+    let (reader, writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let mut bounded = (&mut reader).take(REQUEST_MOST);
+    let read = timeout(REQUEST_WAIT, bounded.read_until(b'\n', &mut line)).await;
+    if !matches!(read, Ok(Ok(_))) || line.is_empty() {
+      return;
+    }
+    let answer = match Request::read(&line) {
+      Ok(request) => {
+        let answer = self.carry_out(&request, gone(reader)).await;
+        self.tidy(&request.controller.key);
+        answer
+      }
+      Err(why) => Some(refused(Refusal::plain(why), 0)),
+    };
+    if let Some(answer) = answer {
+      send(writer, &answer).await;
+    }
+  }
+
+  // The cursor goes with the controller: now where it detached, else once its presence runs out.
+  fn tidy(self: &Arc<Self>, key: &str) {
+    if self.cuts.is_cut(key) {
+      self.registry.release(key);
+    }
+    if !self.registry.present(key) {
+      self.platform.leave(key);
+      return;
+    }
+    let control = Arc::clone(self);
+    tokio::spawn(async move {
+      sleep(PRESENCE).await;
+      for gone in control.registry.expire() {
+        control.platform.leave(&gone);
+      }
+    });
+  }
+
+  /// The request carried out, or none where its caller left. A cut, a lock or the caller leaving stops it where
+  /// it stands, and the window passes on only after the platform has let go.
+  async fn carry_out(&self, request: &Request, gone: impl Future<Output = ()>) -> Option<Answer> {
+    let key = request.controller.key.as_str();
+    let did = AtomicUsize::new(0);
+    tokio::pin!(gone);
+    let lane = self.registry.lane(key);
+    let _lane = tokio::select! {
+      biased;
+      () = &mut gone => return None,
+      refusal = self.barred(key) => return Some(refused(refusal, 0)),
+      held = lane.lock() => held,
+    };
+    let _call = self.registry.enter(key);
+    let stopped = tokio::select! {
+      biased;
+      () = &mut gone => None,
+      refusal = self.barred(key) => Some(refusal),
+      answer = self.run(request, &did) => return Some(answer),
+    };
+    self.platform.halt(key).await;
+    if self.registry.borrows(key) {
+      self.platform.returned();
+    }
+    stopped.map(|refusal| refused(refusal, did.load(Ordering::Relaxed)))
+  }
+
+  // Resolves once the controller may do nothing on the PC.
+  async fn barred(&self, key: &str) -> Refusal {
+    let mut locked = self.locked.clone();
+    let lock = async {
+      if locked.wait_for(|locked| *locked).await.is_err() {
+        std::future::pending::<()>().await;
+      }
+    };
+    tokio::select! {
+      () = self.cuts.until_cut(key) => cut(),
+      () = lock => locked_out(),
+    }
+  }
+
+  fn check(&self, key: &str) -> Result<(), Refusal> {
+    if self.cuts.is_cut(key) {
+      return Err(cut());
+    }
+    if *self.locked.borrow() {
+      return Err(locked_out());
+    }
+    Ok(())
+  }
+
+  async fn run(&self, request: &Request, did: &AtomicUsize) -> Answer {
+    let done = self.act_all(request, did).await;
+    let mut answer = Answer {
+      ok: true,
+      did: did.load(Ordering::Relaxed),
+      ..Answer::default()
+    };
+    // What refused an action is told before what refused the look after it.
+    let seen = self.look(request, &mut answer).await;
+    if let Err(refusal) = done.and(seen) {
+      answer.ok = false;
+      answer.code = refusal.code;
+      answer.message = Some(refusal.message);
+    }
+    answer
+  }
+
+  async fn act_all(&self, request: &Request, did: &AtomicUsize) -> Result<(), Refusal> {
+    for action in &request.actions {
+      self.check(&request.controller.key)?;
+      self.act(request, action).await?;
+      did.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
+  }
+
+  async fn act(&self, request: &Request, action: &Action) -> Result<(), Refusal> {
+    let controller = &request.controller;
+    let key = controller.key.as_str();
+    let wait = Duration::from_millis(request.wait_ms);
+    match action {
+      Action::Windows => {}
+      Action::View => {
+        self.chosen(key)?;
+      }
+      Action::Done => self.registry.done(key),
+      Action::Wait => {
+        let window = self.chosen(key)?.window;
+        // A screen that stays as it was is waited for no longer than asked, and is no failure.
+        if let Ok(settled) = timeout(wait, self.platform.settled(&window)).await {
+          settled?;
+        }
+      }
+      Action::Window { id } => {
+        if !self.platform.windows().await?.iter().any(|window| window.id == *id) {
+          return Err(Refusal::coded(Code::Stale, format!("No window {id} is open now.")));
+        }
+        self.take(controller, id, wait).await?;
+        let opened = Opened {
+          window: id.clone(),
+          tab: None,
+        };
+        self.registry.remember(key, opened);
+      }
+      Action::Open(target) => {
+        let last = self.registry.remembered(key);
+        let found = self.platform.find(target, last.as_ref()).await?;
+        if let Some(found) = &found {
+          self.take(controller, &found.window, wait).await?;
+        }
+        let opened = self.platform.open(target, found.as_ref()).await?;
+        self.take(controller, &opened.window, wait).await?;
+        self.registry.remember(key, opened);
+      }
+      Action::Input(input) => {
+        let window = self.chosen(key)?.window;
+        self.take(controller, &window, wait).await?;
+        self.input(controller, &window, input).await?;
+      }
+    }
+    Ok(())
+  }
+
+  fn chosen(&self, key: &str) -> Result<Opened, Refusal> {
+    self
+      .registry
+      .remembered(key)
+      .ok_or_else(|| Refusal::plain("No window is chosen: choose one with window or open."))
+  }
+
+  async fn take(&self, controller: &Controller, window: &str, wait: Duration) -> Result<(), Refusal> {
+    self.registry.turn(controller, window, wait).await.map_err(|holder| {
+      let holder = holder.map_or_else(|| "another controller".to_owned(), |holder| holder.label);
+      let message = format!("The window {window} is worked by {holder}. Wait for it, or ask again.");
+      Refusal::coded(Code::WindowBusy, message)
+    })?;
+    self.platform.appear(controller);
+    Ok(())
+  }
+
+  async fn input(&self, controller: &Controller, window: &str, input: &Input) -> Result<(), Refusal> {
+    let key = controller.key.as_str();
+    match self.platform.perform(key, window, input).await {
+      Ok(()) => return Ok(()),
+      Err(Unperformed::Refused(refusal)) => return Err(refusal),
+      Err(Unperformed::NeedsRealInput) => {}
+    }
+    if !self.registry.borrow(key) {
+      let message = "The real mouse and keyboard are lent to another controller.";
+      return Err(Refusal::coded(Code::BorrowBusy, message));
+    }
+    let done = self.borrowed(controller, window, input).await;
+    self.registry.give_back(key);
+    done
+  }
+
+  async fn borrowed(&self, controller: &Controller, window: &str, input: &Input) -> Result<(), Refusal> {
+    let key = controller.key.as_str();
+    let active = || Refusal::coded(Code::PersonActive, "The person is using the mouse or keyboard.");
+    let touched = self.platform.touched();
+    tokio::pin!(touched);
+    if self.platform.still_for() < STILL {
+      return Err(active());
+    }
+    self.platform.borrowing(controller).await?;
+    let done = tokio::select! {
+      biased;
+      () = &mut touched => {
+        self.platform.halt(key).await;
+        Err(active())
+      }
+      done = self.platform.borrow(key, window, input) => done,
+    };
+    self.platform.returned();
+    done
+  }
+
+  // The screen as it stands after the actions.
+  async fn look(&self, request: &Request, answer: &mut Answer) -> Result<(), Refusal> {
+    let key = request.controller.key.as_str();
+    self.check(key)?;
+    answer.windows = self.platform.windows().await?;
+    answer.holders = self.registry.holders();
+    let Some(chosen) = self.registry.remembered(key) else {
+      return Ok(());
+    };
+    answer.window = answer.windows.iter().find(|window| window.id == chosen.window).cloned();
+    if answer.window.is_none() {
+      return Ok(());
+    }
+    answer.controls = self.platform.controls(&chosen.window).await?;
+    let whole = request.whole_if_no_controls && answer.controls.is_empty();
+    let pictures = self.platform.pictures(key, &chosen.window, whole).await?;
+    answer.whole = pictures.whole;
+    answer.changes = pictures.changes;
+    Ok(())
+  }
+}
+
+fn cut() -> Refusal {
+  Refusal::coded(Code::Cut, "The person at the PC cut this controller off. Only they can let it back.")
+}
+
+fn locked_out() -> Refusal {
+  Refusal::coded(Code::Locked, "The PC is locked.")
+}
+
+fn refused(refusal: Refusal, did: usize) -> Answer {
+  Answer {
+    code: refusal.code,
+    message: Some(refusal.message),
+    did,
+    ..Answer::default()
+  }
+}
+
+// Resolves once the caller has closed its side of the stream.
+async fn gone(mut reader: impl AsyncRead + Unpin) {
+  let mut rest = [0; 256];
+  while !matches!(reader.read(&mut rest).await, Ok(0) | Err(_)) {}
+}
+
+// A caller that has left takes no answer.
+async fn send(mut writer: impl AsyncWrite + Unpin, answer: &Answer) {
+  let Ok(mut line) = serde_json::to_vec(answer) else {
+    return;
+  };
+  line.push(b'\n');
+  if writer.write_all(&line).await.is_ok() {
+    let _ = writer.shutdown().await;
+  }
+}

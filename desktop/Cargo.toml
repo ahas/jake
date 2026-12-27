@@ -7,6 +7,8 @@ publish = false
 # A workspace of its own (docs/desktop.md, 「The crate and its workspace」): the root workspace's
 # release build and lints must need no webview libraries, and this crate is built with unwinding.
 [workspace]
+members = ["control"]
+default-members = [".", "control"]
 
 [[bin]]
 name = "jake-desktop"
@@ -24,6 +26,8 @@ tauri-build = { version = "2.7", features = [] }
 # The person's own sign-in registration, pinned to the per-user hive (docs/desktop.md, 「Starting at sign-in」).
 auto-launch = "0.6"
 jake-agent = { path = "../agent" }
+# Seeing and working the PC (docs/desktop.md, 「The agent as a library」).
+jake-control = { path = "control" }
 # Windows Credential Manager, the Secret Service over D-Bus and the macOS Keychain, and no file store.
 keyring = "4.2"
 # The native message box that asks before a link changes the server (docs/desktop.md, 「Opening from a link」); not

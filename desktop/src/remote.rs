@@ -7,6 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use jake_agent::Log;
+use jake_control::Control;
+use jake_control::cuts::Cuts;
+use jake_control::platform::{Native, native};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -59,6 +62,8 @@ struct Shared {
   registration: Result<Registration, String>,
   /// How much work the built-in agent carries for the hub.
   carrying: watch::Sender<usize>,
+  /// The PC's controls, which `bmo/pc` reaches through the built-in agent.
+  control: Arc<Control<Native>>,
   /// The app's quiet updates, where its build checks for any.
   updates: Option<Arc<Updates>>,
   /// The invitation a link hands the course for its pairing (docs/desktop.md, 「Opening from a link」).
@@ -590,8 +595,8 @@ fn quit(app: &AppHandle) {
   });
 }
 
-/// Whether the app is quiet enough to be replaced: no window shown, the PC not being connected and nothing the agent
-/// carries.
+/// Whether the app is quiet enough to be replaced: no window shown, the PC not being connected, nothing the agent
+/// carries and no controller attached to the PC.
 fn idle(app: &AppHandle) -> bool {
   let Some(shared) = app.try_state::<Shared>() else {
     return false;
@@ -600,7 +605,7 @@ fn idle(app: &AppHandle) -> bool {
   // in use, the first alone being hidden.
   let hidden = standing(app).iter().all(|window| !window.shown);
   let joining = matches!(shared.status.borrow().agent, AgentState::Joining);
-  hidden && !joining && *shared.carrying.borrow() == 0
+  hidden && !joining && *shared.carrying.borrow() == 0 && !shared.control.attached()
 }
 
 /// Act on an item of the tray's menu.
@@ -878,6 +883,13 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   let hub_notices = updates::HubNotices::default();
   let locked = watch::Sender::new(false);
   session::report(locked.clone(), log.clone());
+  let (cuts, unread) = Cuts::load(config_dir.join("control-cuts.json"));
+  if let Some(reason) = unread {
+    log.warn("control-cuts-unread", json!({ "reason": reason }));
+  }
+  let control = Control::new(native(), cuts, locked.subscribe());
+  let (controls, streams) = mpsc::unbounded_channel();
+  tauri::async_runtime::spawn(control.clone().serve(streams));
   let paused = watch::Sender::new(false);
   let pausing = paused.subscribe();
   tauri::async_runtime::spawn(follow(locked.subscribe(), switches.subscribe(), pause::paused, paused));
@@ -955,6 +967,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
         retries: retried,
         switches: switches.subscribe(),
         carrying: carrying.clone(),
+        controls,
         instance: instance.clone(),
         machine: machine.fingerprint.clone(),
         invitations: invitations.clone(),
@@ -1005,6 +1018,7 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
     autostart,
     registration,
     carrying,
+    control,
     updates,
     invitations,
     asking: AtomicBool::new(false),

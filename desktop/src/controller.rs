@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use jake_agent::{Agent, AgentConfig, Ended, Link, Log, WhenSuperseded};
 use serde_json::json;
+use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, watch};
 use url::Url;
 
@@ -46,6 +47,8 @@ pub struct Controller<W: Window> {
   pub switches: watch::Receiver<Switches>,
   /// How much work the built-in agent carries for the hub, 0 while none runs.
   pub carrying: watch::Sender<usize>,
+  /// Where the built-in agent hands the streams to the PC's controls.
+  pub controls: mpsc::UnboundedSender<DuplexStream>,
   /// The app's own instance, which the built-in agent's hello names (docs/desktop.md, 「Pairing」).
   pub instance: String,
   /// This machine's fingerprint, which the built-in agent's hello names; none where it could not be read.
@@ -361,7 +364,8 @@ impl<W: Window> Controller<W> {
         .instance(self.instance.clone())
         .machine(self.machine.clone())
         .when_superseded(WhenSuperseded::GiveUp)
-        .takes_releases();
+        .takes_releases()
+        .serves(jake_control::PORT, self.controls.clone());
       let mut released = agent.released();
       let noticed = hub_notices.clone();
       tokio::spawn(async move {
