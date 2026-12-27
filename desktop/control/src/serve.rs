@@ -248,10 +248,14 @@ impl<P: Platform> Control<P> {
         if let Some(found) = &found {
           self.take(controller, &found.window, wait).await?;
         }
+        let before = self.platform.windows().await?;
         let opened = self.platform.open(key, target, found.as_ref()).await?;
         self.take(controller, &opened.window, wait).await?;
+        // A window found may hand over to a new one, and one started may be one that was already open.
+        let stood = before.iter().any(|window| window.id == opened.window);
+        let how = if stood { Opening::Reused } else { Opening::New };
         self.registry.remember(key, opened);
-        return Ok(Some(if found.is_some() { Opening::Reused } else { Opening::New }));
+        return Ok(Some(how));
       }
       Action::Input(input) => {
         let window = self.chosen(key)?.window;

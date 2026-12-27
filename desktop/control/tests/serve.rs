@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ struct Pc {
   did: Arc<Mutex<Vec<String>>>,
   person: Arc<Notify>,
   happened: Arc<Notify>,
+  started: Arc<AtomicBool>,
 }
 
 impl Pc {
@@ -48,8 +50,11 @@ impl Pc {
 
 impl Desktop for Pc {
   async fn windows(&self) -> Result<Vec<Window>, Refusal> {
+    let started = self.started.load(Ordering::Relaxed).then_some("three");
     Ok(
       ["one", "two"]
+        .into_iter()
+        .chain(started)
         .map(|id| Window {
           id: id.into(),
           program: "editor".into(),
@@ -60,7 +65,7 @@ impl Desktop for Pc {
           elevated: false,
           blocked_by: None,
         })
-        .into(),
+        .collect(),
     )
   }
 
@@ -69,9 +74,12 @@ impl Desktop for Pc {
   }
 
   async fn open(&self, _: &str, _: &Target, found: Option<&Opened>) -> Result<Opened, Refusal> {
-    Ok(found.cloned().unwrap_or(Opened {
-      window: "one".into(),
-      tab: None,
+    Ok(found.cloned().unwrap_or_else(|| {
+      self.started.store(true, Ordering::Relaxed);
+      Opened {
+        window: "three".into(),
+        tab: None,
+      }
     }))
   }
 

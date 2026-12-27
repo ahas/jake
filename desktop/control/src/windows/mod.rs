@@ -14,7 +14,6 @@ use tokio::time::{Instant, sleep};
 use url::Url;
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
 
 pub use engine::engine_process;
 
@@ -28,6 +27,8 @@ const WINDOW_MOST: Duration = Duration::from_secs(15);
 /// How long a browser handed an address is watched for the window that takes it.
 const TAB_MOST: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(200);
+/// How long a minimized window is given to come back.
+const RESTORE_MOST: Duration = Duration::from_secs(2);
 /// The host of packaged apps' windows, which only their titles tell apart.
 const FRAME_HOST: &str = "ApplicationFrameHost.exe";
 
@@ -44,6 +45,8 @@ impl Windows {
       "pid": pid,
       "window_id": hwnd,
       "include_screenshot": false,
+      // Cua's default, 250, cuts an ordinary page short.
+      "max_elements": 1000,
       "tree_format": "elements",
     });
     self.engines.call(controller, "get_window_state", args).await
@@ -57,7 +60,7 @@ impl Windows {
     } = open;
     let address = if addressed && !window.minimized && open::is_browser(&window.program) {
       // A browser that cannot be read is still one to hand the address to.
-      self.state(controller, &window.id).await.ok().and_then(|(_, state)| address_bar(&state))
+      self.address(controller, &window.id).await
     } else {
       None
     };
@@ -67,6 +70,17 @@ impl Windows {
       names: [Some(window.program), description, title].into_iter().flatten().collect(),
       address,
     }
+  }
+
+  async fn address(&self, controller: &str, window: &str) -> Option<String> {
+    self.state(controller, window).await.ok().and_then(|(_, state)| address_bar(&state))
+  }
+
+  async fn shows(&self, controller: &str, window: &str, wanted: &Url) -> bool {
+    self
+      .address(controller, window)
+      .await
+      .is_some_and(|shown| open::on_site(&shown, wanted))
   }
 }
 
@@ -85,11 +99,11 @@ impl Launcher<'_> {
 impl Launch for Launcher<'_> {
   async fn start(&self, target: &Target) -> Result<Opened, Refusal> {
     let before: Vec<String> = windows::list()?.into_iter().map(|open| open.window.id).collect();
-    let (args, tab) = match target {
+    let (args, url) = match target {
       Target::Program(name) => (json!({ "name": name }), None),
       Target::Address(address) => {
         let url = open::web_address(address)?;
-        (json!({ "urls": [url.as_str()] }), Some(url.to_string()))
+        (json!({ "urls": [url.as_str()] }), Some(url))
       }
     };
     let answer = self.launch(args).await?;
@@ -101,29 +115,41 @@ impl Launch for Launcher<'_> {
       .filter_map(|window| window["window_id"].as_u64())
       .collect();
     let deadline = Instant::now() + WINDOW_MOST;
-    loop {
+    while Instant::now() < deadline {
       let open = windows::list()?;
-      // The window the system names, else a new one of the process started or of a browser for an address.
-      let fresh = |one: &&windows::Open| !before.contains(&one.window.id);
-      let found = open.iter().find(|one| named.contains(&one.hwnd)).or_else(|| {
-        open.iter().filter(fresh).find(|one| {
-          pid == Some(u64::from(one.pid)) || (tab.is_some() && open::is_browser(&one.window.program))
-        })
-      });
-      // A program started through a stub shows its window from another process.
-      let late = Instant::now() >= deadline;
-      let found = found.or_else(|| open.iter().find(fresh).filter(|_| late));
-      if let Some(found) = found {
-        return Ok(Opened {
-          window: found.window.id.clone(),
-          tab,
-        });
+      // The window the system names or one of the process started, else a new one that answers the target: the
+      // person may open windows of their own meanwhile.
+      let own = |one: &&windows::Open| {
+        named.contains(&one.hwnd) || (!before.contains(&one.window.id) && pid == Some(u64::from(one.pid)))
+      };
+      let mut found = open.iter().find(own).map(|one| one.window.id.clone());
+      if found.is_none() {
+        for one in open.into_iter().filter(|one| !before.contains(&one.window.id)) {
+          let id = one.window.id.clone();
+          let fits = match &url {
+            Some(url) => {
+              open::is_browser(&one.window.program) && self.platform.shows(self.controller, &id, url).await
+            }
+            None => {
+              let candidate = self.platform.candidate(self.controller, one, false).await;
+              open::find(target, None, &[candidate])?.is_some()
+            }
+          };
+          if fits {
+            found = Some(id);
+            break;
+          }
+        }
       }
-      if late {
-        return Err(Refusal::plain("It was started and showed no window. Look at the window list."));
+      if let Some(window) = found {
+        return Ok(Opened {
+          window,
+          tab: url.map(String::from),
+        });
       }
       sleep(POLL).await;
     }
+    Err(Refusal::plain("It was started and no window of it was seen. Look at the window list."))
   }
 
   async fn show(&self, window: &str, address: &Url) -> Result<String, Refusal> {
@@ -135,24 +161,36 @@ impl Launch for Launcher<'_> {
       open.iter().map(|one| (one.window.id.as_str(), one.window.title.as_str())).collect();
     let args = json!({ "path": browser.path, "additional_arguments": [address.as_str()] });
     self.launch(args).await?;
-    // The browser chooses which of its windows takes the address: the one whose title changes, or a new one.
+    // The browser chooses which of its windows takes the address: one that is new or whose title changes, and
+    // whose address bar then reads the site.
     let deadline = Instant::now() + TAB_MOST;
     while Instant::now() < deadline {
       sleep(POLL).await;
-      let took = windows::list()?.into_iter().find(|one| {
+      let changed = windows::list()?.into_iter().filter(|one| {
         one.path == browser.path
           && titles.get(one.window.id.as_str()).is_none_or(|title| *title != one.window.title)
       });
-      if let Some(took) = took {
-        return Ok(took.window.id);
+      for one in changed {
+        if self.platform.shows(self.controller, &one.window.id, address).await {
+          return Ok(one.window.id);
+        }
       }
     }
-    Ok(window.to_owned())
+    let message =
+      "The address was handed to the browser and no window was seen showing it. Look at its windows.";
+    Err(Refusal::plain(message))
   }
 
   async fn restore(&self, window: &str) -> Result<(), Refusal> {
     let (hwnd, _) = windows::parse(window)?;
+    if !windows::minimized(hwnd) {
+      return Ok(());
+    }
     windows::restore(hwnd);
+    let deadline = Instant::now() + RESTORE_MOST;
+    while windows::minimized(hwnd) && Instant::now() < deadline {
+      sleep(POLL).await;
+    }
     Ok(())
   }
 }
@@ -208,7 +246,7 @@ impl Screen for Windows {
     windows::refuse_on_secure_desktop()?;
     let (hwnd, _) = windows::parse(window)?;
     // A minimized window draws nothing; the window list says so.
-    if unsafe { IsIconic(hwnd as usize as _) } != 0 {
+    if windows::minimized(hwnd) {
       return Ok(Pictures::default());
     }
     self.streams.feed(window, hwnd).await?.pictures(controller, whole).await

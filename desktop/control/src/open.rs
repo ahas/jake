@@ -55,9 +55,17 @@ fn site(url: &Url) -> Option<&str> {
   url.host_str().map(|host| host.strip_prefix("www.").unwrap_or(host))
 }
 
-// The same page, whichever scheme or `www.` an address bar leaves out.
-fn same_page(a: &Url, b: &Url) -> bool {
-  site(a) == site(b) && a.path() == b.path() && a.query() == b.query()
+// The same page, whichever scheme or `www.` an address bar leaves out. A fragment asked for is part of the page.
+fn same_page(shown: &Url, wanted: &Url) -> bool {
+  site(shown) == site(wanted)
+    && shown.path() == wanted.path()
+    && shown.query() == wanted.query()
+    && wanted.fragment().is_none_or(|fragment| shown.fragment() == Some(fragment))
+}
+
+/// Whether an address bar that reads `shown` is on the site of `wanted`.
+pub fn on_site(shown: &str, wanted: &Url) -> bool {
+  web_address(shown).is_ok_and(|shown| site(&shown) == site(wanted))
 }
 
 /// The window that already serves `target`, `last` preferred among equals. For an address: one showing that
@@ -213,6 +221,8 @@ mod tests {
   async fn an_address_not_shown_goes_to_an_open_browser_of_its_site_first() {
     let shown = "show https://docs.example/b in 3".to_owned();
     assert_eq!(opened(address("docs.example/b"), Some("2")).await, ("3".to_owned(), vec![shown]));
+    let shown = "show https://docs.example/a#part in 3".to_owned();
+    assert_eq!(opened(address("docs.example/a#part"), None).await, ("3".to_owned(), vec![shown]));
     let shown = "show https://other.example/ in 3".to_owned();
     assert_eq!(opened(address("other.example"), Some("3")).await, ("3".to_owned(), vec![shown]));
   }

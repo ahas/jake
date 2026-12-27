@@ -118,7 +118,9 @@ impl Streams {
     let window = window.to_owned();
     let started = tokio::task::spawn_blocking(move || {
       let mut streams = locked(&open);
-      if streams.get(&window).is_some_and(|stream| stream.feed.closed()) {
+      // A reader that failed ends its thread without closing the feed, whose picture would then stand forever.
+      let ended = |stream: &Stream| stream.feed.closed() || stream.control.is_finished();
+      if streams.get(&window).is_some_and(ended) {
         streams.remove(&window).into_iter().for_each(stop);
       }
       if let Some(stream) = streams.get(&window) {

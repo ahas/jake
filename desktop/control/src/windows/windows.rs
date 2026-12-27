@@ -23,7 +23,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetForegroundWindow, GetWindow, GetWindowLongW, GetWindowRect,
   GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_SHOWNOACTIVATE,
-  SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WS_EX_TOOLWINDOW,
+  SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync,
+  WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -278,17 +279,19 @@ fn disabled(window: HWND) -> bool {
   unsafe { GetWindowLongW(window, GWL_STYLE) as u32 & WS_DISABLED != 0 }
 }
 
-/// Bring a minimized window back behind the one the person works in, without giving it the keyboard.
+pub fn minimized(hwnd: u64) -> bool {
+  unsafe { IsIconic(handle(hwnd)) != 0 }
+}
+
+/// Ask a minimized window to come back behind the one the person works in, without giving it the keyboard.
 pub fn restore(hwnd: u64) {
   let window = handle(hwnd);
   unsafe {
-    if IsIconic(window) == 0 {
-      return;
-    }
     let foreground = GetForegroundWindow();
     ShowWindowAsync(window, SW_SHOWNOACTIVATE);
     if !foreground.is_null() {
-      SetWindowPos(window, foreground, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+      SetWindowPos(window, foreground, 0, 0, 0, 0, flags);
     }
   }
 }

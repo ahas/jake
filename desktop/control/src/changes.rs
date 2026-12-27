@@ -9,13 +9,15 @@ use base64::engine::general_purpose::STANDARD;
 use image::codecs::jpeg::JpegEncoder;
 use image::{RgbImage, imageops};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::platform::{Pictures, Refusal};
 use crate::wire::{Change, Code, Rect};
 
 /// How long a picture stays the same before it counts as settled.
 const QUIET: Duration = Duration::from_millis(400);
+/// How long a look waits for what was just done to reach the stream, a couple of its frames.
+const GRACE: Duration = Duration::from_millis(200);
 /// The longest a picture that keeps changing, a video's, is waited for.
 const SETTLE_MOST: Duration = Duration::from_secs(2);
 /// How long a new stream is given to deliver its first picture.
@@ -114,6 +116,7 @@ impl Feed {
     if !matches!(timeout(FIRST_MOST, first).await, Ok(Ok(_))) {
       return Err(Refusal::plain("The window delivered no picture."));
     }
+    sleep(GRACE).await;
     self.quiet().await;
     let (after, closed) = {
       let latest = self.latest.borrow();
@@ -289,6 +292,14 @@ mod tests {
     feed.settled("a").await.unwrap();
     assert_eq!(Instant::now() - pushed, QUIET);
 
+    // A change still on its way when the look is asked is in it.
+    let late = Arc::clone(&feed);
+    tokio::spawn(async move {
+      tokio::time::sleep(GRACE / 2).await;
+      late.push(painted(300, 300, 10, 10));
+    });
+    assert!(!feed.pictures("a", false).await.unwrap().changes.is_empty());
+
     let video = Arc::clone(&feed);
     let playing = tokio::spawn(async move {
       for frame in (1..600).cycle() {
@@ -299,7 +310,7 @@ mod tests {
     tokio::task::yield_now().await;
     let asked = Instant::now();
     feed.pictures("a", false).await.unwrap();
-    assert_eq!(Instant::now() - asked, SETTLE_MOST);
+    assert_eq!(Instant::now() - asked, GRACE + SETTLE_MOST);
     playing.abort();
 
     feed.close();
