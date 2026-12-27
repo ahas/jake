@@ -17,6 +17,7 @@ use jake_control::wire::{Controller, Element, Input, Target, Window};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::Instant;
 
 /// Window `game` reports no controls and `dead` does not read; no window's picture shows typed `unseen`.
 /// Typed text `hang` never ends, `real` asks for the real keyboard and `real-hang` never gives it back.
@@ -29,6 +30,13 @@ struct Pc {
   unseen: Arc<AtomicBool>,
   /// The page of the check window `two` shows.
   check: Arc<Mutex<Option<String>>>,
+  /// Whether a read of a window never ends.
+  hung: Arc<AtomicBool>,
+  /// Whether a click shows nothing, as one a browser dropped.
+  dropped: Arc<AtomicBool>,
+  /// When the person's hand last moved; long ago where it never did.
+  moved: Arc<Mutex<Option<Instant>>>,
+  orders: Arc<Mutex<Option<mpsc::UnboundedReceiver<Order>>>>,
 }
 
 impl Pc {
@@ -56,6 +64,9 @@ impl Pc {
 
 impl Desktop for Pc {
   async fn reading(&self, window: &str) -> Option<Reading> {
+    if self.hung.load(Ordering::Relaxed) {
+      std::future::pending::<()>().await;
+    }
     let page = self.check.lock().unwrap().clone().filter(|_| window == "two");
     let check = page.map(|page| Found {
       page,
@@ -114,7 +125,7 @@ impl Desktop for Pc {
 impl Screen for Pc {
   type Watch = ();
 
-  async fn watch(&self, _: &str, _: &str) -> Option<()> {
+  async fn watch(&self, _: &str, _: &str, _: Option<[i32; 4]>) -> Option<()> {
     Some(())
   }
 
@@ -137,6 +148,7 @@ impl Screen for Pc {
 impl Hands for Pc {
   async fn perform(&self, key: &str, _: &str, input: &Input) -> Result<(), Unperformed> {
     if matches!(input, Input::Click { .. }) {
+      self.unseen.store(self.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
       self.note(format!("{key} clicks"));
     }
     let Input::Type { text } = input else {
@@ -186,13 +198,13 @@ impl Cursors for Pc {
   fn panel(&self, _: &Standing) {}
 
   fn orders(&self) -> Option<mpsc::UnboundedReceiver<Order>> {
-    None
+    self.orders.lock().unwrap().take()
   }
 }
 
 impl Person for Pc {
   fn still_for(&self) -> Duration {
-    Duration::from_secs(60)
+    self.moved.lock().unwrap().map_or(Duration::from_secs(60), |at| at.elapsed())
   }
 
   // `notify_waiters` reaches a `Notified` from its making on, polled or not.
@@ -216,7 +228,10 @@ fn kept(test: &str) -> PathBuf {
 }
 
 fn app_on(kept: PathBuf) -> App {
-  let pc = Pc::default();
+  app_of(Pc::default(), kept)
+}
+
+fn app_of(pc: Pc, kept: PathBuf) -> App {
   let (lock, locked) = watch::channel(false);
   let control = Control::new(pc.clone(), Cuts::load(kept.clone()).0, locked);
   let (streams, handed) = mpsc::unbounded_channel();
@@ -442,6 +457,34 @@ async fn a_yes_on_the_panel_presses_once_and_none_where_the_page_changed() {
   app.control.obey(Order::Approve { id: id.clone() }).await.unwrap();
   app.control.obey(Order::Approve { id }).await.unwrap();
   assert_eq!(clicks(&app), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panel_yes_waits_for_the_hand_to_rest_and_borrows_where_the_click_was_dropped() {
+  let app = app_on(kept("panel-borrow"));
+  *app.pc.check.lock().unwrap() = Some("page".into());
+  app.ask("a", json!([{ "kind": "window", "id": "two" }])).await;
+  let (id, _) = app.control.standing().checks[0].clone();
+  app.pc.dropped.store(true, Ordering::Relaxed);
+  // The hand has just pressed the panel's button.
+  *app.pc.moved.lock().unwrap() = Some(Instant::now());
+  app.control.obey(Order::Approve { id }).await.unwrap();
+  assert_eq!(app.pc.did()[1..], ["a clicks", "a borrows", "returned"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cut_takes_hold_while_a_checks_window_hangs() {
+  let (orders, handed) = mpsc::unbounded_channel();
+  let pc = Pc::default();
+  *pc.orders.lock().unwrap() = Some(handed);
+  *pc.check.lock().unwrap() = Some("page".into());
+  let app = app_of(pc, kept("hung"));
+  app.ask("a", json!([{ "kind": "window", "id": "two" }])).await;
+  app.pc.hung.store(true, Ordering::Relaxed);
+  tokio::time::sleep(Duration::from_secs(10)).await;
+  orders.send(Order::CutAll).unwrap();
+  tokio::time::sleep(Duration::from_secs(1)).await;
+  assert!(app.control.standing().all);
 }
 
 #[tokio::test(start_paused = true)]

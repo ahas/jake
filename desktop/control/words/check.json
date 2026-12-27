@@ -20,5 +20,6 @@
     "please click each image",
     "이미지를 모두 선택",
     "이미지 모두 선택"
-  ]
+  ],
+  "challenges": ["recaptcha", "hcaptcha"]
 }

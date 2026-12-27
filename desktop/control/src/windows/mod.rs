@@ -34,7 +34,7 @@ use crate::platform::{
   Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
 };
 use crate::tabs;
-use crate::wire::{Button, Code, Controller, Element, Input, Spot, Target, Window};
+use crate::wire::{Button, Code, Controller, Element, Input, Rect, Spot, Target, Window};
 
 /// How long a program just started is given to show its window.
 const WINDOW_MOST: Duration = Duration::from_secs(15);
@@ -485,11 +485,11 @@ impl Desktop for Windows {
 impl Screen for Windows {
   type Watch = (Arc<Feed>, Watch);
 
-  async fn watch(&self, controller: &str, window: &str) -> Option<Self::Watch> {
+  async fn watch(&self, controller: &str, window: &str, over: Option<Rect>) -> Option<Self::Watch> {
     let (hwnd, _) = windows::parse(window).ok()?;
     let feed = self.streams.feed(window, hwnd).await.ok()?;
-    let watch = feed.watch().await;
-    if watch.is_none() {
+    let watch = feed.watch(over).await;
+    if watch.is_none() && over.is_none() {
       self.note(
         controller,
         "The window reports no controls and its picture cannot show whether an input was taken, so the real \

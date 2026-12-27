@@ -27,6 +27,8 @@ struct Words {
   frame: String,
   /// What a picture puzzle asks.
   puzzles: Vec<String>,
+  /// What the frame of a puzzle names, without which the same words are only a page's own.
+  challenges: Vec<String>,
 }
 
 static WORDS: LazyLock<Words> = LazyLock::new(|| {
@@ -68,7 +70,8 @@ pub fn find(state: &Value, origin: [i32; 2]) -> Option<Found> {
       kind,
     })
   };
-  if let Some(puzzle) = web().find(|row| says(row, &WORDS.puzzles)) {
+  let challenged = web().any(|row| row["role"] == "Document" && says(row, &WORDS.challenges));
+  if challenged && let Some(puzzle) = web().find(|row| says(row, &WORDS.puzzles)) {
     return found(puzzle, Kind::Puzzle).or(Some(Found {
       page: page.clone(),
       rect: [0; 4],
@@ -117,10 +120,16 @@ pub struct Held {
 #[derive(Default)]
 struct State {
   held: HashMap<String, Held>,
+  // The pages a box was pressed on, by window.
   spent: Vec<(String, String, Instant)>,
   // The person's messages a yes was already taken from.
   used: HashSet<String>,
   count: u64,
+}
+
+// The address without its query and fragment, which a page changes as it asks again.
+fn address(page: &str) -> &str {
+  page.split(['?', '#']).next().unwrap_or_default()
 }
 
 /// The checks standing on the PC's windows.
@@ -156,7 +165,7 @@ impl Checks {
       return None;
     };
     state.spent.retain(|(.., at)| at.elapsed() < SPENT);
-    let spent = state.spent.iter().any(|(on, page, _)| on == window && *page == found.page);
+    let spent = state.spent.iter().any(|(on, page, _)| on == window && page == address(&found.page));
     let held = state.held.get(window).filter(|held| held.page == found.page);
     let fresh = held.is_none();
     let pressed = held.and_then(|held| held.pressed);
@@ -195,6 +204,18 @@ impl Checks {
     };
     state.held.insert(window.to_owned(), held);
     Some((shown, fresh))
+  }
+
+  /// Bring the check held on `window` up to a read nobody asked for. A check of another page is dropped rather
+  /// than held, so that the next caller to meet it brings it before the person.
+  pub fn refresh(&self, window: &str, found: Option<Found>) {
+    let held = self.state().held.get(window).map(|held| (held.page.clone(), held.finder.clone()));
+    match (held, found) {
+      (Some((page, finder)), Some(found)) if found.page == page => {
+        self.see(window, Some(found), &finder);
+      }
+      _ => self.close(window),
+    }
   }
 
   /// The check held on the window.
@@ -240,6 +261,11 @@ impl Checks {
     Ok(window)
   }
 
+  /// Give the yes of `message` back, where nothing was pressed on it.
+  pub fn unsaid(&self, message: &str) {
+    self.state().used.remove(message);
+  }
+
   /// Start the one press a yes gives: the box's place. Nothing else starts one for this check meanwhile.
   pub fn press(&self, id: &str) -> Result<(Rect, Pressing<'_>), Refusal> {
     let mut state = self.state();
@@ -254,26 +280,33 @@ impl Checks {
     }
     held.shown.state = Stage::Pressed;
     held.pressed = None;
+    let rect = held.shown.rect;
     let pressing = Pressing {
       checks: self,
       window: held.window.clone(),
+      id: held.shown.id.clone(),
+      page: address(&held.page).to_owned(),
       pressed: true,
     };
-    Ok((held.shown.rect, pressing))
+    // Counted before the click: the box may be gone, or another page shown, by the time it ends.
+    let spent = (pressing.window.clone(), pressing.page.clone(), Instant::now());
+    state.spent.push(spent);
+    Ok((rect, pressing))
   }
 
-  fn done(&self, window: &str, pressed: bool) {
+  fn done(&self, press: &Pressing<'_>) {
     let mut state = self.state();
-    let Some(held) = state.held.get_mut(window) else {
+    if !press.pressed {
+      state.spent.retain(|(on, page, _)| *on != press.window || *page != press.page);
+    }
+    let Some(held) = state.held.get_mut(&press.window).filter(|held| held.shown.id == press.id) else {
       return;
     };
-    if !pressed {
+    if press.pressed {
+      held.pressed = Some(Instant::now());
+    } else {
       held.shown.state = Stage::Waiting;
-      return;
     }
-    held.pressed = Some(Instant::now());
-    let spent = (window.to_owned(), held.page.clone(), Instant::now());
-    state.spent.push(spent);
   }
 }
 
@@ -282,6 +315,8 @@ impl Checks {
 pub struct Pressing<'a> {
   checks: &'a Checks,
   window: String,
+  id: String,
+  page: String,
   pressed: bool,
 }
 
@@ -294,7 +329,7 @@ impl Pressing<'_> {
 
 impl Drop for Pressing<'_> {
   fn drop(&mut self) {
-    self.checks.done(&self.window, self.pressed);
+    self.checks.done(self);
   }
 }
 
@@ -322,7 +357,11 @@ mod tests {
       row("CheckBox", ""),
     ];
     assert_eq!(found(&framed), Some(Kind::Box));
-    assert_eq!(found(&[row("Text", "Select all images with buses")]), Some(Kind::Puzzle));
+    let asks = row("Text", "Select all images with buses");
+    let frame = row("Document", "recaptcha challenge expires in two minutes");
+    assert_eq!(found(&[frame, asks.clone()]), Some(Kind::Puzzle));
+    // A gallery's own button of those words is no puzzle.
+    assert_eq!(found(&[asks]), None);
     let mut ticked = row("CheckBox", "I'm not a robot");
     ticked["checked"] = json!(true);
     let mut app = row("CheckBox", "I am human");
@@ -372,5 +411,13 @@ mod tests {
     let (other, fresh) = checks.see("w", check("other"), &finder()).unwrap();
     assert!(fresh && other.state == Stage::Waiting && other.id != shown.id);
     assert!(checks.press(&shown.id).is_err());
+
+    // A box gone while it is pressed and back again is the person's, however its query reads.
+    let (shown, _) = checks.see("v", check("form?try=1"), &finder()).unwrap();
+    let (_, pressing) = checks.press(&shown.id).unwrap();
+    assert!(checks.see("v", None, &finder()).is_none());
+    drop(pressing);
+    let back = checks.see("v", check("form?try=2"), &finder()).unwrap().0;
+    assert_eq!(back.state, Stage::Person);
   }
 }

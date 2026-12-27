@@ -9,6 +9,7 @@ use tokio::io::{
   AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout};
 
 use crate::check::{Checks, Shown, Stage, refusal};
@@ -16,7 +17,7 @@ use crate::cuts::Cuts;
 use crate::panel::{Order, Standing};
 use crate::platform::{Opened, Platform, Reading, Refusal, Unperformed};
 use crate::registry::{PRESENCE, Registry};
-use crate::wire::{Action, Answer, Button, Code, Controller, Input, Opening, Request, Role, Spot};
+use crate::wire::{Action, Answer, Button, Code, Controller, Input, Opening, Rect, Request, Role, Spot};
 
 /// The port the app serves through its agent.
 pub const PORT: u16 = 7575;
@@ -29,6 +30,18 @@ const STILL: Duration = Duration::from_secs(3);
 const REFRESH: Duration = Duration::from_millis(300);
 /// How often a check nobody is reading is read again, so one the person answered leaves the panel.
 const RECHECK: Duration = Duration::from_secs(3);
+/// How long a yes given on the panel is held for the person's hand to rest.
+const STILL_MOST: Duration = Duration::from_secs(30);
+
+/// How an input the engine reports as sent is checked against the picture.
+#[derive(Clone, Copy)]
+enum Judged {
+  No,
+  /// By the whole window, as one that reports no controls is.
+  Whole,
+  /// By one place of it, whatever else moves.
+  At(Rect),
+}
 
 /// The PC's controls as every caller reaches them.
 pub struct Control<P> {
@@ -147,7 +160,10 @@ impl<P: Platform> Control<P> {
       self.registry.name(&key, &held.finder.label);
       self.take(&held.finder, &held.window, STILL).await?;
       // The person's hand has just been on the panel; a borrowing waits until it is still.
-      sleep(STILL).await;
+      let until = Instant::now() + STILL_MOST;
+      while self.platform.still_for() < STILL && Instant::now() < until {
+        sleep(REFRESH).await;
+      }
       self.press_check(&held.finder, &held.window, id).await
     };
     let stopped = tokio::select! {
@@ -206,27 +222,24 @@ impl<P: Platform> Control<P> {
       count: 1,
     };
     // A browser may drop a click from behind and say it was sent, which only the picture tells.
-    let pressed = self.input(controller, window, &click, true).await;
+    let pressed = self.input(controller, window, &click, Judged::At([x, y, width, height])).await;
     if pressed.is_err() {
       pressing.refused();
     }
     pressed
   }
 
-  async fn recheck(&self) {
+  // Bring the checks held up to their windows, showing nothing and moving no cursor: whoever was cut off or left
+  // is not worked for.
+  async fn recheck(self: Arc<Self>) {
     let Ok(windows) = self.platform.windows().await else {
       return;
     };
     for held in self.checks.all() {
       if !windows.iter().any(|window| window.id == held.window) {
         self.checks.close(&held.window);
-        continue;
-      }
-      let reading = self.platform.reading(&held.window).await;
-      self.checked(&held.finder, &held.window, reading.as_ref()).await;
-      // Nobody stays to take away a cursor brought up for one who left.
-      if !self.registry.present(&held.finder.key) {
-        self.platform.leave(&held.finder.key);
+      } else if let Some(reading) = self.platform.reading(&held.window).await {
+        self.checks.refresh(&held.window, reading.check);
       }
     }
   }
@@ -234,6 +247,7 @@ impl<P: Platform> Control<P> {
   async fn show(self: Arc<Self>, mut orders: mpsc::UnboundedReceiver<Order>) {
     let mut shown = Standing::default();
     let mut rechecked = Instant::now();
+    let mut rechecking: Option<JoinHandle<()>> = None;
     loop {
       tokio::select! {
         order = orders.recv() => {
@@ -251,9 +265,10 @@ impl<P: Platform> Control<P> {
         }
         () = sleep(REFRESH) => {}
       }
-      if rechecked.elapsed() >= RECHECK {
+      // A window that hangs while it is read must hold up no order of the person's.
+      if rechecked.elapsed() >= RECHECK && rechecking.as_ref().is_none_or(JoinHandle::is_finished) {
         rechecked = Instant::now();
-        self.recheck().await;
+        rechecking = Some(tokio::spawn(Arc::clone(&self).recheck()));
       }
       let standing = self.standing();
       if standing != shown {
@@ -448,7 +463,12 @@ impl<P: Platform> Control<P> {
           };
           self.registry.remember(key, opened);
         }
-        self.press_check(controller, &window, check).await?;
+        let pressed = self.press_check(controller, &window, check).await;
+        // Where nothing was pressed, the yes still stands.
+        if pressed.is_err() && self.checks.on(&window).is_some_and(|held| held.state == Stage::Waiting) {
+          self.checks.unsaid(message);
+        }
+        pressed?;
       }
       Action::Wait => {
         let window = self.chosen(key)?.window;
@@ -498,8 +518,11 @@ impl<P: Platform> Control<P> {
         if let Some(check) = self.checked(controller, &window, reading.as_ref()).await {
           return Err(refusal(check.state));
         }
-        let bare = reading.is_some_and(|reading| reading.bare);
-        self.input(controller, &window, input, bare).await?;
+        let judged = match reading.is_some_and(|reading| reading.bare) {
+          true => Judged::Whole,
+          false => Judged::No,
+        };
+        self.input(controller, &window, input, judged).await?;
       }
     }
     Ok(None)
@@ -522,19 +545,24 @@ impl<P: Platform> Control<P> {
     Ok(())
   }
 
-  // `judged` has the picture say whether an input the engine sent was taken.
   async fn input(
     &self,
     controller: &Controller,
     window: &str,
     input: &Input,
-    judged: bool,
+    judged: Judged,
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     // A move is the cursor's own and reaches no window.
-    let watch = match judged && !matches!(input, Input::Move { .. }) {
-      true => self.platform.watch(key, window).await,
-      false => None,
+    let over = match judged {
+      Judged::No => None,
+      _ if matches!(input, Input::Move { .. }) => None,
+      Judged::Whole => Some(None),
+      Judged::At(place) => Some(Some(place)),
+    };
+    let watch = match over {
+      Some(over) => self.platform.watch(key, window, over).await,
+      None => None,
     };
     match self.platform.perform(key, window, input).await {
       Ok(()) => {

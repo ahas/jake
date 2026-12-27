@@ -32,7 +32,7 @@ impl Windows {
     open: &windows::Open,
     text: &str,
   ) -> Result<(), Unperformed> {
-    if self.set_field(controller, open, text).await {
+    if self.set_field(controller, open, text).await.map_err(Unperformed::Refused)? {
       return Ok(());
     }
     let tab = self.tab(controller, open).await.map_err(Unperformed::Refused)?;
@@ -81,39 +81,53 @@ impl Windows {
 
   // A browser behind other windows drops typed text, and may still take a value set through UI Automation: the
   // field the controller clicked is tried that way first. Whether it took is read off the field's picture, since
-  // a browser reads a value back that its page never saw.
-  async fn set_field(&self, controller: &str, open: &windows::Open, text: &str) -> bool {
+  // a browser reads a value back that its page never saw. A value that does not show is taken out again before
+  // the text goes another way, which would else enter it twice.
+  async fn set_field(&self, controller: &str, open: &windows::Open, text: &str) -> Result<bool, Refusal> {
     if !is_browser(&open.window.program) {
-      return false;
+      return Ok(false);
     }
     let Some((window, at)) = locked(&self.pointed).get(controller).cloned() else {
-      return false;
+      return Ok(false);
     };
     if window != open.window.id {
-      return false;
+      return Ok(false);
     }
     let Ok((generation, state)) = self.state(JUDGE, &window).await else {
-      return false;
+      return Ok(false);
     };
     let [left, top, ..] = windows::bounds(open.hwnd);
     let Some(field) = empty_field(&state, [left, top], at) else {
-      return false;
+      return Ok(false);
     };
     let Ok(feed) = self.streams.feed(&window, open.hwnd).await else {
-      return false;
+      return Ok(false);
     };
     let Some(before) = feed.current() else {
-      return false;
+      return Ok(false);
     };
-    let args = json!({
-      "pid": open.pid,
-      "window_id": open.hwnd,
-      "element_token": field.token,
-      "value": pieces(text).concat(),
-      "delivery_mode": "background",
-    });
-    let set = self.engines.call(JUDGE, "set_value", args, Some(generation)).await;
-    set.is_ok() && feed.filled(&before, field.rect).await
+    let args = |value: String| {
+      json!({
+        "pid": open.pid,
+        "window_id": open.hwnd,
+        "element_token": field.token,
+        "value": value,
+        "delivery_mode": "background",
+      })
+    };
+    let value = args(pieces(text).concat());
+    if self.engines.call(JUDGE, "set_value", value, Some(generation)).await.is_err() {
+      return Ok(false);
+    }
+    if feed.filled(&before, field.rect).await {
+      return Ok(true);
+    }
+    let empty = args(String::new());
+    if self.engines.call(JUDGE, "set_value", empty, Some(generation)).await.is_err() {
+      let message = "The text may be in the field already: look before typing again.";
+      return Err(Refusal::plain(message));
+    }
+    Ok(false)
   }
 
   pub(super) async fn press(

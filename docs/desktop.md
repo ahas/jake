@@ -477,8 +477,9 @@ implements and the rules every system shares; Windows is the one implemented, an
   with the real mouse and keyboard.
 - **Text for a browser is first set through UI Automation,** where the controller clicked an empty field that is
   no password's: a browser behind other windows drops typed text and may still take a value set that way. It
-  counts only where the field's picture then shows it; else the text goes the roads below. A button is pressed
-  by clicking it.
+  counts only where the field's picture then shows it; else the value is taken out again and the text goes the
+  roads below. A button is pressed by clicking it: the engine sends a browser's click as a window message, since
+  a browser's UI Automation press reports success its page never sees.
 - **A browser's current tab is worked over its debugging protocol** where the person turned remote debugging
   on, through one connection every controller shares. Where it is off, the app never turns it on: an address
   opens in a new tab, and only a tab the app opened itself is closed.
@@ -486,14 +487,15 @@ implements and the rules every system shares; Windows is the one implemented, an
   there, passes clicks through and goes when the controller detaches.
 - **A check for a person is the person's to answer.** Before every input, before `open` goes elsewhere in a
   window and at every look, the window is read for a web page's "are you a person" box (reCAPTCHA, Turnstile,
-  hCaptcha) or picture puzzle, recognised by what its controls are called. On finding one the app brings the
+  hCaptcha) or picture puzzle, recognised by what its controls are called; a puzzle's words count only inside a
+  frame that names reCAPTCHA or hCaptcha. On finding one the app brings the
   window forward without the keyboard, moves the cursor onto the box, presses nothing, and answers `check` with
   the whole picture. From then every input into that window, anyone's, is refused with `human-check`.
-- **One yes is one press of one box on one page.** It comes from the panel (눌러도 됨, pressed once the person's
-  hand has been still) or from the room, as the `approve` action a supervisor sends naming the person's message
+- **One yes is one press of one box on one page.** It comes from the panel (허락, pressed once the person's
+  hand has been still, held up to 30 seconds for that) or from the room, as the `approve` action a supervisor sends naming the person's message
   (bmo-node's `docs/tools.md`, 「The PC tool」). A message answers one check, only one shown before it was sent,
   and a changed page voids it. The press is the virtual cursor's; where the engine says it cannot reach the box,
-  or the picture shows nothing of it, the real mouse is borrowed as for a window without controls.
+  or the picture shows nothing of it at the box itself, the real mouse is borrowed as for a window without controls.
 - **A picture puzzle, and a box that stands again after its press, are handed to the person** as they stand, and
   that page takes no further yes for ten minutes. Nothing solves a puzzle, disguises the input or the browser,
   or retries past a refusal.

@@ -118,9 +118,9 @@ impl Feed {
     matches!(timeout(MOVE_MOST, filled).await, Ok(Ok(_)))
   }
 
-  /// The picture watched ahead of an input; none where it has no picture, or so much of it moves by itself that
-  /// no change could be laid to the input.
-  pub async fn watch(&self) -> Option<Watch> {
+  /// The picture watched ahead of an input, all of it or what lies `over` one place; none where it has no
+  /// picture, or so much of what is watched moves by itself that no change could be laid to the input.
+  pub async fn watch(&self, over: Option<Rect>) -> Option<Watch> {
     let mut latest = self.latest.subscribe();
     let first = latest.wait_for(|latest| latest.picture.is_some());
     timeout(FIRST_MOST, first).await.ok()?.ok()?;
@@ -130,16 +130,20 @@ impl Feed {
     latest.mark_unchanged();
     while let Ok(Ok(())) = timeout_at(until, latest.changed()).await {
       let now = latest.borrow_and_update().picture.clone()?;
-      ambient.extend(changed_tiles(&first, &now)?);
+      ambient.extend(changed_tiles(&first, &now)?.filter(|&at| lies(at, over)));
     }
     let (width, height) = first.dimensions();
-    let tiles = (width.div_ceil(TILE) * height.div_ceil(TILE)) as usize;
-    if self.closed() || ambient.len() * 100 > tiles * AMBIENT_PERCENT {
+    let watched = (0..height.div_ceil(TILE))
+      .flat_map(|line| (0..width.div_ceil(TILE)).map(move |column| (column, line)))
+      .filter(|&at| lies(at, over))
+      .count();
+    if self.closed() || ambient.len() * 100 > watched * AMBIENT_PERCENT as usize {
       return None;
     }
     Some(Watch {
       before: self.current()?,
       ambient,
+      over,
     })
   }
 
@@ -151,7 +155,7 @@ impl Feed {
       latest.closed
         || latest.picture.as_ref().is_some_and(|now| {
           changed_tiles(&watch.before, now)
-            .is_none_or(|mut tiles| tiles.any(|at| !watch.ambient.contains(&at)))
+            .is_none_or(|mut tiles| tiles.any(|at| lies(at, watch.over) && !watch.ambient.contains(&at)))
         })
     });
     matches!(timeout(MOVE_MOST, answered).await, Ok(Ok(_)))
@@ -213,6 +217,19 @@ impl Feed {
 pub struct Watch {
   before: Arc<RgbImage>,
   ambient: HashSet<(u32, u32)>,
+  over: Option<Rect>,
+}
+
+// Whether the square at this column and row holds any of the place; every square where no place is named.
+fn lies((column, line): (u32, u32), over: Option<Rect>) -> bool {
+  let Some([x, y, width, height]) = over else {
+    return true;
+  };
+  let meets = |square: u32, from: i32, long: i32| {
+    let (start, side) = (i64::from(square * TILE), i64::from(TILE));
+    start < i64::from(from) + i64::from(long) && i64::from(from) < start + side
+  };
+  meets(column, x, width) && meets(line, y, height)
 }
 
 fn gone() -> Refusal {
@@ -432,11 +449,20 @@ mod tests {
         blinking.push(if lit { painted(0, 0, 10, 10) } else { blank() });
       }
     });
-    let watch = feed.watch().await.unwrap();
+    let watch = feed.watch(None).await.unwrap();
     assert!(!feed.answered(&watch).await);
     blink.abort();
     feed.push(painted(400, 400, 10, 10));
     assert!(feed.answered(&watch).await);
+
+    // A box is answered by its own place alone, whatever else changes.
+    blink.abort();
+    feed.push(blank());
+    let boxed = feed.watch(Some([200, 200, 24, 24])).await.unwrap();
+    feed.push(painted(400, 400, 10, 10));
+    assert!(!feed.answered(&boxed).await);
+    feed.push(painted(205, 205, 10, 10));
+    assert!(feed.answered(&boxed).await);
 
     // A picture that moves all over tells nothing.
     let playing = Arc::clone(&feed);
@@ -448,7 +474,7 @@ mod tests {
         playing.push(blank());
       }
     });
-    assert!(feed.watch().await.is_none());
+    assert!(feed.watch(None).await.is_none());
     video.abort();
 
     feed.close();

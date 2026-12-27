@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use crate::check::Found;
 use crate::panel::{Order, Standing};
-use crate::wire::{Change, Code, Controller, Element, Input, Target, Window};
+use crate::wire::{Change, Code, Controller, Element, Input, Rect, Target, Window};
 
 /// Why something was not done; `code` where a program is to tell it apart.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,9 +103,14 @@ pub trait Screen {
   /// The window's picture watched from before an input.
   type Watch: Send;
 
-  /// Watch the picture ahead of an input; none where a later change could not be laid to the input, the reason
-  /// noted for `controller`.
-  fn watch(&self, controller: &str, window: &str) -> impl Future<Output = Option<Self::Watch>> + Send;
+  /// Watch the picture ahead of an input, all of it or what lies `over` one place; none where a later change
+  /// could not be laid to the input, which is noted for `controller` where the whole was asked.
+  fn watch(
+    &self,
+    controller: &str,
+    window: &str,
+    over: Option<Rect>,
+  ) -> impl Future<Output = Option<Self::Watch>> + Send;
 
   /// Whether the picture showed anything of the input within a moment.
   fn answered(&self, watch: Self::Watch) -> impl Future<Output = bool> + Send;
@@ -230,7 +235,7 @@ impl Desktop for Unsupported {
 impl Screen for Unsupported {
   type Watch = ();
 
-  async fn watch(&self, _: &str, _: &str) -> Option<()> {
+  async fn watch(&self, _: &str, _: &str, _: Option<Rect>) -> Option<()> {
     None
   }
 
