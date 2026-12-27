@@ -18,8 +18,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  CallNextHookEx, GetForegroundWindow, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
-  MSLLHOOKSTRUCT, SetForegroundWindow, SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL,
+  CallNextHookEx, GetForegroundWindow, GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+  LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_SWAPBUTTON, SetForegroundWindow, SetWindowsHookExW,
+  WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use crate::input::persons_own;
@@ -27,6 +28,16 @@ use crate::platform::Refusal;
 use crate::wire::{Button, Code, Input};
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
+
+type Tap = Box<dyn Fn(bool, [i32; 2], u32) + Send + Sync>;
+static TAP: OnceLock<Tap> = OnceLock::new();
+
+/// Have every press and release of the main button handed to `tap`, the made ones too, with the system's flags.
+/// `tap` runs on the hook's thread and so does nothing that waits.
+pub fn tap(tap: impl Fn(bool, [i32; 2], u32) + Send + Sync + 'static) {
+  let _ = TAP.set(Box::new(tap));
+  heard();
+}
 
 fn heard() -> &'static watch::Sender<Instant> {
   static HEARD: OnceLock<watch::Sender<Instant>> = OnceLock::new();
@@ -74,8 +85,18 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
 }
 
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-  if code >= 0 && persons_own(unsafe { (*(lparam as *const MSLLHOOKSTRUCT)).flags }, LLMHF_INJECTED) {
-    person();
+  if code >= 0 {
+    let event = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+    if persons_own(event.flags, LLMHF_INJECTED) {
+      person();
+    }
+    // The hook hears the buttons as the hand has them, swapped or not.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let (down, up) = if swapped { (WM_RBUTTONDOWN, WM_RBUTTONUP) } else { (WM_LBUTTONDOWN, WM_LBUTTONUP) };
+    let button = wparam as u32;
+    if let Some(tap) = TAP.get().filter(|_| button == down || button == up) {
+      tap(button == down, [event.pt.x, event.pt.y], event.flags);
+    }
   }
   unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }

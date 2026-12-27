@@ -6,6 +6,9 @@ mod browser;
 mod capture;
 mod engine;
 mod input;
+mod overlay;
+mod panel;
+mod screen;
 mod text;
 #[allow(clippy::module_inception)]
 mod windows;
@@ -15,14 +18,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::time::{Instant, sleep};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
 pub use engine::engine_process;
 
 use crate::controls::{address_bar, elements};
-use crate::input::{pointer_calls, unperformed};
+use crate::input::{pointer_calls, unperformed, within};
 use crate::open::{self, Candidate, Launch};
+use crate::panel::{Order, Standing};
 use crate::platform::{Cursors, Desktop, Hands, Opened, Person, Pictures, Refusal, Screen, Unperformed};
 use crate::tabs;
 use crate::wire::{Code, Controller, Element, Input, Spot, Target, Window};
@@ -34,6 +39,8 @@ const TAB_MOST: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(200);
 /// How long a minimized window is given to come back.
 const RESTORE_MOST: Duration = Duration::from_secs(2);
+/// How long a cursor's move and the borrowing notice are waited for.
+const DRAWN_MOST: Duration = Duration::from_secs(1);
 /// The host of packaged apps' windows, which only their titles tell apart.
 const FRAME_HOST: &str = "ApplicationFrameHost.exe";
 
@@ -42,6 +49,7 @@ pub struct Windows {
   engines: Arc<engine::Engines>,
   streams: capture::Streams,
   browsers: browser::Browsers,
+  screen: screen::Screen,
   /// The window and controls each controller was last answered: an input names a control by its id.
   read: Mutex<HashMap<String, (String, Vec<Element>)>>,
   /// The element each controller clicked last, by window.
@@ -133,6 +141,10 @@ impl Windows {
     // LibreOffice's controls are clicked by moving the person's cursor, so it is given places alone.
     let tokens = !windows::class(open.hwnd).starts_with("SAL");
     let places = input::places(input, &read, tokens).map_err(Unperformed::Refused)?;
+    // The real mouse would press whatever stands outside the window.
+    let [left, top, right, bottom] = windows::bounds(open.hwnd);
+    within(places.iter().map(|place| place.at), [right - left, bottom - top])
+      .map_err(Unperformed::Refused)?;
     // A control is asked of the engine that read it, and of no other.
     let generation = match input {
       Input::Click {
@@ -148,6 +160,22 @@ impl Windows {
       _ => None,
     };
     locked(&self.focus).remove(controller);
+    let on_screen: Vec<[i32; 2]> =
+      places.iter().map(|place| [left + place.at[0], top + place.at[1]]).collect();
+    if let Some(first) = on_screen.first() {
+      let press = !matches!(input, Input::Move { .. });
+      self.glide(controller, *first, press).await;
+    }
+    if let (Input::Drag { .. }, Some(to)) = (input, on_screen.get(1)) {
+      // The cursor travels while the engine drags.
+      let (key, at) = (controller.to_owned(), *to);
+      self.screen.send(screen::Command::Glide {
+        key,
+        at,
+        press: false,
+        done: None,
+      });
+    }
     let mut target = input::named(open);
     target.insert("delivery_mode".to_owned(), json!(mode));
     let mut dragging = matches!(input, Input::Drag { .. }).then(|| input::Dragging::new(open.hwnd));
@@ -177,6 +205,18 @@ impl Windows {
       locked(&self.focus).insert(controller.to_owned(), focus);
     }
     Ok(())
+  }
+
+  // The cursor gets there before anything is done there; a cursor that cannot be drawn holds nothing up.
+  async fn glide(&self, controller: &str, at: [i32; 2], press: bool) {
+    let (done, arrived) = oneshot::channel();
+    self.screen.send(screen::Command::Glide {
+      key: controller.to_owned(),
+      at,
+      press,
+      done: Some(done),
+    });
+    let _ = timeout(DRAWN_MOST, arrived).await;
   }
 
   async fn state(&self, controller: &str, window: &str) -> Result<(u64, Value), Refusal> {
@@ -427,7 +467,6 @@ impl Hands for Windows {
   }
 
   async fn borrow(&self, controller: &str, window: &str, input: &Input) -> Result<(), Refusal> {
-    borrow::refuse_on_full_screen()?;
     let open = input::target(window)?;
     // Dropped last, after the engine that types for it.
     let _lent = borrow::Lent::new(open.hwnd, input);
@@ -450,20 +489,54 @@ impl Hands for Windows {
 }
 
 impl Cursors for Windows {
-  fn appear(&self, _: &Controller) {}
+  fn appear(&self, controller: &Controller, window: &str) {
+    let Ok((hwnd, _)) = windows::parse(window) else {
+      return;
+    };
+    let [left, top, right, bottom] = windows::bounds(hwnd);
+    self.screen.send(screen::Command::Appear {
+      key: controller.key.clone(),
+      label: controller.label.clone(),
+      at: [left.midpoint(right), top.midpoint(bottom)],
+    });
+  }
 
   fn leave(&self, controller: &str) {
     self.forget(controller);
+    if self.screen.started() {
+      let key = controller.to_owned();
+      self.screen.send(screen::Command::Leave { key });
+    }
   }
 
-  // Nothing is borrowed before the person can see that it is, and this build draws no notice yet.
-  async fn borrowing(&self, _: &Controller) -> Result<(), Refusal> {
-    let message =
-      "This app cannot yet show that the mouse and keyboard are borrowed, so it borrows nothing.";
+  // Nothing is borrowed before the person can see that it is.
+  async fn borrowing(&self, controller: &Controller) -> Result<(), Refusal> {
+    borrow::refuse_on_full_screen()?;
+    let (shown, on_screen) = oneshot::channel();
+    let label = controller.label.clone();
+    self.screen.send(screen::Command::Borrowing { label, shown });
+    if matches!(timeout(DRAWN_MOST, on_screen).await, Ok(Ok(true))) {
+      return Ok(());
+    }
+    // One that comes up late is taken down again.
+    self.screen.send(screen::Command::Returned);
+    let message = "The notice that the mouse and keyboard are borrowed could not be shown.";
     Err(Refusal::coded(Code::NoticeNotShown, message))
   }
 
-  fn returned(&self) {}
+  fn returned(&self) {
+    self.screen.send(screen::Command::Returned);
+  }
+
+  fn panel(&self, standing: &Standing) {
+    if standing.visible || self.screen.started() {
+      self.screen.send(screen::Command::Panel(standing.clone()));
+    }
+  }
+
+  fn orders(&self) -> Option<mpsc::UnboundedReceiver<Order>> {
+    self.screen.orders()
+  }
 }
 
 impl Person for Windows {

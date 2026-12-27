@@ -20,8 +20,8 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
 - **A window with no frame of its own.** The window carries no native title bar and no menu bar; the
   console draws the window's top bar and its controls itself (「The window's frame」).
 - **A tray icon.** The tray opens the console again, opens another window, changes the server, shows the
-  agent's state in its tooltip, turns starting at sign-in on and off, and quits. Quitting stops the
-  agent. Once the app has updated
+  agent's state in its tooltip, turns starting at sign-in on and off, on Windows cuts every controller of the
+  PC and lets them back (「Operating the PC」), and quits. Quitting stops the agent. Once the app has updated
   itself the tray's menu opens with a quiet line naming the version it now runs (「Updating quietly」).
 - **Settings of its own,** set in the console's own settings while the console runs in the app:
   whether control is kept while the PC is locked, what closing the window does, starting at sign-in,
@@ -37,21 +37,7 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
 
 - **`desktop` is a Cargo workspace of its own inside this repository,** reading the agent crate by its
   path, so the app and the installed agent run the same code with no dependency across repositories.
-- **Seeing and working the PC is a crate of that workspace,** `desktop/control`: the request and answer
-  `bmo/pc` speaks, the boundary each operating system implements, the turns, the person's cuts and the one
-  borrower of the real mouse and keyboard.
-- **On Windows** the app lists windows itself, reads each window as one Windows Graphics Capture stream that
-  every controller shares, and runs [Cua Driver](https://github.com/trycua/cua) for controls and for starting
-  programs in one child process per controller (the app started with `--control-engine`), so that a cut is the
-  end of a process. `open` goes on in an open window or browser where one serves the request.
-- **Input goes in from behind.** The engine tries UI Automation, window messages and touch or pen without
-  taking the keyboard or the person's cursor, raising a covered window only where one must be seen, and only
-  where it answers `background_unavailable` are the real
-  ones borrowed: after three still seconds, with a notice on screen, stopping at the person's first own input.
-  No build draws the notice yet, so nothing is borrowed.
-- **A browser's current tab is worked over its debugging protocol** where the person turned remote debugging
-  on, through one connection every controller shares. Where it is off, the app never turns it on: an address
-  opens in a new tab, and only a tab the app opened itself is closed.
+- **Seeing and working the PC is a crate of that workspace,** `desktop/control` (「Operating the PC」).
 - **It stands outside the root workspace for two present reasons.** The root workspace is what the
   hub's deployment builds and lints in full, every package of it, and that build must need no webview
   system libraries and pay no webview build time. And the root's release build aborts on a panic,
@@ -465,6 +451,35 @@ The app's settings are kept in its `settings.json`.
   the console cannot be reached the local page offers to try it again, not the settings; the tray's
   서버 변경 still reaches the server.
 
+## Operating the PC
+
+`bmo/pc` reaches the app over a byte stream the built-in agent takes in itself (「The agent as a library」), so no
+TCP port is opened. `desktop/control` holds the request and answer it speaks, the boundary each operating system
+implements and the rules every system shares; Windows is the one implemented, and another system answers
+`unsupported-platform`.
+
+- **One controller to a window.** Others wait their turn and are told who holds it; a controller still for two
+  minutes is detached. The windows of the app itself are left out, so no controller reaches what lifts a cut.
+- **Windows are read by the app, controls and program starts by [Cua Driver](https://github.com/trycua/cua),** run
+  as one child process per controller (the app started with `--control-engine`), so that a cut is the end of a
+  process. Each window has one Windows Graphics Capture stream that every controller shares. `open` goes on in an
+  open window or browser where one serves the request.
+- **Input goes in from behind.** The engine tries UI Automation, window messages and touch or pen without taking
+  the keyboard or the person's cursor, raising a covered window only where one must be seen.
+- **The real mouse and keyboard are borrowed** only where the engine answers `background_unavailable`: by one
+  controller, after three still seconds, with the notice on screen, stopping at the person's first own input.
+  Nothing is borrowed where the notice cannot be shown, a full-screen program among the reasons.
+- **A browser's current tab is worked over its debugging protocol** where the person turned remote debugging
+  on, through one connection every controller shares. Where it is off, the app never turns it on: an address
+  opens in a new tab, and only a tab the app opened itself is closed.
+- **Each controller has a cursor of its own** with its name, which moves to a place before anything is pressed
+  there, passes clicks through and goes when the controller detaches.
+- **The panel stands at the screen's edge** while a controller is attached and for two minutes after a cut: 끊기
+  by each name, 모두 끊기, and 다시 허락 for the cut ones. It moves to the other edge where a target lies under
+  it. It is pressed only by the person's own mouse or touch, never by input a program made.
+- **The tray holds 조작 모두 끊기 and 다시 허락** too, the latter lifting every cut; a full-screen program does not
+  hide them. A cut is kept in the app's configuration folder and outlives a restart.
+
 ## While the PC is locked
 
 ### What a locked Windows session allows
@@ -477,7 +492,8 @@ processes and its network stay as they were.
   streams back carry on.
 - **What stops:** everything that needs the screen or input. A process of the person's cannot read the
   secure desktop, so a screenshot taken by a command fails; keys and pointer movements a command
-  injects reach nothing; a window a command opens stands behind the lock, unseen.
+  injects reach nothing; a window a command opens stands behind the lock, unseen. `bmo/pc` is refused with
+  `locked`.
 - **What no process of the person's can do:** see or drive the lock screen, or unlock the session.
   The lock screen and the secure attention sequence belong to the system.
 - **The remote desktop.** BMO's remote desktop reaches only the machine its own service runs on,
@@ -750,8 +766,8 @@ the person meets the new version the next time they look, and the tray says so.
   and the button shows what the app keeps again; an install the app drops, its kept file no longer verifying, leaves
   nothing kept, and the button goes rather than stay on 업데이트하는 중.
 - **Left unpressed, it is installed at a quiet moment:** when the person quits the app, or once the app has stood idle at two looks a
-  minute apart, which for the remote controller is no window shown, no pairing open and nothing the built-in agent
-  carries (no command, transfer or stream through the hub), and for the all-in-one no window shown and nothing it is
+  minute apart, which for the remote controller is no window shown, no pairing open, nothing the built-in agent
+  carries (no command, transfer or stream through the hub) and no controller attached to the PC, and for the all-in-one no window shown and nothing it is
   installing. Only then is what the app runs stopped, the built-in agent or the set, before the installer starts.
 - **Windows installs it in Tauri's quiet mode,** the NSIS installer run with `/S`, which shows nothing; installed
   at an idle moment or at the person's press the installer starts the app again on the new version, and installed at

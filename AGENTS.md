@@ -11,6 +11,9 @@
 - The desktop app is the crate under `desktop/`, a Cargo workspace of its own that reads the agent by
   path; `bun run check:desktop` is its check (clippy, rustfmt and its tests), run apart because it
   needs WebKitGTK 4.1 and its development files on Linux.
+- What the desktop app sees and works the PC with is built for Windows alone under `desktop/control/src/windows`;
+  `cargo-zigbuild clippy -p jake-control --target x86_64-pc-windows-gnu --all-targets -- -D warnings`, run in
+  `desktop/`, checks it.
 - `bun run check` is the whole check of the root workspace and the console: the TypeScript
   typecheck, clippy and rustfmt over the workspace, a release build of the hub CLI whose documented
   paths are then verified, its own Rust tests, then the bun suite.

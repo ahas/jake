@@ -5,6 +5,7 @@ pub mod controls;
 pub mod cuts;
 pub mod input;
 pub mod open;
+pub mod panel;
 pub mod platform;
 pub mod registry;
 mod serve;

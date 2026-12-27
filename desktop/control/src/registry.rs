@@ -35,6 +35,7 @@ struct State {
 
 #[derive(Default)]
 struct Present {
+  label: String,
   calls: usize,
   until: Option<Instant>,
   done: bool,
@@ -190,6 +191,22 @@ impl Registry {
 
   pub fn in_call(&self, key: &str) -> bool {
     self.state().present.get(key).is_some_and(|present| present.calls > 0)
+  }
+
+  /// Keep the name an attached controller is shown by.
+  pub fn name(&self, key: &str, label: &str) {
+    if let Some(present) = self.state().present.get_mut(key) {
+      label.clone_into(&mut present.label);
+    }
+  }
+
+  /// The name of an attached controller.
+  pub fn label(&self, key: &str) -> String {
+    self
+      .state()
+      .present
+      .get(key)
+      .map_or_else(|| key.to_owned(), |present| present.label.clone())
   }
 
   /// The controllers attached now.

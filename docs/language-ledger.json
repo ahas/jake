@@ -1,4 +1,6 @@
 {
+  "desktop/control/src/panel.rs": 5,
+  "desktop/control/src/windows/panel.rs": 2,
   "desktop/src/all_in_one/flow.rs": 1,
   "desktop/src/all_in_one/installer.rs": 1,
   "desktop/src/all_in_one/mod.rs": 13,
@@ -9,7 +11,7 @@
   "desktop/src/download.rs": 1,
   "desktop/src/link.rs": 6,
   "desktop/src/pairing.rs": 11,
-  "desktop/src/remote.rs": 15,
+  "desktop/src/remote.rs": 16,
   "desktop/src/server.rs": 7,
   "desktop/src/status.rs": 41,
   "desktop/src/updates.rs": 7,

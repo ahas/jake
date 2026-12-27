@@ -4,6 +4,9 @@
 use std::future::Future;
 use std::time::Duration;
 
+use tokio::sync::mpsc;
+
+use crate::panel::{Order, Standing};
 use crate::wire::{Change, Code, Controller, Element, Input, Target, Window};
 
 /// Why something was not done; `code` where a program is to tell it apart.
@@ -117,8 +120,8 @@ pub trait Hands {
 }
 
 pub trait Cursors {
-  /// Show the controller's cursor and name, which may already stand.
-  fn appear(&self, controller: &Controller);
+  /// Show the controller's cursor and name by the window it takes; one already standing stays where it is.
+  fn appear(&self, controller: &Controller, window: &str);
 
   /// The controller detached: its cursor goes, and whatever the platform keeps for it.
   fn leave(&self, controller: &str);
@@ -128,6 +131,12 @@ pub trait Cursors {
 
   /// Take the borrowing notice down.
   fn returned(&self);
+
+  /// Show the panel as it stands, or take it down.
+  fn panel(&self, standing: &Standing);
+
+  /// What the person orders on the panel, handed out once; none where the system shows no panel.
+  fn orders(&self) -> Option<mpsc::UnboundedReceiver<Order>>;
 }
 
 pub trait Person {
@@ -208,7 +217,7 @@ impl Hands for Unsupported {
 }
 
 impl Cursors for Unsupported {
-  fn appear(&self, _: &Controller) {}
+  fn appear(&self, _: &Controller, _: &str) {}
 
   fn leave(&self, _: &str) {}
 
@@ -217,6 +226,12 @@ impl Cursors for Unsupported {
   }
 
   fn returned(&self) {}
+
+  fn panel(&self, _: &Standing) {}
+
+  fn orders(&self) -> Option<mpsc::UnboundedReceiver<Order>> {
+    None
+  }
 }
 
 impl Person for Unsupported {

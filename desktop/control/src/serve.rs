@@ -1,17 +1,18 @@
 // Each stream's one request carried out under the rules every platform shares: one controller to a window, the
 // person's cuts and lock, and one borrower of the real mouse and keyboard.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{
   AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
 use tokio::sync::{mpsc, watch};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 use crate::cuts::Cuts;
+use crate::panel::{Order, Standing};
 use crate::platform::{Opened, Platform, Refusal, Unperformed};
 use crate::registry::{PRESENCE, Registry};
 use crate::wire::{Action, Answer, Code, Controller, Input, Opening, Request};
@@ -23,6 +24,8 @@ const REQUEST_MOST: u64 = 1024 * 1024;
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// How long the person's mouse and keyboard are still before they are borrowed.
 const STILL: Duration = Duration::from_secs(3);
+/// How often the panel is brought up to what stands.
+const REFRESH: Duration = Duration::from_millis(300);
 
 /// The PC's controls as every caller reaches them.
 pub struct Control<P> {
@@ -30,6 +33,9 @@ pub struct Control<P> {
   registry: Registry,
   cuts: Cuts,
   locked: watch::Receiver<bool>,
+  // When the person last cut, or a cut controller last asked: the panel stays up for them to take it back.
+  cut_at: Mutex<Option<Instant>>,
+  unsaved: AtomicBool,
 }
 
 impl<P: Platform> Control<P> {
@@ -39,6 +45,8 @@ impl<P: Platform> Control<P> {
       registry: Registry::default(),
       cuts,
       locked,
+      cut_at: Mutex::default(),
+      unsaved: AtomicBool::new(false),
     })
   }
 
@@ -47,6 +55,9 @@ impl<P: Platform> Control<P> {
   where
     S: AsyncRead + AsyncWrite + Send + 'static,
   {
+    if let Some(orders) = self.platform.orders() {
+      tokio::spawn(Arc::clone(&self).show(orders));
+    }
     while let Some(stream) = streams.recv().await {
       tokio::spawn(Arc::clone(&self).answer(stream));
     }
@@ -62,9 +73,75 @@ impl<P: Platform> Control<P> {
     &self.cuts
   }
 
+  /// Who is at work and who is cut off, as the person's screen shows it.
+  pub fn standing(&self) -> Standing {
+    let mut attached: Vec<(String, String)> = self
+      .registry
+      .attached()
+      .into_iter()
+      .filter(|key| !self.cuts.is_cut(key))
+      .map(|key| {
+        let label = self.registry.label(&key);
+        (key, label)
+      })
+      .collect();
+    attached.sort();
+    let recent = self.cut_at().is_some_and(|at| at.elapsed() < PRESENCE);
+    Standing {
+      visible: !attached.is_empty() || recent,
+      attached,
+      cut: self.cuts.named().into_iter().collect(),
+      all: self.cuts.all(),
+      unsaved: self.unsaved.load(Ordering::Relaxed),
+    }
+  }
+
+  /// Do what the person ordered on their own screen.
+  pub async fn obey(&self, order: Order) -> std::io::Result<()> {
+    let done = match order {
+      Order::Cut { key, label } => self.cut(&key, &label).await,
+      Order::CutAll => self.cut_all().await,
+      Order::Allow { key } => self.cuts.allow(&key),
+      Order::AllowAll => self
+        .cuts
+        .named()
+        .keys()
+        .try_for_each(|key| self.cuts.allow(key))
+        .and_then(|()| self.cuts.allow_all()),
+    };
+    self.unsaved.store(done.is_err(), Ordering::Relaxed);
+    done
+  }
+
+  async fn show(self: Arc<Self>, mut orders: mpsc::UnboundedReceiver<Order>) {
+    let mut shown = Standing::default();
+    loop {
+      tokio::select! {
+        order = orders.recv() => {
+          let Some(order) = order else {
+            return;
+          };
+          // The panel says so where it could not be written.
+          let _ = self.obey(order).await;
+        }
+        () = sleep(REFRESH) => {}
+      }
+      let standing = self.standing();
+      if standing != shown {
+        self.platform.panel(&standing);
+        shown = standing;
+      }
+    }
+  }
+
+  fn cut_at(&self) -> MutexGuard<'_, Option<Instant>> {
+    self.cut_at.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
   /// Cut one controller off, in the middle of an action too.
   pub async fn cut(&self, key: &str, label: &str) -> std::io::Result<()> {
     let written = self.cuts.cut(key, label);
+    *self.cut_at() = Some(Instant::now());
     self.drop_still(key).await;
     written
   }
@@ -72,6 +149,7 @@ impl<P: Platform> Control<P> {
   /// Cut every controller off.
   pub async fn cut_all(&self) -> std::io::Result<()> {
     let written = self.cuts.cut_all();
+    *self.cut_at() = Some(Instant::now());
     for key in self.registry.attached() {
       self.drop_still(&key).await;
     }
@@ -112,6 +190,7 @@ impl<P: Platform> Control<P> {
   // The cursor goes with the controller: now where it detached, else once its presence runs out.
   fn tidy(self: &Arc<Self>, key: &str) {
     if self.cuts.is_cut(key) {
+      *self.cut_at() = Some(Instant::now());
       self.registry.release(key);
     }
     if !self.registry.present(key) {
@@ -141,6 +220,7 @@ impl<P: Platform> Control<P> {
       held = lane.lock() => held,
     };
     let _call = self.registry.enter(key);
+    self.registry.name(key, &request.controller.label);
     let stopped = tokio::select! {
       biased;
       () = &mut gone => None,
@@ -279,7 +359,7 @@ impl<P: Platform> Control<P> {
       let message = format!("The window {window} is worked by {holder}. Wait for it, or ask again.");
       Refusal::coded(Code::WindowBusy, message)
     })?;
-    self.platform.appear(controller);
+    self.platform.appear(controller, window);
     Ok(())
   }
 

@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use jake_agent::Log;
 use jake_control::Control;
 use jake_control::cuts::Cuts;
+use jake_control::panel::Order;
 use jake_control::platform::{Native, native};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -638,9 +639,22 @@ fn on_menu(app: &AppHandle, id: &str) {
         let _ = shared.autostart.set_checked(!wanted);
       }
     }
+    "control-cut" => order_control(app, Order::CutAll),
+    "control-allow" => order_control(app, Order::AllowAll),
     "quit" => quit(app),
     _ => {}
   }
+}
+
+/// The person's cut or return of every controller, from the tray.
+fn order_control(app: &AppHandle, order: Order) {
+  let app = app.clone();
+  tauri::async_runtime::spawn(async move {
+    let shared = app.state::<Shared>();
+    if let Err(error) = shared.control.obey(order).await {
+      shared.log.warn("control-cuts-not-written", json!({ "error": error.to_string() }));
+    }
+  });
 }
 
 /// The window with no native title bar or menu bar (docs/desktop.md, 「The window's frame」): undecorated,
@@ -795,7 +809,15 @@ fn tray(app: &App, starting: bool, updated: Option<&str>) -> tauri::Result<Check
   if let Some(updated) = &updated {
     items.extend([updated as &dyn IsMenuItem<Wry>, &after_update]);
   }
-  items.extend([&open as &dyn IsMenuItem<Wry>, &new_window, &server, &first, &autostart, &second, &quit]);
+  items.extend([&open as &dyn IsMenuItem<Wry>, &new_window, &server, &first, &autostart, &second]);
+  // Only Windows is seen and worked.
+  let cut = MenuItem::with_id(app, "control-cut", "조작 모두 끊기", true, None::<&str>)?;
+  let allow = MenuItem::with_id(app, "control-allow", "다시 허락", true, None::<&str>)?;
+  let third = PredefinedMenuItem::separator(app)?;
+  if cfg!(windows) {
+    items.extend([&cut as &dyn IsMenuItem<Wry>, &allow, &third]);
+  }
+  items.push(&quit);
   let menu = Menu::with_items(app, &items)?;
   let icon = app
     .default_window_icon()

@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use jake_control::Control;
 use jake_control::cuts::Cuts;
+use jake_control::panel::{Order, Standing};
 use jake_control::platform::{
   Cursors, Desktop, Hands, Opened, Person, Pictures, Refusal, Screen, Unperformed,
 };
@@ -134,7 +135,7 @@ impl Hands for Pc {
 }
 
 impl Cursors for Pc {
-  fn appear(&self, _: &Controller) {}
+  fn appear(&self, _: &Controller, _: &str) {}
 
   fn leave(&self, _: &str) {}
 
@@ -144,6 +145,12 @@ impl Cursors for Pc {
 
   fn returned(&self) {
     self.note("returned".into());
+  }
+
+  fn panel(&self, _: &Standing) {}
+
+  fn orders(&self) -> Option<mpsc::UnboundedReceiver<Order>> {
+    None
   }
 }
 
@@ -257,6 +264,25 @@ async fn a_cut_stops_the_action_under_way_and_stays_until_the_person_lifts_it() 
 
   again.control.cuts().allow("a").unwrap();
   assert_eq!(again.ask("a", typing("two", &["back"])).await["ok"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_panel_lists_who_is_attached_and_keeps_a_cut_one_to_let_back() {
+  let app = app_on(kept("panel"));
+  app.ask("a", json!([{ "kind": "windows" }])).await;
+  let standing = app.control.standing();
+  assert_eq!(standing.attached.iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["a"]);
+  let (key, label) = standing.attached[0].clone();
+  app.control.obey(Order::Cut { key, label }).await.unwrap();
+  let standing = app.control.standing();
+  assert!(
+    standing.visible && standing.attached.is_empty() && standing.cut.len() == 1,
+    "{standing:?}"
+  );
+  app.control.obey(Order::CutAll).await.unwrap();
+  app.control.obey(Order::AllowAll).await.unwrap();
+  assert_eq!(app.control.standing().cut, []);
+  assert_eq!(app.ask("a", json!([{ "kind": "windows" }])).await["ok"], true);
 }
 
 #[tokio::test(start_paused = true)]

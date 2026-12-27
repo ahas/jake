@@ -56,6 +56,18 @@ pub fn unperformed(failure: Failure) -> Unperformed {
   }
 }
 
+/// Refused where a place lies outside the window of this width and height.
+pub fn within(
+  places: impl IntoIterator<Item = [i32; 2]>,
+  [width, height]: [i32; 2],
+) -> Result<(), Refusal> {
+  let inside = |[x, y]: [i32; 2]| (0..width).contains(&x) && (0..height).contains(&y);
+  if places.into_iter().all(inside) {
+    return Ok(());
+  }
+  Err(Refusal::plain("The place lies outside the window."))
+}
+
 /// A place resolved: the pixel of the window's picture, and the engine's name of the control there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Place {
@@ -148,6 +160,14 @@ mod tests {
     for made in [0x10, 0x01] {
       assert!(persons_own(0x80, made));
       assert!(!persons_own(0x80 | made, made));
+    }
+  }
+
+  #[test]
+  fn nothing_outside_the_window_is_reached() {
+    assert!(within([[0, 0], [9, 4]], [10, 5]).is_ok());
+    for outside in [[10, 0], [0, 5], [-1, 0]] {
+      assert!(within([[0, 0], outside], [10, 5]).is_err(), "{outside:?}");
     }
   }
 
