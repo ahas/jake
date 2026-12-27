@@ -2,10 +2,11 @@
 // stop it by touch or pen, which the panel does not take. It stands while the panel does.
 
 use std::cell::Cell;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 
-use windows_sys::Win32::Foundation::{LPARAM, POINT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Shell::{
   NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -27,6 +28,10 @@ const PICTURE: &[u8] = include_bytes!("../../../icons/32x32.png");
 static TASKBAR_MADE: LazyLock<u32> =
   LazyLock::new(|| unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) });
 
+// The window of the icon on the taskbar, null where none is; and whether its menu is open.
+static SHOWN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(null_mut());
+static OPEN: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
   static PRESSED: Cell<bool> = const { Cell::new(false) };
   static LOST: Cell<bool> = const { Cell::new(false) };
@@ -47,6 +52,27 @@ pub fn heard(message: u32, lparam: LPARAM) -> bool {
     unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0) };
   }
   pressed || lost
+}
+
+/// Whether the menu holds the drawing thread: the person's presses are then the menu's, not the panel's.
+pub fn menu_open() -> bool {
+  OPEN.load(Ordering::Relaxed)
+}
+
+/// Take the icon off the taskbar as the program ends, where it would stay until the pointer crosses it.
+pub fn remove() {
+  let window: HWND = SHOWN.swap(null_mut(), Ordering::Relaxed);
+  if !window.is_null() {
+    unsafe { Shell_NotifyIconW(NIM_DELETE, &named(window)) };
+  }
+}
+
+fn named(window: HWND) -> NOTIFYICONDATAW {
+  let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+  data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+  data.hWnd = window;
+  data.uID = 1;
+  data
 }
 
 pub struct Tray {
@@ -84,14 +110,13 @@ impl Tray {
     // A change the shell did not take is asked again with the next standing.
     if unsafe { Shell_NotifyIconW(change, &self.data()) } != 0 {
       self.shown = visible;
+      let window = if visible { self.window.handle() } else { null_mut() };
+      SHOWN.store(window, Ordering::Relaxed);
     }
   }
 
   fn data(&self) -> NOTIFYICONDATAW {
-    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    data.hWnd = self.window.handle();
-    data.uID = 1;
+    let mut data = named(self.window.handle());
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = ICON;
     data.hIcon = self.icon;
@@ -133,17 +158,13 @@ impl Tray {
       // Without the front, a press elsewhere would not close the menu.
       SetForegroundWindow(self.window.handle());
       let flags = TPM_RETURNCMD | TPM_NONOTIFY;
+      OPEN.store(true, Ordering::Relaxed);
       let chosen = TrackPopupMenu(menu, flags, at.x, at.y, 0, self.window.handle(), null());
+      OPEN.store(false, Ordering::Relaxed);
       DestroyMenu(menu);
       chosen
     };
     let number = usize::try_from(chosen).ok()?.checked_sub(1)?;
     items.into_iter().nth(number).map(|(_, order)| order)
-  }
-}
-
-impl Drop for Tray {
-  fn drop(&mut self) {
-    self.show(false);
   }
 }

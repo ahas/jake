@@ -11,7 +11,7 @@ use windows_sys::Win32::UI::HiDpi::{
   DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
-use super::{pipe, shared_folder, shell};
+use super::{pipe, shared_folder, shell, tray};
 use crate::Control;
 use crate::cuts::{self, Cuts};
 use crate::platform::{LockNews, native, report_lock};
@@ -80,6 +80,8 @@ fn serve(folder: &Path) -> std::io::Result<()> {
       lost = piped => lost,
     }
   });
+  // The drawing thread ends with the process, its icon still on the taskbar.
+  tray::remove();
   // A blocking call still under way must not hold the process open.
   runtime.shutdown_background();
   served

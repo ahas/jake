@@ -132,7 +132,11 @@ fn start(ordered: mpsc::UnboundedSender<Order>, tray: bool) -> Option<Link> {
     thread: thread.recv().ok()?,
   };
   let heard = link.clone();
-  borrow::tap(move |down, at, flags| heard.send(Command::Pointer { down, at, flags }));
+  borrow::tap(move |down, at, flags| {
+    if !tray::menu_open() {
+      heard.send(Command::Pointer { down, at, flags });
+    }
+  });
   Some(link)
 }
 
