@@ -16,6 +16,7 @@
   "bundle": {
     "active": true,
     "createUpdaterArtifacts": true,
+    "resources": ["THIRD_PARTY_NOTICES.md"],
     "targets": ["nsis", "appimage", "deb"],
     "publisher": "ahas",
     "shortDescription": "BMO console with a built-in Jake agent",

@@ -54,6 +54,10 @@ mod vault;
 mod windows;
 
 fn main() {
+  #[cfg(windows)]
+  if let Some(code) = jake_control::windows::engine_process() {
+    std::process::exit(code);
+  }
   #[cfg(not(feature = "all-in-one"))]
   remote::main();
   #[cfg(feature = "all-in-one")]

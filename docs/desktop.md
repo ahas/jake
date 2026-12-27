@@ -40,6 +40,10 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
 - **Seeing and working the PC is a crate of that workspace,** `desktop/control`: the request and answer
   `bmo/pc` speaks, the boundary each operating system implements, the turns, the person's cuts and the one
   borrower of the real mouse and keyboard.
+- **On Windows** the app lists windows itself, reads each window as one Windows Graphics Capture stream that
+  every controller shares, and runs [Cua Driver](https://github.com/trycua/cua) for controls and for starting
+  programs in one child process per controller (the app started with `--control-engine`), so that a cut is the
+  end of a process. `open` goes on in an open window or browser where one serves the request.
 - **It stands outside the root workspace for two present reasons.** The root workspace is what the
   hub's deployment builds and lints in full, every package of it, and that build must need no webview
   system libraries and pay no webview build time. And the root's release build aborts on a panic,

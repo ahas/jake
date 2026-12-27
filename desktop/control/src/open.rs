@@ -100,8 +100,8 @@ pub trait Launch {
   /// Start the target in a window of its own and answer that window.
   fn start(&self, target: &Target) -> impl Future<Output = Result<Opened, Refusal>> + Send;
 
-  /// Show `address` in the browser window that is already open.
-  fn show(&self, window: &str, address: &Url) -> impl Future<Output = Result<(), Refusal>> + Send;
+  /// Hand `address` to the browser of an open window and answer the window that shows it.
+  fn show(&self, window: &str, address: &Url) -> impl Future<Output = Result<String, Refusal>> + Send;
 
   /// Bring a minimized window back without giving it the keyboard or raising it over the person's.
   fn restore(&self, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
@@ -124,7 +124,10 @@ pub async fn bring_up(
     let wanted = web_address(address)?;
     let shown = found.tab.as_deref().and_then(|shown| web_address(shown).ok());
     if !shown.is_some_and(|shown| same_page(&shown, &wanted)) {
-      launch.show(&found.window, &wanted).await?;
+      return Ok(Opened {
+        window: launch.show(&found.window, &wanted).await?,
+        tab: Some(wanted.into()),
+      });
     }
   }
   Ok(found.clone())
@@ -148,9 +151,9 @@ mod tests {
       })
     }
 
-    async fn show(&self, window: &str, address: &Url) -> Result<(), Refusal> {
+    async fn show(&self, window: &str, address: &Url) -> Result<String, Refusal> {
       self.0.lock().unwrap().push(format!("show {address} in {window}"));
-      Ok(())
+      Ok(window.to_owned())
     }
 
     async fn restore(&self, _: &str) -> Result<(), Refusal> {

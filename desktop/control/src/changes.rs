@@ -71,11 +71,11 @@ impl Feed {
     self.seen.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
-  /// Drop what the controller last saw, so its next look takes the whole window; whether nobody has one left.
+  /// Drop what the controller last saw, so its next look takes the whole window; whether it was the last one
+  /// looking.
   pub fn forget(&self, controller: &str) -> bool {
     let mut seen = self.seen();
-    seen.remove(controller);
-    seen.is_empty()
+    seen.remove(controller).is_some() && seen.is_empty()
   }
 
   /// Resolves once the picture differs from what the controller last saw and has settled. A change that came
@@ -291,8 +291,8 @@ mod tests {
 
     let video = Arc::clone(&feed);
     let playing = tokio::spawn(async move {
-      for frame in 1.. {
-        video.push(painted(frame % 600, 0, 10, 10));
+      for frame in (1..600).cycle() {
+        video.push(painted(frame, 0, 10, 10));
         tokio::time::sleep(QUIET / 4).await;
       }
     });

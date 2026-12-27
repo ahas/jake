@@ -1,0 +1,152 @@
+// One Windows Graphics Capture stream per window, shared by every controller; its pictures never leave the PC.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use image::RgbImage;
+use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
+use windows_capture::frame::Frame;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
+use windows_capture::settings::{
+  ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+  MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
+};
+use windows_capture::window::Window;
+
+use crate::changes::Feed;
+use crate::platform::Refusal;
+
+/// No window is read more often than this.
+const INTERVAL: Duration = Duration::from_millis(100);
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+struct Reader {
+  feed: Arc<Feed>,
+  scratch: Vec<u8>,
+}
+
+impl GraphicsCaptureApiHandler for Reader {
+  type Flags = Arc<Feed>;
+  type Error = Failure;
+
+  fn new(context: Context<Self::Flags>) -> Result<Self, Self::Error> {
+    Ok(Self {
+      feed: context.flags,
+      scratch: Vec::new(),
+    })
+  }
+
+  // Every frame is taken: a skipped one could be the last before the window goes still.
+  fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Result<(), Self::Error> {
+    let buffer = frame.buffer()?;
+    let (width, height) = (buffer.width(), buffer.height());
+    let pixels = buffer.as_nopadding_buffer(&mut self.scratch);
+    let rgb = pixels
+      .as_chunks::<4>()
+      .0
+      .iter()
+      .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+      .collect();
+    if let Some(picture) = RgbImage::from_raw(width, height, rgb) {
+      self.feed.push(picture);
+    }
+    Ok(())
+  }
+
+  fn on_closed(&mut self) -> Result<(), Self::Error> {
+    self.feed.close();
+    Ok(())
+  }
+}
+
+struct Stream {
+  feed: Arc<Feed>,
+  control: CaptureControl<Reader, Failure>,
+}
+
+#[derive(Default)]
+pub struct Streams {
+  open: Arc<Mutex<HashMap<String, Stream>>>,
+}
+
+fn locked(open: &Mutex<HashMap<String, Stream>>) -> MutexGuard<'_, HashMap<String, Stream>> {
+  open.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Ending a stream joins its thread, which no caller waits for.
+fn stop(stream: Stream) {
+  std::thread::spawn(move || drop(stream.control.stop()));
+}
+
+fn start(hwnd: u64) -> Result<Stream, Failure> {
+  let cursor = if GraphicsCaptureApi::is_cursor_settings_supported()? {
+    CursorCaptureSettings::WithoutCursor
+  } else {
+    CursorCaptureSettings::Default
+  };
+  let border = if GraphicsCaptureApi::is_border_settings_supported()? {
+    DrawBorderSettings::WithoutBorder
+  } else {
+    DrawBorderSettings::Default
+  };
+  let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported()? {
+    MinimumUpdateIntervalSettings::Custom(INTERVAL)
+  } else {
+    MinimumUpdateIntervalSettings::Default
+  };
+  let feed = Arc::new(Feed::default());
+  let settings = Settings::new(
+    Window::from_raw_hwnd(hwnd as usize as *mut std::ffi::c_void),
+    cursor,
+    border,
+    SecondaryWindowSettings::Default,
+    interval,
+    DirtyRegionSettings::Default,
+    ColorFormat::Rgba8,
+    Arc::clone(&feed),
+  );
+  let control = Reader::start_free_threaded(settings)?;
+  Ok(Stream { feed, control })
+}
+
+impl Streams {
+  /// The window's feed, its stream started where none runs.
+  pub async fn feed(&self, window: &str, hwnd: u64) -> Result<Arc<Feed>, Refusal> {
+    let open = Arc::clone(&self.open);
+    let window = window.to_owned();
+    let started = tokio::task::spawn_blocking(move || {
+      let mut streams = locked(&open);
+      if streams.get(&window).is_some_and(|stream| stream.feed.closed()) {
+        streams.remove(&window).into_iter().for_each(stop);
+      }
+      if let Some(stream) = streams.get(&window) {
+        return Ok(Arc::clone(&stream.feed));
+      }
+      let stream = start(hwnd)?;
+      let feed = Arc::clone(&stream.feed);
+      streams.insert(window, stream);
+      Ok::<_, Failure>(feed)
+    })
+    .await;
+    match started {
+      Ok(Ok(feed)) => Ok(feed),
+      Ok(Err(error)) => Err(Refusal::plain(format!("The window's picture cannot be read: {error}."))),
+      Err(error) => Err(Refusal::plain(format!("The window's picture cannot be read: {error}."))),
+    }
+  }
+
+  /// Drop what the controller last saw, and every stream nobody is left looking at.
+  pub fn forget(&self, controller: &str) {
+    let mut streams = locked(&self.open);
+    let unwatched: Vec<String> = streams
+      .iter()
+      .filter(|(_, stream)| stream.feed.forget(controller))
+      .map(|(window, _)| window.clone())
+      .collect();
+    for window in unwatched {
+      streams.remove(&window).into_iter().for_each(stop);
+    }
+  }
+}
