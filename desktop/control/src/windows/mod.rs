@@ -143,8 +143,9 @@ impl Windows {
     let places = input::places(input, &read, tokens).map_err(Unperformed::Refused)?;
     // The real mouse would press whatever stands outside the window.
     let [left, top, right, bottom] = windows::bounds(open.hwnd);
-    within(places.iter().map(|place| place.at), [right - left, bottom - top])
-      .map_err(Unperformed::Refused)?;
+    // A control the engine acts on by name may stand scrolled out of the window.
+    let pointed = places.iter().filter(|place| place.token.is_none() || mode == "foreground");
+    within(pointed.map(|place| place.at), [right - left, bottom - top]).map_err(Unperformed::Refused)?;
     // A control is asked of the engine that read it, and of no other.
     let generation = match input {
       Input::Click {
@@ -160,8 +161,8 @@ impl Windows {
       _ => None,
     };
     locked(&self.focus).remove(controller);
-    let on_screen: Vec<[i32; 2]> =
-      places.iter().map(|place| [left + place.at[0], top + place.at[1]]).collect();
+    let shown = |[x, y]: [i32; 2]| [(left + x).clamp(left, right), (top + y).clamp(top, bottom)];
+    let on_screen: Vec<[i32; 2]> = places.iter().map(|place| shown(place.at)).collect();
     if let Some(first) = on_screen.first() {
       let press = !matches!(input, Input::Move { .. });
       self.glide(controller, *first, press).await;
@@ -493,6 +494,10 @@ impl Cursors for Windows {
     let Ok((hwnd, _)) = windows::parse(window) else {
       return;
     };
+    // A minimized window stands far off the screen; the next turn on it, restored, brings the cursor.
+    if windows::minimized(hwnd) {
+      return;
+    }
     let [left, top, right, bottom] = windows::bounds(hwnd);
     self.screen.send(screen::Command::Appear {
       key: controller.key.clone(),

@@ -27,6 +27,10 @@ use crate::input::persons_own;
 use crate::platform::Refusal;
 use crate::wire::{Button, Code, Input};
 
+// The extra word Windows puts on a mouse event it makes of a touch or a pen.
+const TOUCH_MASK: usize = 0xffff_ff00;
+const TOUCH_MARK: usize = 0xff51_5700;
+
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
 type Tap = Box<dyn Fn(bool, [i32; 2], u32) + Send + Sync>;
@@ -95,7 +99,10 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     let (down, up) = if swapped { (WM_RBUTTONDOWN, WM_RBUTTONUP) } else { (WM_LBUTTONDOWN, WM_LBUTTONUP) };
     let button = wparam as u32;
     if let Some(tap) = TAP.get().filter(|_| button == down || button == up) {
-      tap(button == down, [event.pt.x, event.pt.y], event.flags);
+      // A press made of a touch or a pen carries no sure mark of who made it, so it counts as made.
+      let touch = event.dwExtraInfo & TOUCH_MASK == TOUCH_MARK;
+      let flags = if touch { event.flags | LLMHF_INJECTED } else { event.flags };
+      tap(button == down, [event.pt.x, event.pt.y], flags);
     }
   }
   unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }

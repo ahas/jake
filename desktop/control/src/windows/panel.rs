@@ -214,7 +214,7 @@ impl Panel {
       };
       screen::write(
         dc,
-        "마우스나 키보드를 만지면 바로 멈춥니다",
+        "마우스나 키보드를 만지면 바로 중지됩니다",
         hint,
         [pad, pad + line, width - 2 * pad, line],
         true,

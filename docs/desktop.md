@@ -476,7 +476,8 @@ implements and the rules every system shares; Windows is the one implemented, an
   there, passes clicks through and goes when the controller detaches.
 - **The panel stands at the screen's edge** while a controller is attached and for two minutes after a cut: 끊기
   by each name, 모두 끊기, and 다시 허락 for the cut ones. It moves to the other edge where a target lies under
-  it. It is pressed only by the person's own mouse or touch, never by input a program made.
+  it. It is pressed only by the person's own mouse, never by input a program made, nor by a touch or a pen, which
+  is not told apart from made input; the tray serves those.
 - **The tray holds 조작 모두 끊기 and 다시 허락** too, the latter lifting every cut; a full-screen program does not
   hide them. A cut is kept in the app's configuration folder and outlives a restart.
 
