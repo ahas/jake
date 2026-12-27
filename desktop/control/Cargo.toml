@@ -16,15 +16,19 @@ url = "2.5"
 [target.'cfg(windows)'.dependencies]
 cua-driver-core = { git = "https://github.com/trycua/cua", rev = "5ec156b9ffb5508857bfe5e04b1de6332cbbfb96" }
 platform-windows = { git = "https://github.com/trycua/cua", rev = "5ec156b9ffb5508857bfe5e04b1de6332cbbfb96" }
-tokio = { version = "1", features = ["io-util", "process", "rt"] }
+tokio = { version = "1", features = ["io-util", "net", "process", "rt"] }
 windows-capture = "2"
 windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Security",
+  "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
+  "Win32_System_Com",
   "Win32_System_JobObjects",
   "Win32_System_LibraryLoader",
+  "Win32_System_RemoteDesktop",
   "Win32_System_StationsAndDesktops",
   "Win32_System_SystemInformation",
   "Win32_System_Threading",

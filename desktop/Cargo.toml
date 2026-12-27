@@ -51,14 +51,8 @@ tokio = { version = "1", features = ["io-util", "macros", "process", "rt-multi-t
 url = "2.5"
 
 [target.'cfg(windows)'.dependencies]
-# The session's lock notifications and the system's wake request (docs/desktop.md, 「While the PC is locked」).
-windows-sys = { version = "0.61", features = [
-  "Win32_Foundation",
-  "Win32_System_LibraryLoader",
-  "Win32_System_Power",
-  "Win32_System_RemoteDesktop",
-  "Win32_UI_WindowsAndMessaging",
-] }
+# The system's wake request (docs/desktop.md, 「While the PC is locked」).
+windows-sys = { version = "0.61", features = ["Win32_System_Power"] }
 
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }

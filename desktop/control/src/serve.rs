@@ -17,7 +17,9 @@ use crate::cuts::Cuts;
 use crate::panel::{Order, Standing};
 use crate::platform::{Opened, Platform, Reading, Refusal, Unperformed};
 use crate::registry::{PRESENCE, Registry};
-use crate::wire::{Action, Answer, Button, Code, Controller, Input, Opening, Rect, Request, Role, Spot};
+use crate::wire::{
+  Action, Answer, Button, Code, Controller, Input, Opening, Rect, Request, Role, Spot, yields,
+};
 
 /// The port the app serves through its agent.
 pub const PORT: u16 = 7575;
@@ -32,6 +34,24 @@ const REFRESH: Duration = Duration::from_millis(300);
 const RECHECK: Duration = Duration::from_secs(3);
 /// How long a yes given on the panel is held for the person's hand to rest.
 const STILL_MOST: Duration = Duration::from_secs(30);
+/// How long a caller is given to close once its answer is written.
+const CLOSE_MOST: Duration = Duration::from_secs(10);
+
+/// Whether a resident engine is leaving, and the requests and presses still under way.
+#[derive(Default)]
+struct Duty {
+  leaving: bool,
+  under_way: usize,
+}
+
+// One request or press under way, until dropped.
+struct Busy(watch::Sender<Duty>);
+
+impl Drop for Busy {
+  fn drop(&mut self) {
+    self.0.send_modify(|duty| duty.under_way -= 1);
+  }
+}
 
 /// How an input the engine reports as sent is checked against the picture.
 #[derive(Clone, Copy)]
@@ -53,10 +73,28 @@ pub struct Control<P> {
   // When the person last cut, or a cut controller last asked: the panel stays up for them to take it back.
   cut_at: Mutex<Option<Instant>>,
   unsaved: AtomicBool,
+  /// A resident engine's own version; the app has none and never leaves.
+  version: Option<String>,
+  duty: watch::Sender<Duty>,
 }
 
 impl<P: Platform> Control<P> {
   pub fn new(platform: P, cuts: Cuts, locked: watch::Receiver<bool>) -> Arc<Self> {
+    Self::of(platform, cuts, locked, None)
+  }
+
+  /// The controls a resident engine of `version` holds: it leaves for another version while nobody is
+  /// attached, and where it is asked to yield.
+  pub fn resident(
+    platform: P,
+    cuts: Cuts,
+    locked: watch::Receiver<bool>,
+    version: impl Into<String>,
+  ) -> Arc<Self> {
+    Self::of(platform, cuts, locked, Some(version.into()))
+  }
+
+  fn of(platform: P, cuts: Cuts, locked: watch::Receiver<bool>, version: Option<String>) -> Arc<Self> {
     Arc::new(Self {
       platform,
       registry: Registry::default(),
@@ -65,10 +103,13 @@ impl<P: Platform> Control<P> {
       locked,
       cut_at: Mutex::default(),
       unsaved: AtomicBool::new(false),
+      version,
+      duty: watch::Sender::default(),
     })
   }
 
-  /// Answer every stream handed over, each on a task of its own.
+  /// Answer every stream handed over, each on a task of its own, until the streams end or a resident engine
+  /// has left with everything under way done.
   pub async fn serve<S>(self: Arc<Self>, mut streams: mpsc::UnboundedReceiver<S>)
   where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -76,9 +117,100 @@ impl<P: Platform> Control<P> {
     if let Some(orders) = self.platform.orders() {
       tokio::spawn(Arc::clone(&self).show(orders));
     }
-    while let Some(stream) = streams.recv().await {
-      tokio::spawn(Arc::clone(&self).answer(stream));
+    loop {
+      tokio::select! {
+        biased;
+        () = self.left() => return,
+        stream = streams.recv() => match stream {
+          Some(stream) => self.receive(stream),
+          None => return,
+        },
+      }
     }
+  }
+
+  /// The app's serving: on Windows it first takes the PC's pipe, from a resident engine too, and answers what
+  /// comes through it; the streams handed over wait meanwhile. `tell` is handed what goes to the log.
+  pub async fn serve_app<S>(
+    self: Arc<Self>,
+    streams: mpsc::UnboundedReceiver<S>,
+    tell: impl Fn(&'static str, String) + Clone + Send + 'static,
+  ) where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+  {
+    #[cfg(windows)]
+    match crate::windows::pipe::take().await {
+      Ok(pipe) => {
+        let (control, tell) = (Arc::clone(&self), tell.clone());
+        tokio::spawn(async move {
+          if let Err(error) = pipe.serve(control).await {
+            tell("control-pipe-lost", error.to_string());
+          }
+        });
+      }
+      Err(reason) => tell("control-pipe-unheld", reason),
+    }
+    // What the engine wrote while it left stands.
+    if let Some(reason) = self.cuts.reload() {
+      tell("control-cuts-unread", reason);
+    }
+    self.serve(streams).await;
+  }
+
+  /// Answer one stream on a task of its own, under way from this call on.
+  pub(crate) fn receive<S>(self: &Arc<Self>, stream: S)
+  where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+  {
+    let busy = self.busy();
+    let control = Arc::clone(self);
+    tokio::spawn(async move {
+      control.answer(stream).await;
+      drop(busy);
+    });
+  }
+
+  fn busy(&self) -> Busy {
+    self.duty.send_modify(|duty| duty.under_way += 1);
+    Busy(self.duty.clone())
+  }
+
+  /// Resolves once a resident engine takes nothing more to do.
+  pub async fn leaving(&self) {
+    // The sender is this control's own, so the wait never fails.
+    let _ = self.duty.subscribe().wait_for(|duty| duty.leaving).await;
+  }
+
+  /// Resolves once a resident engine is leaving and everything under way is done.
+  pub async fn left(&self) {
+    let _ = self.duty.subscribe().wait_for(|duty| duty.leaving && duty.under_way == 0).await;
+  }
+
+  fn yield_asked(&self) -> Answer {
+    if self.version.is_none() {
+      return refused(Refusal::plain("This app does not yield."), 0);
+    }
+    self.duty.send_modify(|duty| duty.leaving = true);
+    Answer {
+      ok: true,
+      ..Answer::default()
+    }
+  }
+
+  // Whether this engine leaves the request to another: it is leaving, or starts to for a caller that wants
+  // another version while nobody is attached.
+  fn outdated(&self, wanted: Option<&str>) -> bool {
+    let Some(version) = &self.version else {
+      return false;
+    };
+    let mut leaving = false;
+    self.duty.send_if_modified(|duty| {
+      let starts = !duty.leaving && wanted.is_some_and(|wanted| wanted != version) && !self.attached();
+      duty.leaving |= starts;
+      leaving = duty.leaving;
+      starts
+    });
+    leaving
   }
 
   /// Whether any controller is attached.
@@ -152,6 +284,7 @@ impl<P: Platform> Control<P> {
     let Some(held) = self.checks.get(id) else {
       return;
     };
+    let _busy = self.busy();
     let key = held.finder.key.clone();
     let lane = self.registry.lane(&key);
     let pressed = async {
@@ -322,8 +455,10 @@ impl<P: Platform> Control<P> {
       return;
     }
     let answer = match Request::read(&line) {
+      _ if yields(&line) => Some(self.yield_asked()),
+      Ok(request) if self.outdated(request.engine.as_deref()) => Some(refused(outdated(), 0)),
       Ok(request) => {
-        let answer = self.carry_out(&request, gone(reader)).await;
+        let answer = self.carry_out(&request, gone(&mut reader)).await;
         self.tidy(&request.controller.key);
         answer
       }
@@ -331,6 +466,8 @@ impl<P: Platform> Control<P> {
     };
     if let Some(answer) = answer {
       send(writer, &answer).await;
+      // A pipe's write is not flushed: the program must not end before the caller has read it.
+      let _ = timeout(CLOSE_MOST, gone(&mut reader)).await;
     }
   }
 
@@ -655,6 +792,13 @@ fn cut() -> Refusal {
 
 fn locked_out() -> Refusal {
   Refusal::coded(Code::Locked, "The PC is locked.")
+}
+
+fn outdated() -> Refusal {
+  Refusal::coded(
+    Code::EngineOutdated,
+    "The engine here is another version and is leaving; nothing was done.",
+  )
 }
 
 fn refused(refusal: Refusal, did: usize) -> Answer {

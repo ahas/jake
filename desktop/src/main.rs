@@ -43,8 +43,6 @@ mod remote;
 #[cfg(not(feature = "all-in-one"))]
 mod server;
 #[cfg(not(feature = "all-in-one"))]
-mod session;
-#[cfg(not(feature = "all-in-one"))]
 mod status;
 #[cfg(not(feature = "all-in-one"))]
 mod supervisor;

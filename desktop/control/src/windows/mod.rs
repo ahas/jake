@@ -5,10 +5,13 @@ mod borrow;
 mod browser;
 mod capture;
 mod engine;
+mod folder;
 mod input;
 mod overlay;
 mod panel;
+pub mod pipe;
 mod screen;
+pub(crate) mod session;
 mod text;
 #[allow(clippy::module_inception)]
 mod windows;
@@ -23,6 +26,7 @@ use tokio::time::{Instant, sleep, timeout};
 use url::Url;
 
 pub use engine::engine_process;
+pub use folder::shared_folder;
 
 use crate::changes::{Feed, Watch};
 use crate::check;

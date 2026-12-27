@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::check::Found;
 use crate::panel::{Order, Standing};
@@ -185,6 +185,24 @@ pub trait Person {
 pub trait Platform: Desktop + Screen + Hands + Cursors + Person + Send + Sync + 'static {}
 
 impl<P: Desktop + Screen + Hands + Cursors + Person + Send + Sync + 'static> Platform for P {}
+
+/// What is heard of the person's session lock, for the program's log.
+#[derive(Debug)]
+pub enum LockNews {
+  Locked,
+  Unlocked,
+  /// The lock cannot be read, and why.
+  Unread(String),
+}
+
+/// Report the session's lock into `locked` for as long as the program runs; where the system tells it
+/// nothing, the session never reads as locked.
+pub fn report_lock(locked: watch::Sender<bool>, tell: impl Fn(LockNews) + Send + Sync + 'static) {
+  #[cfg(windows)]
+  crate::windows::session::report(locked, tell);
+  #[cfg(not(windows))]
+  let _ = (locked, tell);
+}
 
 /// The platform of the system this build runs on.
 #[cfg(windows)]

@@ -10,7 +10,7 @@ use jake_agent::Log;
 use jake_control::Control;
 use jake_control::cuts::Cuts;
 use jake_control::panel::Order;
-use jake_control::platform::{Native, native};
+use jake_control::platform::{LockNews, Native, native, report_lock};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tauri::menu::{CheckMenuItem, IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -34,8 +34,7 @@ use crate::status::{AgentState, Status, View};
 use crate::updates::{Moment, UpdateView, Updates};
 use crate::vault::Vault;
 use crate::{
-  awake, bridge, controller, download, link, navigation, pause, server, session, sign_in, updates, vault,
-  windows,
+  awake, bridge, controller, download, link, navigation, pause, server, sign_in, updates, vault, windows,
 };
 
 const TRAY: &str = "tray";
@@ -904,14 +903,24 @@ fn setup(app: &mut App, updates: Option<Result<Feeds, String>>) -> Result<(), Bo
   let carrying = watch::Sender::new(0);
   let hub_notices = updates::HubNotices::default();
   let locked = watch::Sender::new(false);
-  session::report(locked.clone(), log.clone());
-  let (cuts, unread) = Cuts::load(config_dir.join("control-cuts.json"));
+  let lock_log = log.clone();
+  report_lock(locked.clone(), move |news| match news {
+    LockNews::Locked => lock_log.info("session-locked", json!({})),
+    LockNews::Unlocked => lock_log.info("session-unlocked", json!({})),
+    LockNews::Unread(reason) => lock_log.warn("session-lock-unread", json!({ "reason": reason })),
+  });
+  let (cuts, unread) = Cuts::load_app(config_dir.join("control-cuts.json"));
   if let Some(reason) = unread {
     log.warn("control-cuts-unread", json!({ "reason": reason }));
   }
   let control = Control::new(native(), cuts, locked.subscribe());
   let (controls, streams) = mpsc::unbounded_channel();
-  tauri::async_runtime::spawn(control.clone().serve(streams));
+  let control_log = log.clone();
+  tauri::async_runtime::spawn(
+    control
+      .clone()
+      .serve_app(streams, move |event, reason| control_log.warn(event, json!({ "reason": reason }))),
+  );
   let paused = watch::Sender::new(false);
   let pausing = paused.subscribe();
   tauri::async_runtime::spawn(follow(locked.subscribe(), switches.subscribe(), pause::paused, paused));

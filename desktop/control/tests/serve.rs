@@ -13,14 +13,15 @@ use jake_control::panel::{Order, Standing};
 use jake_control::platform::{
   Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
 };
-use jake_control::wire::{Controller, Element, Input, Target, Window};
+use jake_control::wire::{Controller, Element, Input, Target, Window, YIELD};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 use tokio::sync::{Notify, mpsc, watch};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 /// Window `game` reports no controls and `dead` does not read; no window's picture shows typed `unseen`.
-/// Typed text `hang` never ends, `real` asks for the real keyboard and `real-hang` never gives it back.
+/// Typed text `hang` never ends, `held` ends once released, `real` asks for the real keyboard and `real-hang` never gives it back.
 #[derive(Clone, Default)]
 struct Pc {
   did: Arc<Mutex<Vec<String>>>,
@@ -34,6 +35,8 @@ struct Pc {
   hung: Arc<AtomicBool>,
   /// Whether a click shows nothing, as one a browser dropped.
   dropped: Arc<AtomicBool>,
+  /// Lets typed `held` end.
+  release: Arc<Notify>,
   /// When the person's hand last moved; long ago where it never did.
   moved: Arc<Mutex<Option<Instant>>>,
   orders: Arc<Mutex<Option<mpsc::UnboundedReceiver<Order>>>>,
@@ -159,6 +162,9 @@ impl Hands for Pc {
     }
     self.unseen.store(text == "unseen", Ordering::Relaxed);
     self.note(format!("{key} types {text}"));
+    if text == "held" {
+      self.release.notified().await;
+    }
     if text == "hang" {
       std::future::pending::<()>().await;
     }
@@ -526,4 +532,82 @@ async fn an_answer_says_whether_open_started_a_window_or_went_on_in_one() {
   let open = json!([{ "kind": "open", "program": "editor" }]);
   assert_eq!(app.ask("a", open.clone()).await["opened"], "new");
   assert_eq!(app.ask("a", open).await["opened"], "reused");
+}
+
+fn engine(test: &str) -> (Pc, Arc<Control<Pc>>, mpsc::UnboundedSender<DuplexStream>, JoinHandle<()>) {
+  let pc = Pc::default();
+  let (_lock, locked) = watch::channel(false);
+  let control = Control::resident(pc.clone(), Cuts::load(kept(test)).0, locked, "new");
+  let (streams, handed) = mpsc::unbounded_channel();
+  let serving = tokio::spawn(Arc::clone(&control).serve(handed));
+  (pc, control, streams, serving)
+}
+
+async fn line(streams: &mpsc::UnboundedSender<DuplexStream>, line: &str) -> BufReader<DuplexStream> {
+  let (mut near, far) = tokio::io::duplex(64 * 1024);
+  streams.send(far).unwrap();
+  near.write_all(line.as_bytes()).await.unwrap();
+  BufReader::new(near)
+}
+
+fn wanting(version: &str, key: &str, actions: Value) -> String {
+  let mut request = request(key, actions);
+  request["engine"] = json!(version);
+  format!("{request}\n")
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_still_engine_of_another_version_does_nothing_and_leaves() {
+  let (pc, _control, streams, serving) = engine("outdated");
+  let refused = answer(line(&streams, &wanting("newer", "a", typing("one", &["x"]))).await).await;
+  assert_eq!((refused["code"].clone(), refused["did"].clone()), (json!("engine-outdated"), json!(0)));
+  serving.await.unwrap();
+  assert!(pc.did().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_engine_somebody_is_attached_to_stays_and_works_for_another_version() {
+  let (pc, _control, streams, serving) = engine("attached");
+  let own = wanting("new", "a", typing("one", &["first"]));
+  assert_eq!(answer(line(&streams, &own).await).await["ok"], true);
+  let other = wanting("newer", "b", typing("two", &["second"]));
+  assert_eq!(answer(line(&streams, &other).await).await["ok"], true);
+  assert!(!serving.is_finished());
+  assert_eq!(pc.did(), ["a types first", "b types second"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_yielding_engine_ends_the_call_under_way_first_and_takes_no_other() {
+  let (pc, _control, streams, serving) = engine("yield");
+  let held = line(&streams, &wanting("new", "a", typing("one", &["held"]))).await;
+  pc.until("a types held").await;
+  assert_eq!(answer(line(&streams, YIELD).await).await["ok"], true);
+  let late = line(&streams, &wanting("new", "b", typing("two", &["late"]))).await;
+  assert_eq!(answer(late).await["code"], "engine-outdated");
+  assert!(!serving.is_finished());
+
+  pc.release.notify_one();
+  assert_eq!(answer(held).await["ok"], true);
+  serving.await.unwrap();
+  assert_eq!(pc.did(), ["a types held"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_app_refuses_to_yield_and_looks_at_no_version() {
+  let app = app_on(kept("no-yield"));
+  assert_eq!(answer(line(&app.streams, YIELD).await).await["ok"], false);
+  let other = wanting("newer", "a", typing("one", &["x"]));
+  assert_eq!(answer(line(&app.streams, &other).await).await["ok"], true);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cut_kept_at_the_old_place_holds_once_moved() {
+  let old = kept("moved-from");
+  let new = kept("moved-to");
+  Cuts::load(old.clone()).0.cut("a", "A").unwrap();
+
+  let (cuts, unread) = Cuts::load_moved(new.clone(), &old);
+  assert!(unread.is_none() && cuts.is_cut("a") && !cuts.is_cut("b"), "{unread:?}");
+  assert!(!old.exists());
+  assert!(Cuts::load(new).0.is_cut("a"));
 }

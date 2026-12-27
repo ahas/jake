@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,41 @@ impl Kept {
   }
 }
 
+/// The file's name in the folder the app and the engine share.
+pub const FILE: &str = "cuts.json";
+
+fn everybody() -> Kept {
+  Kept {
+    all: true,
+    ..Kept::default()
+  }
+}
+
+// None where no file stands.
+fn read(path: &Path) -> Result<Option<Kept>, String> {
+  match std::fs::read(path) {
+    Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|error| error.to_string()),
+    Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+    Err(error) => Err(error.to_string()),
+  }
+}
+
+// Copied and then removed: the two folders may stand on different volumes.
+fn move_over(old: &Path, new: &Path) -> std::io::Result<()> {
+  if new.try_exists()? || !old.try_exists()? {
+    return Ok(());
+  }
+  if let Some(dir) = new.parent() {
+    std::fs::create_dir_all(dir)?;
+  }
+  let part = new.with_extension("json.part");
+  std::fs::copy(old, &part)?;
+  std::fs::rename(&part, new)?;
+  // One that stays is never read again while the new file stands.
+  let _ = std::fs::remove_file(old);
+  Ok(())
+}
+
 pub struct Cuts {
   path: PathBuf,
   kept: watch::Sender<Kept>,
@@ -32,27 +67,56 @@ impl Cuts {
   /// The cuts kept at `path`. A file that is there and cannot be read cuts everybody, and the reason is
   /// answered beside.
   pub fn load(path: PathBuf) -> (Self, Option<String>) {
-    let read = match std::fs::read(&path) {
-      Ok(bytes) => serde_json::from_slice::<Kept>(&bytes).map_err(|error| error.to_string()),
-      Err(error) if error.kind() == ErrorKind::NotFound => Ok(Kept::default()),
-      Err(error) => Err(error.to_string()),
+    match read(&path) {
+      Ok(kept) => (Self::holding(path, kept.unwrap_or_default()), None),
+      Err(reason) => (Self::holding(path, everybody()), Some(reason)),
+    }
+  }
+
+  /// The cuts kept at `path`, a file an earlier build kept at `old` moved there first where none stands at
+  /// `path`. One that cannot be moved cuts everybody.
+  pub fn load_moved(path: PathBuf, old: &Path) -> (Self, Option<String>) {
+    match move_over(old, &path) {
+      Ok(()) => Self::load(path),
+      Err(error) => (Self::holding(path, everybody()), Some(error.to_string())),
+    }
+  }
+
+  /// The app's cuts: on Windows in the folder it shares with the engine, taking over the file at `old`, and
+  /// elsewhere at `old`.
+  pub fn load_app(old: PathBuf) -> (Self, Option<String>) {
+    #[cfg(windows)]
+    return match crate::windows::shared_folder() {
+      Ok(folder) => Self::load_moved(folder.join(FILE), &old),
+      Err(error) => (Self::holding(old, everybody()), Some(error.to_string())),
     };
-    let (kept, unread) = match read {
-      Ok(kept) => (kept, None),
-      Err(reason) => {
-        let all = Kept {
-          all: true,
-          ..Kept::default()
-        };
-        (all, Some(reason))
-      }
-    };
-    let cuts = Self {
+    #[cfg(not(windows))]
+    Self::load(old)
+  }
+
+  fn holding(path: PathBuf, kept: Kept) -> Self {
+    Self {
       path,
       kept: watch::Sender::new(kept),
       writing: Mutex::new(()),
-    };
-    (cuts, unread)
+    }
+  }
+
+  /// Read the file again, once another program that wrote it has left. One that does not read cuts everybody,
+  /// and the reason is answered.
+  pub fn reload(&self) -> Option<String> {
+    let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
+    match read(&self.path) {
+      Ok(Some(kept)) => {
+        self.kept.send_replace(kept);
+        None
+      }
+      Ok(None) => None,
+      Err(reason) => {
+        self.kept.send_replace(everybody());
+        Some(reason)
+      }
+    }
   }
 
   pub fn is_cut(&self, key: &str) -> bool {

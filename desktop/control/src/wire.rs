@@ -17,6 +17,22 @@ pub struct Request {
   pub wait_ms: u64,
   #[serde(default)]
   pub whole_if_no_controls: bool,
+  /// The engine version the caller wants; the app, which has none, does not look.
+  #[serde(default)]
+  pub engine: Option<String>,
+}
+
+/// The line that asks a resident engine to leave the pipe to another program.
+pub const YIELD: &str = "{\"version\":1,\"yield\":true}\n";
+
+/// Whether the line is `YIELD`.
+pub fn yields(line: &[u8]) -> bool {
+  #[derive(Deserialize)]
+  struct Yield {
+    version: u32,
+    r#yield: bool,
+  }
+  serde_json::from_slice::<Yield>(line).is_ok_and(|asked| asked.version == VERSION && asked.r#yield)
 }
 
 impl Request {
@@ -192,6 +208,7 @@ pub enum Code {
   NoticeNotShown,
   UnsupportedPlatform,
   HumanCheck,
+  EngineOutdated,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
