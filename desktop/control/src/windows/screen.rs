@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
   WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
-use super::{borrow, overlay, panel};
+use super::{borrow, overlay, panel, tray};
 use crate::panel::{Order, Standing};
 
 const WM_MOUSELEAVE: u32 = 0x02a3;
@@ -85,6 +85,7 @@ pub struct Screen {
   link: OnceLock<Option<Link>>,
   ordered: mpsc::UnboundedSender<Order>,
   orders: Mutex<Option<mpsc::UnboundedReceiver<Order>>>,
+  tray: bool,
 }
 
 impl Default for Screen {
@@ -94,13 +95,19 @@ impl Default for Screen {
       link: OnceLock::new(),
       ordered,
       orders: Mutex::new(Some(orders)),
+      tray: false,
     }
   }
 }
 
 impl Screen {
+  /// Carry the notification icon; asked before anything is drawn.
+  pub fn carry_tray(&mut self) {
+    self.tray = true;
+  }
+
   pub fn send(&self, command: Command) {
-    let link = self.link.get_or_init(|| start(self.ordered.clone()));
+    let link = self.link.get_or_init(|| start(self.ordered.clone(), self.tray));
     if let Some(link) = link {
       link.send(command);
     }
@@ -116,10 +123,10 @@ impl Screen {
   }
 }
 
-fn start(ordered: mpsc::UnboundedSender<Order>) -> Option<Link> {
+fn start(ordered: mpsc::UnboundedSender<Order>, tray: bool) -> Option<Link> {
   let (commands, taken) = channel::channel();
   let (ready, thread) = channel::channel();
-  std::thread::spawn(move || run(&taken, &ready, ordered));
+  std::thread::spawn(move || run(&taken, &ready, ordered, tray));
   let link = Link {
     commands,
     thread: thread.recv().ok()?,
@@ -133,6 +140,7 @@ fn run(
   commands: &channel::Receiver<Command>,
   ready: &channel::Sender<u32>,
   ordered: mpsc::UnboundedSender<Order>,
+  tray: bool,
 ) {
   let mut message: MSG = unsafe { std::mem::zeroed() };
   unsafe {
@@ -144,7 +152,8 @@ fn run(
     return;
   }
   let mut cursors = overlay::Cursors::default();
-  let mut panel = panel::Panel::new(ordered);
+  let mut panel = panel::Panel::new(ordered.clone());
+  let mut tray = tray.then(tray::Tray::new).flatten();
   let mut timer = 0;
   while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
     if message.hwnd.is_null() && message.message == WM_APP {
@@ -165,7 +174,12 @@ fn run(
             panel.clear_of(at);
             cursors.glide(&key, at, press, done);
           }
-          Command::Panel(standing) => panel.show(standing, |key| cursors.mark(key)),
+          Command::Panel(standing) => {
+            if let Some(tray) = &mut tray {
+              tray.show(standing.visible);
+            }
+            panel.show(standing, |key| cursors.mark(key));
+          }
           Command::Borrowing { label, shown } => {
             let _ = shown.send(panel.borrowing(&label));
           }
@@ -175,6 +189,10 @@ fn run(
       }
       if let Some((window, at)) = HOVER.take() {
         panel.hover(window, at);
+      }
+      if let Some(order) = tray.as_mut().and_then(tray::Tray::answer) {
+        // The engine has gone where nobody takes it.
+        let _ = ordered.send(order);
       }
     } else if message.hwnd.is_null() && message.message == WM_TIMER {
       cursors.step();
@@ -290,6 +308,7 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
       unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0) };
       0
     }
+    _ if tray::heard(message, lparam) => 0,
     _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
   }
 }
@@ -312,7 +331,7 @@ pub fn colour(rgb: u32) -> u32 {
   u32::from_le_bytes([red, green, blue, 0])
 }
 
-fn wide(words: &str) -> Vec<u16> {
+pub fn wide(words: &str) -> Vec<u16> {
   words.encode_utf16().chain([0]).collect()
 }
 

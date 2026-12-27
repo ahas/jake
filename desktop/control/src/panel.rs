@@ -79,7 +79,11 @@ const LINE: i32 = 20;
 
 /// The words of a check for a person, and of what the person's own remote debugging switch opens.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Words {
+  tray: String,
+  cut_all: String,
+  allow_all: String,
   check: String,
   approve: String,
   handed: String,
@@ -89,6 +93,12 @@ struct Words {
 static WORDS: LazyLock<Words> = LazyLock::new(|| {
   serde_json::from_str(include_str!("../words/panel.json")).expect("words/panel.json reads")
 });
+
+/// The notification icon's name, and its menu: the same two orders as the app's tray, under the same words.
+pub fn tray() -> (&'static str, [(&'static str, Order); 2]) {
+  let items = [(WORDS.cut_all.as_str(), Order::CutAll), (WORDS.allow_all.as_str(), Order::AllowAll)];
+  (WORDS.tray.as_str(), items)
+}
 
 /// The colour of the `at`th controller, each read under white words; written red, green, blue.
 pub fn colour(at: usize) -> u32 {

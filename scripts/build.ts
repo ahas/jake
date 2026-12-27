@@ -96,7 +96,7 @@ const ENGINE_NOTICES = "desktop/THIRD_PARTY_NOTICES.md";
 
 /** The last commit that changed what the engine is built from, so a PC is laid again only when that changes. */
 function engineVersion(): string {
-  const hash = git(["log", "-1", "--abbrev=12", "--format=%h", "--", "desktop/control", "desktop/Cargo.toml", "desktop/Cargo.lock"]);
+  const hash = git(["log", "-1", "--abbrev=12", "--format=%h", "--", "desktop/control", "desktop/icons/32x32.png", "desktop/Cargo.toml", "desktop/Cargo.lock"]);
   if (!hash) {
     throw new Error("the engine's version is read from git, which names no commit of its sources");
   }

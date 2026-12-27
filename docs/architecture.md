@@ -617,6 +617,9 @@ after a fault, and returns at sign-in only where the person turned that on (docs
 - A program that runs the agent as a library may answer a port itself: a stream to it is a pipe inside that
   process, handed to the program, and no TCP port is opened, so nothing else on the machine can reach what
   answers there. The agent advertises such a port beside the configured ones.
+- An installed agent on Windows, or on a Linux under WSL that reaches its Windows, answers port 7575 itself:
+  each stream is carried by a `bmo-control-relay.exe` of its own, of the version the PC's `current.txt` names,
+  and is answered `engine-absent` where the PC holds none (docs/desktop.md, 「A PC without the app」).
 - Otherwise a stream on the agent's machine is a plain local TCP connection, so the program at the port sees a
   client from `localhost`. sshd authenticates that client as it would any other; Jake adds no
   credential of its own beyond the hub's, and grants nothing the SSH login does not.
@@ -696,8 +699,13 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   `docs/conventions.md`, 「Versions」), or the package's placeholder version outside a deployment, followed by
   the commit's short hash, so two builds of one day's nightly stay apart.
   The build's output is a small layout: the Windows executable, the Linux binary, the example
-  config, the install scripts for both platforms, and the install guide. Nothing else is bundled, because the agent needs nothing beyond the shells
-  already on the machine.
+  config, the install scripts for both platforms, and the install guide. Nothing else is bundled into the agent,
+  which needs nothing beyond the shells already on the machine.
+- The layout's `control/` folder holds the control engine for PCs without the desktop app: the Windows
+  `bmo-control.exe` and `bmo-control-relay.exe`, cross-compiled from the desktop workspace, their notices, and
+  a `version.txt` naming the last commit that changed what they are built from. It is not published for
+  download: the hub hands it to the control token alone, as `GET /control-engine` (the version, and each file's
+  name, size and SHA-256) and `GET /control-engine/<name>`, both 404 without a build.
 - The build layout is served at the deployment's own download address, `JAKE_AGENT_DOWNLOAD_URL` of the hub's
   settings, so a machine installs with a single command that needs nothing downloaded by hand first. On
   Linux/WSL it is `curl -fsSL <download address>/install.sh | bash`; on Windows it is `powershell -c "irm

@@ -37,7 +37,8 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
 
 - **`desktop` is a Cargo workspace of its own inside this repository,** reading the agent crate by its
   path, so the app and the installed agent run the same code with no dependency across repositories.
-- **Seeing and working the PC is a crate of that workspace,** `desktop/control` (「Operating the PC」).
+- **Seeing and working the PC is a crate of that workspace,** `desktop/control` (「Operating the PC」). It also
+  builds the engine and the relay a PC without the app runs.
 - **It stands outside the root workspace for two present reasons.** The root workspace is what the
   hub's deployment builds and lints in full, every package of it, and that build must need no webview
   system libraries and pay no webview build time. And the root's release build aborts on a panic,
@@ -510,7 +511,34 @@ implements and the rules every system shares; Windows is the one implemented, an
   It is pressed only by the person's own mouse, never by input a program made, nor by a touch or a pen, which
   is not told apart from made input; the tray serves those.
 - **The tray holds 조작 모두 끊기 and 다시 허락** too, the latter lifting every cut; a full-screen program does not
-  hide them. A cut is kept in the app's configuration folder and outlives a restart.
+  hide them. A cut is kept in `%LOCALAPPDATA%\bmo\control\cuts.json`, which the app and the engine share, and
+  outlives a restart; the app moves a `control-cuts.json` of its configuration folder there once.
+
+### A PC without the app
+
+`bmo/pc` also works a Windows PC with no desktop app on it and nobody signed in to one. What answers is
+`bmo-control.exe`, a program with no window that runs the same rules as the app, and `bmo-control-relay.exe`,
+which carries one request to it.
+
+- **The tool lays both** under `%LOCALAPPDATA%\bmo\control\<version>\`, `current.txt` naming the version in
+  use, over the SSH login or the Jake connection (bmo-node's `docs/tools.md`, 「The PC tool」). Nothing is
+  installed or switched on by hand.
+- **The relay is reached** through an installed agent's port 7575 (docs/architecture.md, 「Carrying a byte
+  stream」) or started by the SSH login, listening on a loopback port for the one caller that names its token.
+- **One pipe a user.** The app or the engine holds the PC's named pipe, open to that user's processes on this
+  PC alone, so cursors, turns and borrowing are never split. The app takes it from an engine at its start: the
+  engine finishes the calls under way and leaves.
+- **The relay starts the engine** where nobody holds the pipe and the relay's own account is at the screen,
+  unlocked. A task of the person's that runs once has the desktop shell open it, so that what it opens runs as
+  what the person opens does.
+- **The reasons it does not** are answered: `signed-out` where nobody is signed in, `other-person` where
+  somebody else is at the screen, `locked`, and `engine-not-started` with why. `engine-absent` and
+  `engine-outdated` mean nothing was done and the tool lays its version before asking again.
+- **A newer version replaces it** once nobody is attached; while somebody is, the engine that runs serves.
+- **It ends** after 30 minutes with nobody attached and no panel on screen.
+- **Its tray icon stands while the panel does,** with 조작 모두 끊기 and 다시 허락 as in the app's tray. It is the
+  way to stop the engine by touch or pen. The app's engine adds none of its own.
+
 
 ## While the PC is locked
 

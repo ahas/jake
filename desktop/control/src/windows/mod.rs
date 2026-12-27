@@ -17,6 +17,7 @@ pub(crate) mod session;
 mod sessions;
 mod shell;
 mod text;
+mod tray;
 #[allow(clippy::module_inception)]
 mod windows;
 
@@ -81,6 +82,12 @@ fn locked<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Windows {
+  /// A PC with no desktop app: its screen carries the notification icon the app's tray would.
+  pub fn with_tray(mut self) -> Self {
+    self.screen.carry_tray();
+    self
+  }
+
   fn note(&self, controller: &str, note: &str) {
     let mut notes = locked(&self.notes);
     let notes = notes.entry(controller.to_owned()).or_default();

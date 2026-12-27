@@ -65,7 +65,7 @@ fn serve(folder: &Path) -> std::io::Result<()> {
         record(&log, &format!("the session's lock cannot be read: {reason}"));
       }
     });
-    let control = Control::resident(native(), cuts, locked.subscribe(), version);
+    let control = Control::resident(native().with_tray(), cuts, locked.subscribe(), version);
     // Nothing is handed over this way; the sender is held so that serving lasts.
     let (_streams, handed) = mpsc::unbounded_channel::<DuplexStream>();
     let idle = control.clone();
