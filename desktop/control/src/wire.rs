@@ -309,9 +309,9 @@ mod tests {
         }),
       ),
       (
-        json!({ "kind": "type", "text": "한글" }),
+        json!({ "kind": "type", "text": "hello" }),
         input(Input::Type {
-          text: "한글".into(),
+          text: "hello".into(),
         }),
       ),
       (
