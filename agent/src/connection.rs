@@ -1,6 +1,6 @@
 // The agent's tunnel: dialing the hub, serving one connection's frames, and redialing without end.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use futures_util::stream::{SplitSink, SplitStream};
@@ -10,6 +10,7 @@ use jake_protocol::{
   SUPERSEDED_REASON, decode_frame, machine_holder,
 };
 use serde_json::{Number, json};
+use tokio::io::DuplexStream;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -25,7 +26,7 @@ use crate::config::AgentConfig;
 use crate::exec::{self, ExecRequest, Limits, RunHandle};
 use crate::log::Log;
 use crate::platform::Platform;
-use crate::stream::{Accepted, Streams};
+use crate::stream::{Accepted, Served, Streams};
 use crate::transfer::Transfers;
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -60,6 +61,7 @@ pub struct Agent {
   // Whether the hello offers to take the hub's release notices.
   takes_releases: bool,
   released: watch::Sender<Option<String>>,
+  served: Served,
 }
 
 /// Where the agent's link to the hub stands, as a caller watching it reads it.
@@ -130,6 +132,7 @@ impl Agent {
       carrying: watch::Sender::new(0),
       takes_releases: false,
       released: watch::Sender::new(None),
+      served: Served::new(),
     }
   }
 
@@ -165,6 +168,13 @@ impl Agent {
     Self { machine, ..self }
   }
 
+  /// The same agent, answering streams to `port` itself: each is handed to `connections` as a pipe inside this
+  /// process, and no TCP port is opened for it.
+  pub fn serves(mut self, port: u16, connections: mpsc::UnboundedSender<DuplexStream>) -> Self {
+    self.served.insert(port, connections);
+    self
+  }
+
   /// A watch on the agent's link, current from the moment it is taken.
   pub fn link(&self) -> watch::Receiver<Link> {
     self.link.subscribe()
@@ -190,7 +200,8 @@ impl Agent {
       .copied()
       .chain(windows)
       .map(|shell| format!("exec:{shell}"));
-    let ports = self.config.stream_ports.iter().map(|port| format!("stream:{port}"));
+    let streamed: BTreeSet<&u16> = self.config.stream_ports.iter().chain(self.served.keys()).collect();
+    let ports = streamed.into_iter().map(|port| format!("stream:{port}"));
     let listens = self.config.listen_ports.iter().map(|port| format!("listen:{port}"));
     let release = self.takes_releases.then(|| RELEASE_CAPABILITY.to_owned());
     shells
@@ -460,6 +471,7 @@ impl<'a> Session<'a> {
       streams: Streams::new(
         out.clone(),
         agent.config.stream_ports.clone(),
+        agent.served.clone(),
         agent.config.listen_ports.clone(),
         accepts,
         agent.config.max_payload_bytes,

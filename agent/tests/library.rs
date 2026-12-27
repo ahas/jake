@@ -4,9 +4,13 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use jake_agent::{Agent, AgentConfig, Ended, Link, Log, WhenSuperseded};
-use jake_protocol::{Frame, NAME_HELD_REASON, SUPERSEDED_REASON, decode_frame, machine_held_reason};
+use jake_protocol::{
+  EncodedBytes, Frame, NAME_HELD_REASON, STREAM_CHUNK_BYTES, SUPERSEDED_REASON, decode_bytes, decode_frame,
+  machine_held_reason,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -297,5 +301,101 @@ async fn a_hub_that_refuses_the_credential_reads_as_refused() {
   };
   socket.send(Message::Text(reject.encode().into())).await.unwrap();
   link_becomes(&mut link, Link::Refused("unknown agent".into())).await;
+  running.abort();
+}
+
+async fn send(socket: &mut WebSocketStream<TcpStream>, frame: Frame) {
+  socket.send(Message::Text(frame.encode().into())).await.unwrap();
+}
+
+async fn next_frame(socket: &mut WebSocketStream<TcpStream>) -> Frame {
+  loop {
+    let message = timeout(BOUND, socket.next()).await.expect("the agent answers").unwrap().unwrap();
+    if let Message::Text(text) = message {
+      match decode_frame(text.as_str(), 1 << 20).unwrap() {
+        Frame::Ping { .. } => {}
+        frame => return frame,
+      }
+    }
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_port_reaches_the_program_and_any_other_is_refused() {
+  let hub = StandInHub::start().await;
+  let (connections, mut handed) = mpsc::unbounded_channel::<DuplexStream>();
+  let mut served = agent(&hub, "served").serves(7575, connections);
+  served.config.stream_ports = Vec::new();
+  let running = tokio::spawn(async move { jake_agent::run(&served, std::future::pending()).await });
+  let (mut socket, _) = hub.accept().await;
+  let said = hello(&mut socket).await;
+  assert!(
+    matches!(&said, Frame::Hello { capabilities, .. } if capabilities.iter().any(|one| one == "stream:7575")),
+    "{said:?}"
+  );
+  welcome(&mut socket).await;
+
+  send(
+    &mut socket,
+    Frame::StreamOpen {
+      id: "other".into(),
+      port: 7576,
+    },
+  )
+  .await;
+  let refused = next_frame(&mut socket).await;
+  assert!(
+    matches!(&refused, Frame::Error { code, .. } if code == "port-not-allowed"),
+    "{refused:?}"
+  );
+
+  send(
+    &mut socket,
+    Frame::StreamOpen {
+      id: "s".into(),
+      port: 7575,
+    },
+  )
+  .await;
+  assert!(matches!(next_frame(&mut socket).await, Frame::StreamOpened { id } if id == "s"));
+  let mut program = timeout(BOUND, handed.recv()).await.unwrap().unwrap();
+  send(
+    &mut socket,
+    Frame::StreamData {
+      id: "s".into(),
+      seq: 0,
+      chunk: EncodedBytes::of(b"ask\n"),
+    },
+  )
+  .await;
+  let mut asked = [0; 4];
+  timeout(BOUND, program.read_exact(&mut asked)).await.unwrap().unwrap();
+  assert_eq!(&asked, b"ask\n");
+
+  // Longer than the pipe holds, and the program's end dropped as soon as it is written.
+  let answer = vec![7; STREAM_CHUNK_BYTES * 3];
+  let written = answer.clone();
+  tokio::spawn(async move { program.write_all(&written).await.unwrap() });
+  let mut heard = Vec::new();
+  loop {
+    match next_frame(&mut socket).await {
+      Frame::StreamData { chunk, .. } => {
+        let data = decode_bytes(&chunk, 1 << 20).unwrap();
+        send(
+          &mut socket,
+          Frame::StreamAck {
+            id: "s".into(),
+            bytes: data.len() as u64,
+          },
+        )
+        .await;
+        heard.extend(data);
+      }
+      Frame::StreamClose { .. } => break,
+      Frame::StreamAck { .. } => {}
+      frame => panic!("{frame:?}"),
+    }
+  }
+  assert_eq!(heard, answer);
   running.abort();
 }

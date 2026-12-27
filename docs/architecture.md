@@ -614,7 +614,10 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   headed to it: the sender's window fills, it stops
   reading its own end, and the pressure travels back to whoever is writing, as it would over one TCP
   connection. A command or a transfer on the same connection is never held up behind a stream.
-- On the agent's machine a stream is a plain local TCP connection, so the program at the port sees a
+- A program that runs the agent as a library may answer a port itself: a stream to it is a pipe inside that
+  process, handed to the program, and no TCP port is opened, so nothing else on the machine can reach what
+  answers there. The agent advertises such a port beside the configured ones.
+- Otherwise a stream on the agent's machine is a plain local TCP connection, so the program at the port sees a
   client from `localhost`. sshd authenticates that client as it would any other; Jake adds no
   credential of its own beyond the hub's, and grants nothing the SSH login does not.
 - On main-host the caller is the hub executable run with the connect argument and the agent's name,

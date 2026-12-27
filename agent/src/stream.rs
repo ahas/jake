@@ -1,4 +1,4 @@
-// Byte streams to and from the machine's own ports, each one local TCP connection paced by its window.
+// Byte streams to and from the machine's own ports, each one connection paced by its window.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use jake_protocol::{EncodedBytes, Frame, ReceiveWindow, STREAM_CHUNK_BYTES, SendWindow, decode_bytes};
 use serde_json::json;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{
+  AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadHalf, WriteHalf,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -19,7 +20,10 @@ use crate::log::Log;
 /// How long the port may take to accept the connection before the open fails.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-// One stream as the connection holds it. Dropping it ends the stream: the task that owns the TCP
+/// The ports the program running the agent answers itself, each with where its connections are handed.
+pub type Served = HashMap<u16, mpsc::UnboundedSender<DuplexStream>>;
+
+// One stream as the connection holds it. Dropping it ends the stream: the task that owns the
 // connection is stopped, which closes the connection.
 struct Open {
   task: Option<JoinHandle<()>>,
@@ -92,6 +96,7 @@ impl Drop for Task {
 pub struct Streams {
   out: mpsc::Sender<Frame>,
   allowed: Vec<u16>,
+  served: Served,
   listen_ports: Vec<u16>,
   accepts: mpsc::UnboundedSender<Accepted>,
   max_payload_bytes: usize,
@@ -113,6 +118,7 @@ impl Streams {
   pub fn new(
     out: mpsc::Sender<Frame>,
     allowed: Vec<u16>,
+    served: Served,
     listen_ports: Vec<u16>,
     accepts: mpsc::UnboundedSender<Accepted>,
     max_payload_bytes: usize,
@@ -121,6 +127,7 @@ impl Streams {
     Self {
       out,
       allowed,
+      served,
       listen_ports,
       accepts,
       max_payload_bytes,
@@ -196,6 +203,7 @@ impl Streams {
       send: Arc::clone(&send),
       log: self.log.clone(),
     };
+    let _ = socket.set_nodelay(true);
     let task = tokio::spawn(carrier.carry(socket, inbound_rx));
     self.open.insert(id, Open::new(task, inbound, receive, send));
   }
@@ -209,14 +217,16 @@ impl Streams {
     let _ = self.out.send(frame).await;
   }
 
-  /// Open a connection to `port` on this machine, if the machine's config lets a stream reach it.
+  /// Open a connection to `port`: one the program serves itself, else one on this machine that the config lets a
+  /// stream reach.
   pub async fn open(&mut self, id: String, port: u16) {
     self.open.retain(|_, stream| !stream.is_finished());
     if self.open.contains_key(&id) {
       let message = "a stream with this id is already open".to_owned();
       return self.refuse(id, "duplicate", message).await;
     }
-    if !self.allowed.contains(&port) {
+    let served = self.served.get(&port).cloned();
+    if served.is_none() && !self.allowed.contains(&port) {
       let message = format!("port {port} is not among this machine's stream ports");
       return self.refuse(id, "port-not-allowed", message).await;
     }
@@ -230,7 +240,10 @@ impl Streams {
       send: Arc::clone(&send),
       log: self.log.clone(),
     };
-    let task = tokio::spawn(carrier.serve(port, inbound_rx));
+    let task = match served {
+      Some(served) => tokio::spawn(carrier.hand(port, served, inbound_rx)),
+      None => tokio::spawn(carrier.serve(port, inbound_rx)),
+    };
     self.open.insert(id, Open::new(task, inbound, receive, send));
   }
 
@@ -293,7 +306,7 @@ async fn dial(port: u16) -> std::io::Result<TcpStream> {
   }
 }
 
-// The task that owns one stream's TCP connection and carries its bytes both ways.
+// The task that owns one stream's connection and carries its bytes both ways.
 struct Carrier {
   id: String,
   out: mpsc::Sender<Frame>,
@@ -311,6 +324,30 @@ impl Carrier {
         return self.refuse(format!("localhost:{port} did not accept within {CONNECT_TIMEOUT:?}")).await;
       }
     };
+    let _ = socket.set_nodelay(true);
+    self.opened(port, socket, inbound).await;
+  }
+
+  // A served port's connection is a pipe inside this process, one end handed to the program.
+  async fn hand(
+    self,
+    port: u16,
+    served: mpsc::UnboundedSender<DuplexStream>,
+    inbound: mpsc::UnboundedReceiver<Vec<u8>>,
+  ) {
+    let (near, far) = tokio::io::duplex(STREAM_CHUNK_BYTES);
+    if served.send(far).is_err() {
+      return self.refuse(format!("the program serving port {port} is gone")).await;
+    }
+    self.opened(port, near, inbound).await;
+  }
+
+  async fn opened(
+    self,
+    port: u16,
+    connection: impl AsyncRead + AsyncWrite,
+    inbound: mpsc::UnboundedReceiver<Vec<u8>>,
+  ) {
     if self
       .out
       .send(Frame::StreamOpened {
@@ -322,13 +359,12 @@ impl Carrier {
       return;
     }
     self.log.info("stream-opened", json!({ "id": self.id, "port": port }));
-    self.carry(socket, inbound).await;
+    self.carry(connection, inbound).await;
   }
 
   // The connection's bytes carried both ways until either way ends, then the stream closed.
-  async fn carry(self, socket: TcpStream, inbound: mpsc::UnboundedReceiver<Vec<u8>>) {
-    let _ = socket.set_nodelay(true);
-    let (reader, writer) = socket.into_split();
+  async fn carry(self, connection: impl AsyncRead + AsyncWrite, inbound: mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (reader, writer) = tokio::io::split(connection);
     // Whichever way ends first ends the stream; the other is dropped with the connection.
     let reason = tokio::select! {
       reason = self.outward(reader) => reason,
@@ -352,7 +388,7 @@ impl Carrier {
   }
 
   // The port's bytes to the hub, as fast as the window lets them go.
-  async fn outward(&self, mut reader: OwnedReadHalf) -> String {
+  async fn outward(&self, mut reader: ReadHalf<impl AsyncRead>) -> String {
     let mut buffer = vec![0; STREAM_CHUNK_BYTES];
     let mut seq = 0;
     loop {
@@ -383,7 +419,7 @@ impl Carrier {
   // The hub's bytes to the port, each batch acknowledged once written.
   async fn inward(
     &self,
-    mut writer: OwnedWriteHalf,
+    mut writer: WriteHalf<impl AsyncWrite>,
     mut inbound: mpsc::UnboundedReceiver<Vec<u8>>,
   ) -> String {
     while let Some(data) = inbound.recv().await {

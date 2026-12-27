@@ -61,6 +61,9 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
   sends a leave, or, where the caller asked for it, when the hub hands the agent's name to another
   connection, refuses it because another instance holds the name, or refuses it because an agent of
   another name holds the machine. Its answer says which ended it, and names the holder of the machine.
+- **It hands the caller the streams to a port the caller serves,** each a pipe inside the process, the port
+  offered in the hello and no TCP port opened (docs/architecture.md, 「Carrying a byte stream」). The app serves
+  port 7575 this way, where the PC is seen and worked.
 - **It reports its link as it goes:** connecting, attached, refused by the hub, or unable to reach it,
   through a watch the caller reads.
 - **It reports how much work it carries for the hub:** the commands still running, the transfers under way and
