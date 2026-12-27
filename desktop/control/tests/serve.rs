@@ -473,6 +473,26 @@ async fn a_panel_yes_waits_for_the_hand_to_rest_and_borrows_where_the_click_was_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_yes_is_kept_while_nothing_was_pressed_and_spent_once_a_click_may_have_landed() {
+  let app = app_on(kept("spent"));
+  *app.pc.check.lock().unwrap() = Some("page".into());
+  let view = json!([{ "kind": "window", "id": "two" }]);
+  let id = app.ask("a", view).await["check"]["id"].as_str().unwrap().to_owned();
+  tokio::time::sleep(Duration::from_secs(5)).await;
+  let yes = json!([{ "kind": "approve", "check": id, "message": "7", "agoMs": 1000 }]);
+  // Another controller holds no yes of its own while the window is held.
+  assert_eq!(app.ask("b", yes.clone()).await["code"], "window-busy");
+  app.ask("a", json!([{ "kind": "done" }])).await;
+
+  app.pc.dropped.store(true, Ordering::Relaxed);
+  *app.pc.moved.lock().unwrap() = Some(Instant::now());
+  assert_eq!(app.ask("b", yes.clone()).await["code"], "person-active");
+  tokio::time::sleep(Duration::from_secs(5)).await;
+  assert_eq!(app.ask("b", yes).await["ok"], false);
+  assert_eq!(clicks(&app), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cut_takes_hold_while_a_checks_window_hangs() {
   let (orders, handed) = mpsc::unbounded_channel();
   let pc = Pc::default();

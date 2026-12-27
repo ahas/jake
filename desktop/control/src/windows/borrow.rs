@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::watch;
-use tokio::time::Instant;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use tokio::time::{Instant, sleep};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
   GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -18,9 +18,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  CallNextHookEx, GetForegroundWindow, GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-  LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_SWAPBUTTON, SetForegroundWindow, SetWindowsHookExW,
-  WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP,
+  CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT,
+  LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_SWAPBUTTON, SetCursorPos, SetForegroundWindow,
+  SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
+  WM_RBUTTONUP,
 };
 
 use crate::input::persons_own;
@@ -30,6 +31,10 @@ use crate::wire::{Button, Code, Input};
 // The extra word Windows puts on a mouse event it makes of a touch or a pen.
 const TOUCH_MASK: usize = 0xffff_ff00;
 const TOUCH_MARK: usize = 0xff51_5700;
+
+// The path of the real pointer while it is lent.
+const STEPS: i32 = 20;
+const STEP: Duration = Duration::from_millis(12);
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
 
@@ -188,6 +193,28 @@ fn main_key(name: &str) -> Option<u16> {
       Some(u16::from(one.as_bytes()[0].to_ascii_uppercase()))
     }
     _ => None,
+  }
+}
+
+/// Where the real pointer stands.
+pub fn pointer() -> Option<[i32; 2]> {
+  let mut at = POINT { x: 0, y: 0 };
+  (unsafe { GetCursorPos(&mut at) } != 0).then_some([at.x, at.y])
+}
+
+/// Take the real pointer to `to` along a path the person can follow, leaving it where something else moves it.
+pub async fn travel(to: [i32; 2]) {
+  let Some(from) = pointer().filter(|from| *from != to) else {
+    return;
+  };
+  let mut at = from;
+  for step in 1..=STEPS {
+    if pointer() != Some(at) {
+      return;
+    }
+    at = [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * step / STEPS);
+    unsafe { SetCursorPos(at[0], at[1]) };
+    sleep(STEP).await;
   }
 }
 

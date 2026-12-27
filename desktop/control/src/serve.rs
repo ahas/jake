@@ -222,8 +222,11 @@ impl<P: Platform> Control<P> {
       count: 1,
     };
     // A browser may drop a click from behind and say it was sent, which only the picture tells.
-    let pressed = self.input(controller, window, &click, Judged::At([x, y, width, height])).await;
-    if pressed.is_err() {
+    let sent = AtomicBool::new(false);
+    let judged = Judged::At([x, y, width, height]);
+    let pressed = self.input(controller, window, &click, judged, &sent).await;
+    // A click that may have reached the box spends the yes, whatever failed after it.
+    if pressed.is_err() && !sent.load(Ordering::Relaxed) {
       pressing.refused();
     }
     pressed
@@ -455,15 +458,18 @@ impl<P: Platform> Control<P> {
           return Err(Refusal::coded(Code::HumanCheck, message));
         }
         let window = self.checks.said(check, message, Duration::from_millis(*ago_ms))?;
-        self.take(controller, &window, wait).await?;
-        if self.registry.remembered(key).is_none_or(|last| last.window != window) {
-          let opened = Opened {
-            window: window.clone(),
-            tab: None,
-          };
-          self.registry.remember(key, opened);
+        let pressed = async {
+          self.take(controller, &window, wait).await?;
+          if self.registry.remembered(key).is_none_or(|last| last.window != window) {
+            let opened = Opened {
+              window: window.clone(),
+              tab: None,
+            };
+            self.registry.remember(key, opened);
+          }
+          self.press_check(controller, &window, check).await
         }
-        let pressed = self.press_check(controller, &window, check).await;
+        .await;
         // Where nothing was pressed, the yes still stands.
         if pressed.is_err() && self.checks.on(&window).is_some_and(|held| held.state == Stage::Waiting) {
           self.checks.unsaid(message);
@@ -522,7 +528,7 @@ impl<P: Platform> Control<P> {
           true => Judged::Whole,
           false => Judged::No,
         };
-        self.input(controller, &window, input, judged).await?;
+        self.input(controller, &window, input, judged, &AtomicBool::new(false)).await?;
       }
     }
     Ok(None)
@@ -545,12 +551,14 @@ impl<P: Platform> Control<P> {
     Ok(())
   }
 
+  // `sent` is set once the input may have reached the window.
   async fn input(
     &self,
     controller: &Controller,
     window: &str,
     input: &Input,
     judged: Judged,
+    sent: &AtomicBool,
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     // A move is the cursor's own and reaches no window.
@@ -566,6 +574,7 @@ impl<P: Platform> Control<P> {
     };
     match self.platform.perform(key, window, input).await {
       Ok(()) => {
+        sent.store(true, Ordering::Relaxed);
         // A game answers a background input as sent and takes nothing of it, which only its picture tells.
         let Some(watch) = watch else {
           return Ok(());
@@ -581,12 +590,18 @@ impl<P: Platform> Control<P> {
       let message = "The real mouse and keyboard are lent to another controller.";
       return Err(Refusal::coded(Code::BorrowBusy, message));
     }
-    let done = self.borrowed(controller, window, input).await;
+    let done = self.borrowed(controller, window, input, sent).await;
     self.registry.give_back(key);
     done
   }
 
-  async fn borrowed(&self, controller: &Controller, window: &str, input: &Input) -> Result<(), Refusal> {
+  async fn borrowed(
+    &self,
+    controller: &Controller,
+    window: &str,
+    input: &Input,
+    sent: &AtomicBool,
+  ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     let active = || Refusal::coded(Code::PersonActive, "The person is using the mouse or keyboard.");
     let touched = self.platform.touched();
@@ -595,6 +610,7 @@ impl<P: Platform> Control<P> {
       return Err(active());
     }
     self.platform.borrowing(controller).await?;
+    sent.store(true, Ordering::Relaxed);
     let done = tokio::select! {
       biased;
       () = &mut touched => {

@@ -198,6 +198,10 @@ impl Windows {
         done: None,
       });
     }
+    // The real pointer, where it is lent, is seen going there too.
+    if let Some(first) = on_screen.first().filter(|_| mode == "foreground") {
+      borrow::travel(*first).await;
+    }
     let mut target = input::named(open);
     target.insert("delivery_mode".to_owned(), json!(mode));
     let mut dragging = matches!(input, Input::Drag { .. }).then(|| input::Dragging::new(open.hwnd));
@@ -537,11 +541,16 @@ impl Hands for Windows {
     let open = input::target(window)?;
     // Dropped last, after the engine that types for it.
     let _lent = borrow::Lent::new(open.hwnd, input);
+    let home = borrow::pointer();
     let done = match input {
       Input::Type { text } => self.type_real(controller, &open, text).await,
       Input::Keys { keys } => self.press_real(controller, &open, keys).await,
       _ => self.point(controller, &open, input, "foreground").await,
     };
+    // A person who takes the pointer ends this call before here, and keeps it where they put it.
+    if let Some(home) = home {
+      borrow::travel(home).await;
+    }
     done.map_err(|not| match not {
       Unperformed::Refused(refusal) => refusal,
       Unperformed::NeedsRealInput => {

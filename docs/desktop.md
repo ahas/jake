@@ -473,6 +473,8 @@ implements and the rules every system shares; Windows is the one implemented, an
   not read, is never borrowed for by its picture. No caller asks for borrowing. It is one controller's at a time,
   after three still seconds, with the notice on screen, stopping at the person's first own input. Nothing is
   borrowed where the notice cannot be shown, a full-screen program among the reasons.
+  The real pointer travels to the place along a visible path and back the same way; a person who takes it
+  keeps it where they put it.
 - **What the picture cannot tell:** an input a bare window took without showing anything is sent a second time
   with the real mouse and keyboard.
 - **Text for a browser is first set through UI Automation,** where the controller clicked an empty field that is
@@ -491,7 +493,7 @@ implements and the rules every system shares; Windows is the one implemented, an
   frame that names reCAPTCHA or hCaptcha. On finding one the app brings the
   window forward without the keyboard, moves the cursor onto the box, presses nothing, and answers `check` with
   the whole picture. From then every input into that window, anyone's, is refused with `human-check`.
-- **One yes is one press of one box on one page.** It comes from the panel (허락, pressed once the person's
+- **One yes is one press of one box on one page.** It comes from the panel (누르기, pressed once the person's
   hand has been still, held up to 30 seconds for that) or from the room, as the `approve` action a supervisor sends naming the person's message
   (bmo-node's `docs/tools.md`, 「The PC tool」). A message answers one check, only one shown before it was sent,
   and a changed page voids it. The press is the virtual cursor's; where the engine says it cannot reach the box,
