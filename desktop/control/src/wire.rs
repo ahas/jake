@@ -692,7 +692,15 @@ mod tests {
 
     let act = |action: Value| json!({ "live": "act", "id": 1, "frame": 2, "action": action }).to_string();
     let held = json!({ "kind": "stroke", "points": vec![json!({ "x": 1, "y": 2 }); 2], "hold": true });
-    for action in [held, json!({ "kind": "release" }), json!({ "kind": "front", "id": "w" })] {
+    let at = || json!({ "x": 1, "y": 2 });
+    for action in [
+      held,
+      json!({ "kind": "release" }),
+      json!({ "kind": "front", "id": "w" }),
+      json!({ "kind": "click", "x": 1, "y": 2 }),
+      json!({ "kind": "drag", "from": at(), "to": at() }),
+      json!({ "kind": "type", "text": "a" }),
+    ] {
       let line = act(action);
       let read = ToolLine::read(line.as_bytes());
       assert!(
