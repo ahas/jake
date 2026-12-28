@@ -1,4 +1,5 @@
-// One window's picture as its stream delivers it, shared by every controller, and what each has not seen of it.
+// One window's picture as its stream delivers it, shared by every controller: what each has not seen of it, and
+// whether a read of the window still holds beside it.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -9,15 +10,21 @@ use base64::engine::general_purpose::STANDARD;
 use image::codecs::jpeg::JpegEncoder;
 use image::{RgbImage, imageops};
 use tokio::sync::watch;
-use tokio::time::{Instant, sleep, sleep_until, timeout, timeout_at};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::platform::{Pictures, Refusal};
 use crate::wire::{Change, Code, Rect};
 
-/// How long a picture stays the same before it counts as settled.
+/// How long a picture stays the same before a wait for it counts it as settled.
 const QUIET: Duration = Duration::from_millis(400);
-/// How long a look waits for what was just done to reach the stream, a couple of its frames.
+/// The longest a look waits for what was just done to show in the stream, a couple of its frames.
 const GRACE: Duration = Duration::from_millis(200);
+/// How long a picture stays the same before a look after something done takes it.
+const ACTED_QUIET: Duration = Duration::from_millis(200);
+/// The longest such a look waits on a picture that keeps changing.
+const ACTED_MOST: Duration = Duration::from_secs(1);
+/// How long a read of a window with a web document holds, whose picture may stand still behind other windows.
+const WEB_MOST: Duration = Duration::from_secs(5);
 /// How long typed text is given to show.
 const MOVE_MOST: Duration = Duration::from_secs(1);
 /// How long a picture is watched ahead of an input, to learn what moves in it by itself.
@@ -93,6 +100,30 @@ impl Feed {
     self.latest.borrow().picture.clone()
   }
 
+  /// The picture, a new stream's first one waited for; none where none comes.
+  pub async fn first(&self) -> Option<Arc<RgbImage>> {
+    let mut latest = self.latest.subscribe();
+    let first = latest.wait_for(|latest| latest.closed || latest.picture.is_some());
+    timeout(FIRST_MOST, first).await.ok()?.ok()?;
+    self.current()
+  }
+
+  /// Resolves once the picture can be taken: at once where nothing was done, else once a change made from
+  /// `since` on has been waited for a moment and the picture has settled.
+  pub async fn still(&self, since: Option<Instant>) -> Result<(), Refusal> {
+    if self.first().await.is_none() {
+      return Err(if self.closed() { gone() } else { no_picture() });
+    }
+    if let Some(since) = since {
+      let mut latest = self.latest.subscribe();
+      let came = latest.wait_for(|latest| latest.closed || latest.changed.is_some_and(|at| at >= since));
+      // What was done need not show at all.
+      let _ = timeout(GRACE, came).await;
+      self.quiet(ACTED_QUIET, ACTED_MOST).await;
+    }
+    if self.closed() { Err(gone()) } else { Ok(()) }
+  }
+
   /// Whether the picture stops being `before` within a moment: how typing that reports nothing is checked.
   pub async fn moved_from(&self, before: Option<&Arc<RgbImage>>) -> bool {
     let mut latest = self.latest.subscribe();
@@ -121,10 +152,8 @@ impl Feed {
   /// The picture watched ahead of an input, all of it or what lies `over` one place; none where it has no
   /// picture, or so much of what is watched moves by itself that no change could be laid to the input.
   pub async fn watch(&self, over: Option<Rect>) -> Option<Watch> {
+    let first = self.first().await?;
     let mut latest = self.latest.subscribe();
-    let first = latest.wait_for(|latest| latest.picture.is_some());
-    timeout(FIRST_MOST, first).await.ok()?.ok()?;
-    let first = self.current()?;
     let mut ambient = HashSet::new();
     let until = Instant::now() + AMBIENT;
     latest.mark_unchanged();
@@ -171,18 +200,18 @@ impl Feed {
     if latest.wait_for(differs).await.is_err() {
       return Err(gone());
     }
-    self.quiet().await;
+    self.quiet(QUIET, SETTLE_MOST).await;
     if self.closed() { Err(gone()) } else { Ok(()) }
   }
 
   // Waits out the changes under way, no longer than a picture that never settles is given.
-  async fn quiet(&self) {
-    let cap = Instant::now() + SETTLE_MOST;
+  async fn quiet(&self, stillness: Duration, most: Duration) {
+    let cap = Instant::now() + most;
     loop {
       let Some(changed) = self.latest.borrow().changed else {
         return;
       };
-      let until = (changed + QUIET).min(cap);
+      let until = (changed + stillness).min(cap);
       if Instant::now() >= until {
         return;
       }
@@ -192,13 +221,9 @@ impl Feed {
 
   /// What the controller has not seen of the window, the whole of it too where `whole` asks.
   pub async fn pictures(&self, controller: &str, whole: bool) -> Result<Pictures, Refusal> {
-    let mut latest = self.latest.subscribe();
-    let first = latest.wait_for(|latest| latest.closed || latest.picture.is_some());
-    if !matches!(timeout(FIRST_MOST, first).await, Ok(Ok(_))) {
-      return Err(Refusal::plain("The window delivered no picture."));
+    if self.first().await.is_none() {
+      return Err(if self.closed() { gone() } else { no_picture() });
     }
-    sleep(GRACE).await;
-    self.quiet().await;
     let (after, closed) = {
       let latest = self.latest.borrow();
       (latest.picture.clone(), latest.closed)
@@ -211,6 +236,65 @@ impl Feed {
       .await
       .map_err(|error| Refusal::plain(format!("The pictures could not be made: {error}.")))?
   }
+}
+
+/// A read of a window, kept with the picture as it stood just before it.
+pub struct Kept<T> {
+  pub read: T,
+  picture: Arc<RgbImage>,
+  bounds: Rect,
+  /// Whether the window holds a web document.
+  web: bool,
+  at: Instant,
+}
+
+impl<T> Kept<T> {
+  /// `bounds` is where the window stood, and `at` when the read began.
+  pub fn new(read: T, picture: Arc<RgbImage>, bounds: Rect, web: bool, at: Instant) -> Self {
+    Self {
+      read,
+      picture,
+      bounds,
+      web,
+      at,
+    }
+  }
+
+  /// Whether the read still stands for the window: it is where it was and looks as it did. A web document's read
+  /// stands only a while, and not behind another window.
+  pub fn holds(&self, picture: &RgbImage, bounds: Rect, covered: bool) -> bool {
+    self.bounds == bounds
+      && (!self.web || !covered && self.at.elapsed() < WEB_MOST)
+      && alike(&self.picture, picture)
+  }
+}
+
+// Whether two pictures are the same but for a text caret's blinking.
+fn alike(before: &RgbImage, after: &RgbImage) -> bool {
+  if before.dimensions() != after.dimensions() {
+    return false;
+  }
+  let row = after.width() as usize * 3;
+  if row == 0 {
+    return true;
+  }
+  let (mut left, mut right) = (usize::MAX, 0);
+  for (was, now) in before.as_raw().chunks(row).zip(after.as_raw().chunks(row)) {
+    if was == now {
+      continue;
+    }
+    let differs = |(one, other): (&u8, &u8)| one != other;
+    let pairs = was.iter().zip(now);
+    let (Some(first), Some(last)) = (pairs.clone().position(differs), pairs.rev().position(differs)) else {
+      continue;
+    };
+    left = left.min(first / 3);
+    right = right.max((row - 1 - last) / 3);
+    if right - left >= CARET {
+      return false;
+    }
+  }
+  true
 }
 
 /// A picture as it stood ahead of an input, and the squares that were moving in it by themselves.
@@ -230,6 +314,10 @@ fn lies((column, line): (u32, u32), over: Option<Rect>) -> bool {
     start < i64::from(from) + i64::from(long) && i64::from(from) < start + side
   };
   meets(column, x, width) && meets(line, y, height)
+}
+
+fn no_picture() -> Refusal {
+  Refusal::plain("The window delivered no picture.")
 }
 
 fn gone() -> Refusal {
@@ -402,13 +490,27 @@ mod tests {
     feed.settled("a").await.unwrap();
     assert_eq!(Instant::now() - pushed, QUIET);
 
-    // A change still on its way when the look is asked is in it.
+    // A look where nothing was done waits for nothing.
+    let asked = Instant::now();
+    feed.still(None).await.unwrap();
+    assert_eq!(Instant::now(), asked);
+
+    // What was done shows late: the wait ends with it and its short stillness.
     let late = Arc::clone(&feed);
+    let done = Instant::now();
     tokio::spawn(async move {
       tokio::time::sleep(GRACE / 2).await;
       late.push(painted(300, 300, 10, 10));
     });
+    feed.still(Some(done)).await.unwrap();
+    assert_eq!(Instant::now() - done, GRACE / 2 + ACTED_QUIET);
     assert!(!feed.pictures("a", false).await.unwrap().changes.is_empty());
+
+    // What shows nothing is waited for no longer than its moment.
+    tokio::time::sleep(QUIET).await;
+    let done = Instant::now();
+    feed.still(Some(done)).await.unwrap();
+    assert_eq!(Instant::now() - done, GRACE);
 
     let before = feed.current();
     let typed = Instant::now();
@@ -426,8 +528,14 @@ mod tests {
     });
     tokio::task::yield_now().await;
     let asked = Instant::now();
-    feed.pictures("a", false).await.unwrap();
-    assert_eq!(Instant::now() - asked, GRACE + SETTLE_MOST);
+    feed.still(None).await.unwrap();
+    assert_eq!(Instant::now(), asked);
+    feed.still(Some(asked)).await.unwrap();
+    let waited = Instant::now() - asked;
+    assert!((ACTED_MOST..=GRACE + ACTED_MOST).contains(&waited), "{waited:?}");
+    let asked = Instant::now();
+    feed.settled("a").await.unwrap();
+    assert_eq!(Instant::now() - asked, SETTLE_MOST);
     playing.abort();
 
     // A field counts as filled by more than a caret's width of change inside it.
@@ -479,5 +587,27 @@ mod tests {
 
     feed.close();
     assert_eq!(feed.pictures("a", false).await.unwrap_err().code, Some(Code::Stale));
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_read_holds_while_the_window_looks_as_it_did_and_a_web_one_only_uncovered_and_for_a_while() {
+    let at = [0, 0, 640, 480];
+    let kept = |web| Kept::new((), Arc::new(blank()), at, web, Instant::now());
+    let native = kept(false);
+    assert!(native.holds(&blank(), at, false));
+    assert!(native.holds(&painted(100, 100, 2, 20), at, true));
+    assert!(!native.holds(&painted(100, 100, 40, 20), at, false));
+    assert!(!native.holds(&blank(), [10, 0, 650, 480], false));
+    // Two carets' worth of change far apart is no caret.
+    let mut apart = painted(100, 100, 2, 20);
+    apart.put_pixel(300, 100, Rgb([255, 0, 0]));
+    assert!(!native.holds(&apart, at, false));
+
+    let web = kept(true);
+    assert!(web.holds(&blank(), at, false));
+    assert!(!web.holds(&blank(), at, true));
+    tokio::time::sleep(WEB_MOST).await;
+    assert!(!web.holds(&blank(), at, false));
+    assert!(native.holds(&blank(), at, false));
   }
 }

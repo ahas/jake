@@ -71,6 +71,11 @@ pub fn bare(state: &Value, client: [i32; 4]) -> Option<bool> {
   Some(!rows(state, "elements").any(|row| !FRAME_ROLES.contains(&text(row, "role")) && inside(row)))
 }
 
+/// Whether the window shows a web document, as far as the read tells.
+pub fn web_document(state: &Value) -> bool {
+  rows(state, "elements").any(|row| row["in_web_content"] == true)
+}
+
 /// A field UI Automation can set: its token and its place in the window's picture.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Field {

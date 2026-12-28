@@ -5,6 +5,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use crate::check::Found;
 use crate::panel::{Order, Standing};
@@ -65,6 +66,14 @@ pub struct Reading {
   pub check: Option<Found>,
 }
 
+/// One read of a window: its controls and what an input is judged by.
+#[derive(Debug, Default)]
+pub struct Contents {
+  pub controls: Vec<Element>,
+  /// None where the window does not read.
+  pub reading: Option<Reading>,
+}
+
 pub trait Desktop {
   /// The window read anew, leaving what controllers were answered as it was; none where it does not read, and
   /// then nothing is concluded about it.
@@ -88,12 +97,12 @@ pub trait Desktop {
     found: Option<&Opened>,
   ) -> impl Future<Output = Result<Opened, Refusal>> + Send;
 
-  /// The window's controls, read for `controller`: a control's id names it to that controller alone.
-  fn controls(
+  /// The window read for `controller`: a control's id names it to that controller alone.
+  fn contents(
     &self,
     controller: &str,
     window: &str,
-  ) -> impl Future<Output = Result<Vec<Element>, Refusal>> + Send;
+  ) -> impl Future<Output = Result<Contents, Refusal>> + Send;
 
   /// What did not go as asked for `controller` since its last answer, though nothing was refused.
   fn notes(&self, controller: &str) -> Vec<String>;
@@ -118,7 +127,12 @@ pub trait Screen {
   /// Resolves once the window's picture differs from what `controller` last saw and has settled.
   fn settled(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
 
-  /// What `controller` has not seen of the window, the whole of it too where `whole` asks.
+  /// Resolves once the window's picture can be taken: at once where nothing was done, else once what was done
+  /// from `since` on has had its moment to show.
+  fn still(&self, window: &str, since: Option<Instant>)
+  -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// What `controller` has not seen of the window as it stands, the whole of it too where `whole` asks.
   fn pictures(
     &self,
     controller: &str,
@@ -241,7 +255,7 @@ impl Desktop for Unsupported {
     Err(unsupported())
   }
 
-  async fn controls(&self, _: &str, _: &str) -> Result<Vec<Element>, Refusal> {
+  async fn contents(&self, _: &str, _: &str) -> Result<Contents, Refusal> {
     Err(unsupported())
   }
 
@@ -262,6 +276,10 @@ impl Screen for Unsupported {
   }
 
   async fn settled(&self, _: &str, _: &str) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  async fn still(&self, _: &str, _: Option<Instant>) -> Result<(), Refusal> {
     Err(unsupported())
   }
 

@@ -80,6 +80,11 @@ fn stop(stream: Stream) {
   std::thread::spawn(move || drop(stream.control.stop()));
 }
 
+// A reader that failed ends its thread without closing the feed, whose picture would then stand forever.
+fn ended(stream: &Stream) -> bool {
+  stream.feed.closed() || stream.control.is_finished()
+}
+
 fn start(hwnd: u64) -> Result<Stream, Failure> {
   let cursor = if GraphicsCaptureApi::is_cursor_settings_supported()? {
     CursorCaptureSettings::WithoutCursor
@@ -118,8 +123,6 @@ impl Streams {
     let window = window.to_owned();
     let started = tokio::task::spawn_blocking(move || {
       let mut streams = locked(&open);
-      // A reader that failed ends its thread without closing the feed, whose picture would then stand forever.
-      let ended = |stream: &Stream| stream.feed.closed() || stream.control.is_finished();
       if streams.get(&window).is_some_and(ended) {
         streams.remove(&window).into_iter().for_each(stop);
       }
@@ -137,6 +140,15 @@ impl Streams {
       Ok(Err(error)) => Err(Refusal::plain(format!("The window's picture cannot be read: {error}."))),
       Err(error) => Err(Refusal::plain(format!("The window's picture cannot be read: {error}."))),
     }
+  }
+
+  /// The window's feed where its stream runs.
+  pub fn standing(&self, window: &str) -> Option<Arc<Feed>> {
+    let streams = locked(&self.open);
+    streams
+      .get(window)
+      .filter(|stream| !ended(stream))
+      .map(|stream| Arc::clone(&stream.feed))
   }
 
   /// Drop what the controller last saw, and every stream nobody is left looking at.

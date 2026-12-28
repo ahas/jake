@@ -35,14 +35,14 @@ pub use folder::shared_folder;
 pub use host::relay_main;
 pub use resident::engine_main;
 
-use crate::changes::{Feed, Watch};
+use crate::changes::{Feed, Kept, Watch};
 use crate::check;
-use crate::controls::{address_bar, bare, elements};
+use crate::controls::{address_bar, bare, elements, web_document};
 use crate::input::{pointer_calls, unperformed, within};
 use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
 use crate::platform::{
-  Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
+  Contents, Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
 };
 use crate::tabs;
 use crate::wire::{Button, Code, Controller, Element, Input, Rect, Spot, Target, Window};
@@ -62,12 +62,17 @@ const JUDGE: &str = "\0judge";
 /// The host of packaged apps' windows, which only their titles tell apart.
 const FRAME_HOST: &str = "ApplicationFrameHost.exe";
 
+// What the engine answered of a window, with the engine's generation.
+type Read = (u64, Value);
+
 #[derive(Default)]
 pub struct Windows {
   engines: Arc<engine::Engines>,
   streams: capture::Streams,
   browsers: browser::Browsers,
   screen: screen::Screen,
+  /// The last read of a window by each controller, keyed by the two, reused while the window looks as it did.
+  kept: Mutex<HashMap<(String, String), Kept<Read>>>,
   /// The window and controls each controller was last answered: an input names a control by its id.
   read: Mutex<HashMap<String, (String, Vec<Element>)>>,
   /// The element each controller clicked last, by window.
@@ -99,6 +104,8 @@ impl Windows {
   fn forget(&self, controller: &str) {
     self.engines.stop(controller);
     self.streams.forget(controller);
+    // The judge's reads go too, so none is left behind for a window nobody works any more.
+    locked(&self.kept).retain(|(by, _), _| by != controller && by != JUDGE);
     locked(&self.read).remove(controller);
     locked(&self.focus).remove(controller);
     locked(&self.pointed).remove(controller);
@@ -273,8 +280,56 @@ impl Windows {
     let _ = timeout(DRAWN_MOST, arrived).await;
   }
 
+  // What was read of a window holds no longer once something is done to it.
+  fn drop_kept(&self, window: &str) {
+    locked(&self.kept).retain(|(_, of), _| of != window);
+  }
+
+  // A read of the window that still holds, by `controller` or, where none is named, by any.
+  fn held(&self, controller: Option<&str>, window: &str, hwnd: u64, feed: &Feed) -> Option<Read> {
+    if windows::minimized(hwnd) {
+      return None;
+    }
+    let picture = feed.current()?;
+    let bounds = windows::bounds(hwnd);
+    // A window the list does not name is taken as covered: its picture may stand still.
+    let covered = windows::list().map_or(true, |open| {
+      open.iter().find(|one| one.window.id == window).is_none_or(|one| one.window.covered)
+    });
+    locked(&self.kept)
+      .iter()
+      .filter(|((by, of), _)| of == window && controller.is_none_or(|controller| by == controller))
+      .find(|(_, kept)| kept.holds(&picture, bounds, covered))
+      .map(|(_, kept)| kept.read.clone())
+  }
+
+  // The window read anew, and kept where its picture stood behind the read.
+  async fn read_beside(
+    &self,
+    controller: &str,
+    window: &str,
+    hwnd: u64,
+    feed: Option<&Feed>,
+  ) -> Result<Read, Refusal> {
+    let picture = feed.filter(|_| !windows::minimized(hwnd)).and_then(Feed::current);
+    let bounds = windows::bounds(hwnd);
+    let at = Instant::now();
+    let read = self.state(controller, window).await?;
+    // A read that does not tell the window's controls is not held to.
+    if let Some(picture) = picture.filter(|_| bare(&read.1, windows::inside(hwnd)).is_some()) {
+      let program = windows::program_path(hwnd);
+      let program = program.rsplit('\\').next().unwrap_or_default();
+      let web = web_document(&read.1) || open::is_browser(program);
+      let kept = Kept::new(read.clone(), picture, bounds, web, at);
+      locked(&self.kept).insert((controller.to_owned(), window.to_owned()), kept);
+    }
+    Ok(read)
+  }
+
   async fn state(&self, controller: &str, window: &str) -> Result<(u64, Value), Refusal> {
     let (hwnd, pid) = windows::parse(window)?;
+    // The engine numbers the controls anew, so what it read of this window before is gone.
+    locked(&self.kept).remove(&(controller.to_owned(), window.to_owned()));
     let args = json!({
       "pid": pid,
       "window_id": hwnd,
@@ -316,6 +371,18 @@ impl Windows {
       .await
       .is_some_and(|shown| open::on_site(&shown, wanted))
   }
+}
+
+// What a read of the window tells an input's judgement.
+fn judged(hwnd: u64, state: &Value) -> Option<Reading> {
+  let [left, top, ..] = windows::bounds(hwnd);
+  let check = check::find(state, [left, top]);
+  let bare = bare(state, windows::inside(hwnd));
+  // A read that tells of neither is none: it says nothing about a check held before.
+  (bare.is_some() || check.is_some()).then(|| Reading {
+    bare: bare.unwrap_or(false),
+    check,
+  })
 }
 
 struct Launcher<'a> {
@@ -454,15 +521,13 @@ impl Launch for Launcher<'_> {
 impl Desktop for Windows {
   async fn reading(&self, window: &str) -> Option<Reading> {
     let (hwnd, _) = windows::parse(window).ok()?;
-    let (_, state) = self.state(JUDGE, window).await.ok()?;
-    let [left, top, ..] = windows::bounds(hwnd);
-    let check = check::find(&state, [left, top]);
-    let bare = bare(&state, windows::inside(hwnd));
-    // A read that tells of neither is none: it says nothing about a check held before.
-    (bare.is_some() || check.is_some()).then(|| Reading {
-      bare: bare.unwrap_or(false),
-      check,
-    })
+    let feed = self.streams.standing(window);
+    let held = feed.as_deref().and_then(|feed| self.held(None, window, hwnd, feed));
+    let (_, state) = match held {
+      Some(read) => read,
+      None => self.read_beside(JUDGE, window, hwnd, feed.as_deref()).await.ok()?,
+    };
+    judged(hwnd, &state)
   }
 
   async fn windows(&self) -> Result<Vec<Window>, Refusal> {
@@ -493,18 +558,33 @@ impl Desktop for Windows {
       platform: self,
       controller,
     };
-    open::bring_up(&launcher, target, found).await
+    let opened = open::bring_up(&launcher, target, found).await;
+    locked(&self.kept).clear();
+    opened
   }
 
-  async fn controls(&self, controller: &str, window: &str) -> Result<Vec<Element>, Refusal> {
+  async fn contents(&self, controller: &str, window: &str) -> Result<Contents, Refusal> {
     let (hwnd, _) = windows::parse(window)?;
-    let [left, top, ..] = windows::bounds(hwnd);
+    let feed = match windows::minimized(hwnd) {
+      true => None,
+      false => self.streams.feed(window, hwnd).await.ok(),
+    };
+    if let Some(feed) = &feed {
+      feed.first().await;
+    }
+    let held = feed.as_deref().and_then(|feed| self.held(Some(controller), window, hwnd, feed));
     // A window that will not be read, an elevated or a hung one, still has its picture.
-    let read = self.state(controller, window).await;
-    let found =
-      read.map_or_else(|_| Vec::new(), |(generation, state)| elements(&state, [left, top], generation));
-    locked(&self.read).insert(controller.to_owned(), (window.to_owned(), found.clone()));
-    Ok(found)
+    let read = match held {
+      Some(read) => Ok(read),
+      None => self.read_beside(controller, window, hwnd, feed.as_deref()).await,
+    };
+    let [left, top, ..] = windows::bounds(hwnd);
+    let (controls, reading) = read.map_or_else(
+      |_| (Vec::new(), None),
+      |(generation, state)| (elements(&state, [left, top], generation), judged(hwnd, &state)),
+    );
+    locked(&self.read).insert(controller.to_owned(), (window.to_owned(), controls.clone()));
+    Ok(Contents { controls, reading })
   }
 
   fn notes(&self, controller: &str) -> Vec<String> {
@@ -538,6 +618,15 @@ impl Screen for Windows {
     self.streams.feed(window, hwnd).await?.settled(controller).await
   }
 
+  async fn still(&self, window: &str, since: Option<Instant>) -> Result<(), Refusal> {
+    windows::refuse_on_secure_desktop()?;
+    let (hwnd, _) = windows::parse(window)?;
+    if windows::minimized(hwnd) {
+      return Ok(());
+    }
+    self.streams.feed(window, hwnd).await?.still(since).await
+  }
+
   async fn pictures(&self, controller: &str, window: &str, whole: bool) -> Result<Pictures, Refusal> {
     windows::refuse_on_secure_desktop()?;
     let (hwnd, _) = windows::parse(window)?;
@@ -552,6 +641,7 @@ impl Screen for Windows {
 impl Hands for Windows {
   async fn perform(&self, controller: &str, window: &str, input: &Input) -> Result<(), Unperformed> {
     let open = input::target(window).map_err(Unperformed::Refused)?;
+    self.drop_kept(window);
     match input {
       Input::Type { text } => self.enter(controller, &open, text).await,
       Input::Keys { keys } => {
@@ -565,6 +655,7 @@ impl Hands for Windows {
 
   async fn borrow(&self, controller: &str, window: &str, input: &Input) -> Result<(), Refusal> {
     let open = input::target(window)?;
+    self.drop_kept(window);
     // Dropped last, after the engine that types for it.
     let _lent = borrow::Lent::new(open.hwnd, input);
     let home = borrow::pointer();

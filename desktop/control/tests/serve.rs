@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,9 +11,9 @@ use jake_control::check::{Found, Kind};
 use jake_control::cuts::Cuts;
 use jake_control::panel::{Order, Standing};
 use jake_control::platform::{
-  Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
+  Contents, Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
 };
-use jake_control::wire::{Controller, Element, Input, Target, Window, YIELD};
+use jake_control::wire::{Controller, Input, Target, Window, YIELD};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 use tokio::sync::{Notify, mpsc, watch};
@@ -40,6 +40,13 @@ struct Pc {
   /// When the person's hand last moved; long ago where it never did.
   moved: Arc<Mutex<Option<Instant>>>,
   orders: Arc<Mutex<Option<mpsc::UnboundedReceiver<Order>>>>,
+  /// How often a window was read.
+  reads: Arc<AtomicUsize>,
+  /// Since when each wait on the picture was asked to watch for what was done.
+  waits: Arc<Mutex<Vec<Option<Instant>>>>,
+  /// Whether a read of a window takes a second.
+  slow: Arc<AtomicBool>,
+  clicked: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Pc {
@@ -67,6 +74,10 @@ impl Pc {
 
 impl Desktop for Pc {
   async fn reading(&self, window: &str) -> Option<Reading> {
+    self.reads.fetch_add(1, Ordering::Relaxed);
+    if self.slow.load(Ordering::Relaxed) {
+      tokio::time::sleep(Duration::from_secs(1)).await;
+    }
     if self.hung.load(Ordering::Relaxed) {
       std::future::pending::<()>().await;
     }
@@ -116,8 +127,11 @@ impl Desktop for Pc {
     }))
   }
 
-  async fn controls(&self, _: &str, _: &str) -> Result<Vec<Element>, Refusal> {
-    Ok(Vec::new())
+  async fn contents(&self, _: &str, window: &str) -> Result<Contents, Refusal> {
+    Ok(Contents {
+      controls: Vec::new(),
+      reading: self.reading(window).await,
+    })
   }
 
   fn notes(&self, _: &str) -> Vec<String> {
@@ -140,6 +154,11 @@ impl Screen for Pc {
     Ok(())
   }
 
+  async fn still(&self, _: &str, since: Option<Instant>) -> Result<(), Refusal> {
+    self.waits.lock().unwrap().push(since);
+    Ok(())
+  }
+
   async fn pictures(&self, _: &str, _: &str, whole: bool) -> Result<Pictures, Refusal> {
     Ok(Pictures {
       whole: whole.then(|| "picture".into()),
@@ -153,6 +172,7 @@ impl Hands for Pc {
     if matches!(input, Input::Click { .. }) {
       self.unseen.store(self.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
       self.note(format!("{key} clicks"));
+      *self.clicked.lock().unwrap() = Some(Instant::now());
     }
     let Input::Type { text } = input else {
       return Ok(());
@@ -642,4 +662,35 @@ async fn an_engine_leaves_only_once_it_has_been_still_long_enough() {
   assert!(!serving.is_finished());
   tokio::time::sleep(most).await;
   serving.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_reads_the_window_once_not_at_all_for_the_list_and_waits_only_after_something_done() {
+  let app = app_on(kept("look"));
+  let reads = || app.pc.reads.load(Ordering::Relaxed);
+  let waits = || std::mem::take(&mut *app.pc.waits.lock().unwrap());
+  let view = json!([{ "kind": "window", "id": "two" }, { "kind": "view" }]);
+  app.ask("a", view.clone()).await;
+  assert_eq!((reads(), waits()), (1, vec![None]));
+
+  let listed = app.ask("a", json!([{ "kind": "windows" }])).await;
+  assert_eq!((reads(), waits()), (1, Vec::new()));
+  assert_eq!(
+    (listed["holders"][0]["label"].clone(), listed["window"].clone()),
+    (json!("A"), Value::Null)
+  );
+
+  app.pc.slow.store(true, Ordering::Relaxed);
+  app.ask("a", json!([{ "kind": "click", "x": 1, "y": 1 }])).await;
+  // The one read ahead of the click and the one of the look, and what moved while the first ran is no answer.
+  let clicked = *app.pc.clicked.lock().unwrap();
+  assert_eq!((reads(), waits()), (3, vec![clicked]));
+
+  *app.pc.check.lock().unwrap() = Some("page".into());
+  let checked = app.ask("a", view).await;
+  assert_eq!(
+    (checked["check"]["state"].clone(), checked["whole"].clone()),
+    (json!("waiting"), json!("picture"))
+  );
+  assert_eq!(reads(), 4);
 }

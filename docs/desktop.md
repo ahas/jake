@@ -465,6 +465,12 @@ implements and the rules every system shares; Windows is the one implemented, an
   as one child process per controller (the app started with `--control-engine`), so that a cut is the end of a
   process. Each window has one Windows Graphics Capture stream that every controller shares. `open` goes on in an
   open window or browser where one serves the request.
+- **A call is answered with the screen as it stands.** The chosen window is read once, for its controls and for
+  what an input is judged by, and a call that only lists the windows reads none. The picture is waited for only
+  after something was done, an input, an `open` or an `approve`: a moment for it to show, then until it has stood
+  200 ms, a second at most; the `wait` action waits for a change and longer. A read is reused while its window
+  stands where it was and looks as it did, a text caret aside; a web document's only for 5 seconds and uncovered,
+  since a browser behind other windows may stop drawing. An input drops what was read of its window.
 - **Some windows are the person's alone,** listed as `elevated` and refused every input with the reason:
   - **One started as administrator:** an elevated program where UAC is on, however high the app or engine runs.
   - **One above the desktop:** its integrity level is higher than that of the desktop shell or of the engine, as

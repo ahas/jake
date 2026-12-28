@@ -1,7 +1,9 @@
 // The open windows as Win32 reports them, read without asking any program that could hang.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{
@@ -266,8 +268,15 @@ fn levels() -> (Option<u32>, Option<u32>) {
   (own.map(|own| own.level), shell.and_then(|shell| shell.token).map(|shell| shell.level))
 }
 
-// The `FileDescription` of the executable's version resource, in the first language it carries.
+// A program's description, read once for each path: every window list asks for every window's.
 fn description(path: &str) -> Option<String> {
+  static READ: LazyLock<Mutex<HashMap<String, Option<String>>>> = LazyLock::new(Mutex::default);
+  let mut read = READ.lock().unwrap_or_else(PoisonError::into_inner);
+  read.entry(path.to_owned()).or_insert_with(|| file_description(path)).clone()
+}
+
+// The `FileDescription` of the executable's version resource, in the first language it carries.
+fn file_description(path: &str) -> Option<String> {
   let path = wide(path);
   let size = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), null_mut()) };
   if size == 0 {

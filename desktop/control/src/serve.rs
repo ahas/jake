@@ -568,7 +568,8 @@ impl<P: Platform> Control<P> {
 
   async fn run(&self, request: &Request, did: &AtomicUsize) -> Answer {
     let mut opened = None;
-    let done = self.act_all(request, did, &mut opened).await;
+    let mut acted = None;
+    let done = self.act_all(request, did, &mut opened, &mut acted).await;
     let mut answer = Answer {
       ok: true,
       did: did.load(Ordering::Relaxed),
@@ -576,7 +577,7 @@ impl<P: Platform> Control<P> {
       ..Answer::default()
     };
     // What refused an action is told before what refused the look after it.
-    let seen = self.look(request, &mut answer).await;
+    let seen = self.look(request, acted, &mut answer).await;
     if let Err(refusal) = done.and(seen) {
       answer.ok = false;
       answer.code = refusal.code;
@@ -590,10 +591,16 @@ impl<P: Platform> Control<P> {
     request: &Request,
     did: &AtomicUsize,
     opened: &mut Option<Opening>,
+    acted: &mut Option<Instant>,
   ) -> Result<(), Refusal> {
     for action in &request.actions {
       self.check(&request.controller.key)?;
-      *opened = self.act(request, action).await?.or(*opened);
+      let done = self.act(request, action).await;
+      // Timed as it ends, so nothing that moved while it was readied counts as its effect.
+      if matches!(action, Action::Input(_) | Action::Open(_) | Action::Approve { .. }) {
+        *acted = Some(Instant::now());
+      }
+      *opened = done?.or(*opened);
       did.fetch_add(1, Ordering::Relaxed);
     }
     Ok(())
@@ -784,13 +791,23 @@ impl<P: Platform> Control<P> {
     done
   }
 
-  // The screen as it stands after the actions.
-  async fn look(&self, request: &Request, answer: &mut Answer) -> Result<(), Refusal> {
+  // The screen as it stands after the actions; `acted` is when the last one that reaches a window ended.
+  async fn look(
+    &self,
+    request: &Request,
+    acted: Option<Instant>,
+    answer: &mut Answer,
+  ) -> Result<(), Refusal> {
     let key = request.controller.key.as_str();
     self.check(key)?;
     answer.windows = self.platform.windows().await?;
     answer.holders = self.registry.holders();
     answer.notes = self.platform.notes(key);
+    // A caller that only lists the windows is shown none of them.
+    let lists = |action: &Action| matches!(action, Action::Windows);
+    if !request.actions.is_empty() && request.actions.iter().all(lists) {
+      return Ok(());
+    }
     let Some(chosen) = self.registry.remembered(key) else {
       return Ok(());
     };
@@ -798,12 +815,20 @@ impl<P: Platform> Control<P> {
     if answer.window.is_none() {
       return Ok(());
     }
-    answer.controls = self.platform.controls(key, &chosen.window).await?;
-    let reading = self.platform.reading(&chosen.window).await;
-    answer.check = self.checked(&request.controller, &chosen.window, reading.as_ref()).await;
-    // A check is told with its picture.
+    let window = chosen.window.as_str();
+    let (contents, still) =
+      tokio::join!(self.platform.contents(key, window), self.platform.still(window, acted));
+    let contents = contents?;
+    answer.controls = contents.controls;
+    let shown = Instant::now();
+    answer.check = self.checked(&request.controller, window, contents.reading.as_ref()).await;
+    still?;
+    // A check is told with its picture, taken anew since bringing it before the person may change it.
+    if answer.check.is_some() {
+      self.platform.still(window, Some(shown)).await?;
+    }
     let whole = answer.check.is_some() || request.whole_if_no_controls && answer.controls.is_empty();
-    let pictures = self.platform.pictures(key, &chosen.window, whole).await?;
+    let pictures = self.platform.pictures(key, window, whole).await?;
     answer.whole = pictures.whole;
     answer.changes = pictures.changes;
     Ok(())
