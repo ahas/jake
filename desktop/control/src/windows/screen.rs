@@ -1,7 +1,7 @@
 // What the app draws over the person's screen: one thread that owns every such window and pumps its messages,
 // and the little of Win32 drawing those windows share.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc as channel};
 
@@ -26,8 +26,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_TOPMOST, KillTimer,
   MA_NOACTIVATE, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SWP_NOACTIVATE,
-  SWP_SHOWWINDOW, SetTimer, SetWindowPos, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
-  WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW, WS_POPUP,
+  SWP_SHOWWINDOW, SetTimer, SetWindowDisplayAffinity, SetWindowPos, TranslateMessage, ULW_ALPHA,
+  UpdateLayeredWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_APP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER,
+  WNDCLASSW, WS_POPUP,
 };
 
 use super::{borrow, overlay, panel, tray};
@@ -67,6 +68,8 @@ pub enum Command {
     shown: oneshot::Sender<bool>,
   },
   Returned,
+  /// Keep every window drawn here out of screen capture, or stop doing so; each asking is counted.
+  Unseen(bool),
   /// The main button or a dragged pointer anywhere, as the mouse hook heard it.
   Pointer {
     act: borrow::Act,
@@ -86,6 +89,15 @@ impl Link {
     if self.commands.send(command).is_ok() {
       unsafe { PostThreadMessageW(self.thread, WM_APP, 0, 0) };
     }
+  }
+}
+
+/// While it lives, nothing drawn here shows in a capture of the screen.
+pub struct Unseen(Link);
+
+impl Drop for Unseen {
+  fn drop(&mut self) {
+    self.0.send(Command::Unseen(false));
   }
 }
 
@@ -116,10 +128,19 @@ impl Screen {
   }
 
   pub fn send(&self, command: Command) {
-    let link = self.link.get_or_init(|| start(self.ordered.clone(), self.tray));
-    if let Some(link) = link {
+    if let Some(link) = self.drawing() {
       link.send(command);
     }
+  }
+
+  pub fn unseen(&self) -> Option<Unseen> {
+    let link = self.drawing()?.clone();
+    link.send(Command::Unseen(true));
+    Some(Unseen(link))
+  }
+
+  fn drawing(&self) -> Option<&Link> {
+    self.link.get_or_init(|| start(self.ordered.clone(), self.tray)).as_ref()
   }
 
   /// Whether anything was ever drawn.
@@ -210,6 +231,7 @@ fn run(
             let _ = shown.send(panel.borrowing(&label));
           }
           Command::Returned => panel.returned(),
+          Command::Unseen(more) => unseen(more),
           Command::Pointer { act, at, flags } => panel.pointer(act, at, flags),
         }
       }
@@ -240,7 +262,25 @@ fn run(
   }
 }
 
+// Keep the window out of screen capture, or let it back in.
+fn capture(window: HWND, out: bool) {
+  let affinity = if out { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+  unsafe { SetWindowDisplayAffinity(window, affinity) };
+}
+
+fn unseen(more: bool) {
+  let before = UNSEEN.get();
+  let now = if more { before + 1 } else { before.saturating_sub(1) };
+  UNSEEN.set(now);
+  if (before == 0) != (now == 0) {
+    DRAWN.with_borrow(|drawn| drawn.iter().for_each(|&window| capture(window as HWND, now > 0)));
+  }
+}
+
 thread_local! {
+  // The windows of this thread, and how many ask for them to stay out of captures.
+  static DRAWN: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+  static UNSEEN: Cell<usize> = const { Cell::new(0) };
   // Where the pointer is over a window of ours, or none where it left.
   static HOVER: Cell<Option<(isize, Option<[i32; 2]>)>> = const { Cell::new(None) };
   // Where the pointer has come to rest over one.
@@ -278,7 +318,13 @@ impl Window {
         null(),
       )
     };
-    (!window.is_null()).then_some(Self(window))
+    (!window.is_null()).then(|| {
+      DRAWN.with_borrow_mut(|drawn| drawn.push(window as isize));
+      if UNSEEN.get() > 0 {
+        capture(window, true);
+      }
+      Self(window)
+    })
   }
 
   pub fn handle(&self) -> HWND {
@@ -322,6 +368,7 @@ impl Window {
 
 impl Drop for Window {
   fn drop(&mut self) {
+    DRAWN.with_borrow_mut(|drawn| drawn.retain(|&window| window != self.0 as isize));
     unsafe { DestroyWindow(self.0) };
   }
 }

@@ -40,7 +40,7 @@ impl Windows {
     // watched.
     let watched = match &tab {
       Some(_) => None,
-      None => self.streams.feed(&open.window.id, open.hwnd).await.ok(),
+      None => self.feed(&open.window.id, open.hwnd).await.ok(),
     };
     let before = watched.as_ref().and_then(|feed| feed.current());
     for (at, piece) in pieces(text).into_iter().enumerate() {
@@ -100,7 +100,7 @@ impl Windows {
     let Some(field) = empty_field(&state, [left, top], at) else {
       return Ok(false);
     };
-    let Ok(feed) = self.streams.feed(&window, open.hwnd).await else {
+    let Ok(feed) = self.feed(&window, open.hwnd).await else {
       return Ok(false);
     };
     let Some(before) = feed.current() else {

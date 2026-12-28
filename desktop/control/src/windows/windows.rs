@@ -13,7 +13,8 @@ use windows_sys::Win32::Graphics::Dwm::{
   DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-  ClientToScreen, EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
+  ClientToScreen, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+  MONITORINFO, MonitorFromWindow,
 };
 use windows_sys::Win32::Security::{
   GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION_TYPE,
@@ -38,11 +39,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
   GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
   GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
   SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-  ShowWindowAsync, WS_EX_TOOLWINDOW,
+  ShowWindowAsync,
 };
 use windows_sys::core::BOOL;
 
 use crate::level;
+use crate::listed::{Listed, Seen, listed};
 use crate::platform::Refusal;
 use crate::wire::{Code, Window};
 
@@ -169,8 +171,14 @@ fn attribute<T: Default>(hwnd: HWND, attribute: i32) -> Option<T> {
 #[repr(transparent)]
 struct Bounds([i32; 4]);
 
-/// The window as it is seen, left, top, right and bottom on the screen: the origin of its picture.
+/// What is pictured of the window, left, top, right and bottom on the screen: the whole monitor under one that
+/// covers it, else its frame.
 pub fn bounds(hwnd: u64) -> [i32; 4] {
+  covering(hwnd).map_or_else(|| frame(hwnd), |(_, monitor)| monitor)
+}
+
+/// The window as it is seen, left, top, right and bottom on the screen.
+pub fn frame(hwnd: u64) -> [i32; 4] {
   let hwnd = handle(hwnd);
   if let Some(Bounds(bounds)) = attribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS) {
     return bounds;
@@ -183,6 +191,45 @@ pub fn bounds(hwnd: u64) -> [i32; 4] {
   };
   unsafe { GetWindowRect(hwnd, &mut rect) };
   [rect.left, rect.top, rect.right, rect.bottom]
+}
+
+fn cloaked(window: HWND) -> bool {
+  attribute::<u32>(window, DWMWA_CLOAKED).unwrap_or(0) != 0
+}
+
+// The monitor nearest the window, and how the window is listed on it.
+fn standing(hwnd: u64, title: &str) -> (HMONITOR, [i32; 4], Option<Listed>) {
+  let window = handle(hwnd);
+  let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+  let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+  info.cbSize = size_of::<MONITORINFO>() as u32;
+  let read = unsafe { GetMonitorInfoW(monitor, &mut info) } != 0;
+  let RECT {
+    left,
+    top,
+    right,
+    bottom,
+  } = info.rcMonitor;
+  let area = [left, top, right, bottom];
+  let class = class(hwnd);
+  let seen = Seen {
+    visible: unsafe { IsWindowVisible(window) } != 0,
+    titled: !title.is_empty(),
+    ours: process_of(hwnd) == std::process::id(),
+    style: unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32,
+    cloaked: cloaked(window),
+    class: &class,
+    bounds: frame(hwnd),
+  };
+  // A monitor that does not tell its place is covered by nothing.
+  let listed = listed(seen, area).filter(|listed| read || *listed == Listed::Window);
+  (monitor, area, listed)
+}
+
+/// The monitor a window lies over as a whole and where it is, for a window listed as doing so.
+pub fn covering(hwnd: u64) -> Option<(HMONITOR, [i32; 4])> {
+  let (monitor, area, listed) = standing(hwnd, &title(handle(hwnd)));
+  (listed == Some(Listed::Overlay)).then_some((monitor, area))
 }
 
 /// The inside of the window, apart from its frame, as left, top, right and bottom on the screen.
@@ -382,31 +429,30 @@ pub fn list() -> Result<Vec<Open>, Refusal> {
     let window = handle(hwnd);
     let pid = process_of(hwnd);
     let title = title(window);
-    let listed = unsafe { IsWindowVisible(window) } != 0
-      && !title.is_empty()
-      && pid != std::process::id()
-      && unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32 & WS_EX_TOOLWINDOW == 0
-      && attribute::<u32>(window, DWMWA_CLOAKED).unwrap_or(0) == 0;
-    if !listed {
+    let (monitor, _, Some(listed)) = standing(hwnd, &title) else {
       continue;
-    }
+    };
     let minimized = unsafe { IsIconic(window) } != 0;
     let bounds = bounds(hwnd);
     let covered = !minimized && above.iter().any(|other| overlap(*other, bounds));
     if !minimized {
       above.push(bounds);
     }
-    let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
     let monitor = monitors.iter().position(|one| *one == monitor).map_or(1, |at| at as u32 + 1);
     let popup = unsafe { GetWindow(window, GW_ENABLEDPOPUP) };
     let blocked_by = (!popup.is_null() && popup != window && disabled(window)).then(|| self::title(popup));
     let process = process(pid);
     let program = process.path.rsplit('\\').next().unwrap_or_default().to_owned();
     let bar = level::bar(process.token, engine, shell);
+    let description = description(&process.path);
+    let title = match title.is_empty() {
+      true => description.clone().unwrap_or_else(|| program.clone()),
+      false => title,
+    };
     list.push(Open {
       hwnd,
       pid,
-      description: description(&process.path),
+      description,
       bar,
       through_shell: level::through_shell(bar, process.token),
       window: Window {
@@ -417,6 +463,7 @@ pub fn list() -> Result<Vec<Open>, Refusal> {
         minimized,
         covered,
         elevated: bar.is_some(),
+        overlay: listed == Listed::Overlay,
         blocked_by,
       },
       path: process.path,

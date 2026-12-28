@@ -8,7 +8,7 @@ use tokio::sync::{Mutex as Lane, Notify};
 use tokio::time::{Instant, sleep_until};
 
 use crate::platform::Opened;
-use crate::wire::{Controller, Holder};
+use crate::wire::{Controller, Holder, Window};
 
 /// How long a window stays a controller's after its last call ends.
 pub const TURN: Duration = Duration::from_secs(15);
@@ -25,12 +25,20 @@ pub struct Registry {
 struct State {
   present: HashMap<String, Present>,
   // Kept past a controller's presence, so its next call goes on in the same window and tab.
-  remembered: HashMap<String, Opened>,
+  remembered: HashMap<String, Remembered>,
   turns: HashMap<String, Turn>,
   queues: HashMap<String, VecDeque<u64>>,
   lanes: HashMap<String, Arc<Lane<()>>>,
   tickets: u64,
   borrower: Option<String>,
+}
+
+struct Remembered {
+  opened: Opened,
+  /// Where the window covers a monitor, the one worked before it.
+  before: Option<Opened>,
+  /// Whether that one was gone back to and the controller not yet told.
+  returned: bool,
 }
 
 #[derive(Default)]
@@ -236,12 +244,53 @@ impl Registry {
     holders
   }
 
-  pub fn remember(&self, key: &str, opened: Opened) {
-    self.state().remembered.insert(key.to_owned(), opened);
+  /// Keep the window the controller works; one that `covers` a monitor keeps the one worked before it too.
+  pub fn remember(&self, key: &str, opened: Opened, covers: bool) {
+    let mut state = self.state();
+    let last = state.remembered.remove(key);
+    let before = last.filter(|_| covers).and_then(|last| match last.opened.window == opened.window {
+      true => last.before,
+      false => last.before.or(Some(last.opened)),
+    });
+    let remembered = Remembered {
+      opened,
+      before,
+      returned: false,
+    };
+    state.remembered.insert(key.to_owned(), remembered);
   }
 
   pub fn remembered(&self, key: &str) -> Option<Opened> {
-    self.state().remembered.get(key).cloned()
+    self.state().remembered.get(key).map(|remembered| remembered.opened.clone())
+  }
+
+  /// Whether the controller works a covering window with another to go back to.
+  pub fn covers(&self, key: &str) -> bool {
+    self.state().remembered.get(key).is_some_and(|remembered| remembered.before.is_some())
+  }
+
+  /// Go back to the window worked before a covering one that is no longer among `open`; whether it did.
+  pub fn go_back(&self, key: &str, open: &[Window]) -> bool {
+    let mut state = self.state();
+    let Some(remembered) = state.remembered.get_mut(key) else {
+      return false;
+    };
+    let stands = open.iter().any(|window| window.id == remembered.opened.window);
+    let Some(before) = remembered.before.take_if(|_| !stands) else {
+      return false;
+    };
+    remembered.opened = before;
+    remembered.returned = true;
+    true
+  }
+
+  /// Whether the controller was taken back to an earlier window since this was last asked.
+  pub fn returned(&self, key: &str) -> bool {
+    self
+      .state()
+      .remembered
+      .get_mut(key)
+      .is_some_and(|remembered| std::mem::take(&mut remembered.returned))
   }
 
   /// Take the real mouse and keyboard for the controller; never waited for.

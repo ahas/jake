@@ -461,6 +461,10 @@ implements and the rules every system shares; Windows is the one implemented, an
 
 - **One controller to a window.** Others wait their turn and are told who holds it; a controller still for two
   minutes is detached. The windows of the app itself are left out, so no controller reaches what lifts a cut.
+- **A window that lies over a whole monitor is listed too,** as `overlay`, though it is a tool window or has no
+  title, as a capture tool's choice of region is; one that lets clicks through and the desktop itself are left
+  out. It is pictured as that monitor, without the app's own cursors and notices. Once it has gone, the window
+  worked before it is chosen again and the answer says so.
 - **Windows are read by the app, controls and program starts by [Cua Driver](https://github.com/trycua/cua),** run
   as one child process per controller (the app started with `--control-engine`), so that a cut is the end of a
   process; one more is kept started for whoever next needs one. Each window has one Windows Graphics Capture stream that every controller shares. `open` goes on in an

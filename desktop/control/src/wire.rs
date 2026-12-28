@@ -263,6 +263,8 @@ pub struct Window {
   pub minimized: bool,
   pub covered: bool,
   pub elevated: bool,
+  /// Whether it lies over a whole monitor and is no program's ordinary window.
+  pub overlay: bool,
   /// The dialog that holds the window off, where one does.
   #[serde(skip_serializing_if = "Option::is_none")]
   pub blocked_by: Option<String>,

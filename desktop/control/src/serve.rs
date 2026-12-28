@@ -666,7 +666,7 @@ impl<P: Platform> Control<P> {
     match action {
       Action::Windows => {}
       Action::View => {
-        self.chosen(key)?;
+        self.chosen(key).await?;
       }
       Action::Done => self.registry.done(key),
       Action::Approve {
@@ -686,7 +686,7 @@ impl<P: Platform> Control<P> {
               window: window.clone(),
               tab: None,
             };
-            self.registry.remember(key, opened);
+            self.registry.remember(key, opened, false);
           }
           self.press_check(controller, &window, check, road).await
         }
@@ -698,16 +698,20 @@ impl<P: Platform> Control<P> {
         pressed?;
       }
       Action::Wait => {
-        let window = self.chosen(key)?.window;
-        // A screen that stays as it was is waited for no longer than asked, and is no failure.
-        if let Ok(settled) = timeout(wait, self.platform.settled(key, &window)).await {
-          settled?;
+        let window = self.chosen(key).await?.window;
+        // A screen that stays as it was is waited for no longer than asked, and is no failure. Nor is a covering
+        // window that goes while it is waited on.
+        if let Ok(Err(refusal)) = timeout(wait, self.platform.settled(key, &window)).await
+          && !self.uncovered(key).await?
+        {
+          return Err(refusal);
         }
       }
       Action::Window { id } => {
-        if !self.platform.windows().await?.iter().any(|window| window.id == *id) {
+        let open = self.platform.windows().await?;
+        let Some(covers) = open.iter().find(|window| window.id == *id).map(|window| window.overlay) else {
           return Err(Refusal::coded(Code::Stale, format!("No window {id} is open now.")));
-        }
+        };
         self.take(controller, id, wait).await?;
         // The window chosen again keeps the tab it was left on.
         if self.registry.remembered(key).is_none_or(|last| last.window != *id) {
@@ -715,7 +719,7 @@ impl<P: Platform> Control<P> {
             window: id.clone(),
             tab: None,
           };
-          self.registry.remember(key, opened);
+          self.registry.remember(key, opened, covers);
         }
       }
       Action::Open(target) => {
@@ -735,11 +739,13 @@ impl<P: Platform> Control<P> {
         // A window found may hand over to a new one, and one started may be one that was already open.
         let stood = before.iter().any(|window| window.id == opened.window);
         let how = if stood { Opening::Reused } else { Opening::New };
-        self.registry.remember(key, opened);
+        let open = self.platform.windows().await?;
+        let covers = open.iter().any(|window| window.id == opened.window && window.overlay);
+        self.registry.remember(key, opened, covers);
         return Ok(Some(how));
       }
       Action::Input(input) => {
-        let window = self.chosen(key)?.window;
+        let window = self.chosen(key).await?.window;
         self.take(controller, &window, wait).await?;
         let named = input.spots().iter().any(|spot| matches!(spot, Spot::Named { .. }));
         let (input, bare) = match named {
@@ -839,11 +845,22 @@ impl<P: Platform> Control<P> {
     }
   }
 
-  fn chosen(&self, key: &str) -> Result<Opened, Refusal> {
+  // The window the controller works: a covering one that has gone gives way to the one worked before it.
+  async fn chosen(&self, key: &str) -> Result<Opened, Refusal> {
+    self.uncovered(key).await?;
     self
       .registry
       .remembered(key)
       .ok_or_else(|| Refusal::plain("No window is chosen: choose one with window or open."))
+  }
+
+  // Whether the controller's covering window was found gone just now. The windows are listed only for one.
+  async fn uncovered(&self, key: &str) -> Result<bool, Refusal> {
+    if !self.registry.covers(key) {
+      return Ok(false);
+    }
+    let open = self.platform.windows().await?;
+    Ok(self.registry.go_back(key, &open))
   }
 
   async fn take(&self, controller: &Controller, window: &str, wait: Duration) -> Result<(), Refusal> {
@@ -942,11 +959,36 @@ impl<P: Platform> Control<P> {
   ) -> Result<(), Refusal> {
     let key = request.controller.key.as_str();
     self.check(key)?;
-    let (windows, ms) = timed(self.platform.windows()).await;
-    took.windows = ms;
-    answer.windows = windows?;
-    answer.holders = self.registry.holders();
-    answer.notes = self.platform.notes(key);
+    loop {
+      let (windows, ms) = timed(self.platform.windows()).await;
+      took.windows = ms;
+      answer.windows = windows?;
+      self.registry.go_back(key, &answer.windows);
+      answer.holders = self.registry.holders();
+      answer.notes.extend(self.platform.notes(key));
+      if self.registry.returned(key) {
+        let note =
+          "The window that covered the screen is gone, so the one worked before it is chosen again.";
+        answer.notes.push(note.to_owned());
+      }
+      let seen = self.see(request, acted, answer, took).await;
+      // A covering window may go while it is being looked at, and the one before it is looked at instead.
+      if seen.is_err() && self.uncovered(key).await? {
+        continue;
+      }
+      return seen;
+    }
+  }
+
+  // The chosen window as it stands, told with the list already in `answer`.
+  async fn see(
+    &self,
+    request: &Request,
+    acted: Option<Instant>,
+    answer: &mut Answer,
+    took: &mut Took,
+  ) -> Result<(), Refusal> {
+    let key = request.controller.key.as_str();
     // A caller that only lists the windows is shown none of them.
     let lists = |action: &Action| matches!(action, Action::Windows);
     if !request.actions.is_empty() && request.actions.iter().all(lists) {

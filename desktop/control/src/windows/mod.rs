@@ -38,7 +38,7 @@ pub use resident::engine_main;
 use crate::changes::{Feed, Kept, Watch};
 use crate::check;
 use crate::controls::{address_bar, bare, elements, web_document};
-use crate::input::{pointer_calls, unperformed, within};
+use crate::input::{Place, pointer_calls, unperformed, within};
 use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
 use crate::platform::{
@@ -110,6 +110,11 @@ impl Windows {
     locked(&self.focus).remove(controller);
     locked(&self.pointed).remove(controller);
     locked(&self.notes).remove(controller);
+  }
+
+  // The window's feed; the program's own drawings are kept out of a picture of the monitor under it.
+  async fn feed(&self, window: &str, hwnd: u64) -> Result<Arc<Feed>, Refusal> {
+    self.streams.feed(window, hwnd, || self.screen.unseen()).await
   }
 
   /// The window's current tab over the debugging protocol, noting where the person has that off.
@@ -226,10 +231,19 @@ impl Windows {
     if let Some(first) = on_screen.first().filter(|_| mode == "foreground") {
       borrow::travel(*first).await;
     }
+    // The engine counts a place from the window's frame, which the picture of a monitor need not begin at.
+    let [frame_left, frame_top, ..] = windows::frame(open.hwnd);
+    let framed: Vec<Place> = places
+      .iter()
+      .map(|place| Place {
+        at: [place.at[0] + left - frame_left, place.at[1] + top - frame_top],
+        token: place.token.clone(),
+      })
+      .collect();
     let mut target = input::named(open);
     target.insert("delivery_mode".to_owned(), json!(mode));
     let mut dragging = matches!(input, Input::Drag { .. }).then(|| input::Dragging::new(open.hwnd));
-    for (at, (tool, args)) in pointer_calls(input, &target, &places).into_iter().enumerate() {
+    for (at, (tool, args)) in pointer_calls(input, &target, &framed).into_iter().enumerate() {
       let args = Value::Object(args);
       let mut done =
         self.engines.call(controller, tool, args.clone(), generation).await.map_err(unperformed);
@@ -574,7 +588,7 @@ impl Desktop for Windows {
     let (hwnd, _) = windows::parse(window)?;
     let feed = match windows::minimized(hwnd) {
       true => None,
-      false => self.streams.feed(window, hwnd).await.ok(),
+      false => self.feed(window, hwnd).await.ok(),
     };
     if let Some(feed) = &feed {
       feed.first().await;
@@ -605,7 +619,7 @@ impl Screen for Windows {
 
   async fn watch(&self, controller: &str, window: &str, over: Option<Rect>) -> Option<Self::Watch> {
     let (hwnd, _) = windows::parse(window).ok()?;
-    let feed = self.streams.feed(window, hwnd).await.ok()?;
+    let feed = self.feed(window, hwnd).await.ok()?;
     let watch = feed.watch(over).await;
     if watch.is_none() && over.is_none() {
       self.note(
@@ -623,7 +637,7 @@ impl Screen for Windows {
 
   async fn settled(&self, controller: &str, window: &str) -> Result<(), Refusal> {
     let (hwnd, _) = windows::parse(window)?;
-    self.streams.feed(window, hwnd).await?.settled(controller).await
+    self.feed(window, hwnd).await?.settled(controller).await
   }
 
   async fn still(&self, window: &str, since: Option<Instant>) -> Result<(), Refusal> {
@@ -632,7 +646,7 @@ impl Screen for Windows {
     if windows::minimized(hwnd) {
       return Ok(());
     }
-    self.streams.feed(window, hwnd).await?.still(since).await
+    self.feed(window, hwnd).await?.still(since).await
   }
 
   async fn pictures(&self, controller: &str, window: &str, whole: bool) -> Result<Pictures, Refusal> {
@@ -642,7 +656,7 @@ impl Screen for Windows {
     if windows::minimized(hwnd) {
       return Ok(Pictures::default());
     }
-    self.streams.feed(window, hwnd).await?.pictures(controller, whole).await
+    self.feed(window, hwnd).await?.pictures(controller, whole).await
   }
 }
 

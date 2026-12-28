@@ -1,6 +1,8 @@
 // One Windows Graphics Capture stream per window, shared by every controller; its pictures never leave the PC.
+// A window that covers a monitor is pictured as that monitor, which shows what lies under it too.
 
 use std::collections::HashMap;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -8,12 +10,15 @@ use image::RgbImage;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
+use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
-  ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
+  ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, GraphicsCaptureItemType,
   MinimumUpdateIntervalSettings, SecondaryWindowSettings, Settings,
 };
 use windows_capture::window::Window;
 
+use super::screen::Unseen;
+use super::windows;
 use crate::changes::Feed;
 use crate::platform::Refusal;
 
@@ -39,7 +44,16 @@ impl GraphicsCaptureApiHandler for Reader {
   }
 
   // Every frame is taken: a skipped one could be the last before the window goes still.
-  fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> Result<(), Self::Error> {
+  fn on_frame_arrived(
+    &mut self,
+    frame: &mut Frame,
+    capture: InternalCaptureControl,
+  ) -> Result<(), Self::Error> {
+    // A monitor's stream does not end with the window over it.
+    if self.feed.closed() {
+      capture.stop();
+      return Ok(());
+    }
     let buffer = frame.buffer()?;
     let (width, height) = (buffer.width(), buffer.height());
     let pixels = buffer.as_nopadding_buffer(&mut self.scratch);
@@ -64,6 +78,10 @@ impl GraphicsCaptureApiHandler for Reader {
 struct Stream {
   feed: Arc<Feed>,
   control: CaptureControl<Reader, Failure>,
+  /// The monitor pictured in the window's place.
+  monitor: Option<usize>,
+  /// Dropped with the stream, which ends the watch on a covering window.
+  _watched: Option<mpsc::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -85,7 +103,26 @@ fn ended(stream: &Stream) -> bool {
   stream.feed.closed() || stream.control.is_finished()
 }
 
-fn start(hwnd: u64) -> Result<Stream, Failure> {
+// A monitor's stream goes on after the window over it has gone, so the window is watched for that. The program's
+// own drawings stay out of the picture until then, or each move of a cursor would read as a change.
+fn watch(hwnd: u64, feed: Arc<Feed>, unseen: Option<Unseen>) -> mpsc::Sender<()> {
+  let (watched, dropped) = mpsc::channel();
+  std::thread::spawn(move || {
+    let _unseen = unseen;
+    while dropped.recv_timeout(INTERVAL) == Err(RecvTimeoutError::Timeout) {
+      if windows::covering(hwnd).is_none() {
+        feed.close();
+        return;
+      }
+    }
+  });
+  watched
+}
+
+fn settings<T: TryInto<GraphicsCaptureItemType>>(
+  item: T,
+  feed: &Arc<Feed>,
+) -> Result<Settings<Arc<Feed>, T>, Failure> {
   let cursor = if GraphicsCaptureApi::is_cursor_settings_supported()? {
     CursorCaptureSettings::WithoutCursor
   } else {
@@ -101,35 +138,62 @@ fn start(hwnd: u64) -> Result<Stream, Failure> {
   } else {
     MinimumUpdateIntervalSettings::Default
   };
-  let feed = Arc::new(Feed::default());
-  let settings = Settings::new(
-    Window::from_raw_hwnd(hwnd as usize as *mut std::ffi::c_void),
+  Ok(Settings::new(
+    item,
     cursor,
     border,
     SecondaryWindowSettings::Default,
     interval,
     DirtyRegionSettings::Default,
     ColorFormat::Rgba8,
-    Arc::clone(&feed),
-  );
-  let control = Reader::start_free_threaded(settings)?;
-  Ok(Stream { feed, control })
+    Arc::clone(feed),
+  ))
+}
+
+fn start(hwnd: u64, monitor: Option<usize>, unseen: Option<Unseen>) -> Result<Stream, Failure> {
+  let feed = Arc::new(Feed::default());
+  let control = match monitor {
+    Some(monitor) => {
+      let monitor = Monitor::from_raw_hmonitor(monitor as *mut std::ffi::c_void);
+      Reader::start_free_threaded(settings(monitor, &feed)?)?
+    }
+    None => {
+      let window = Window::from_raw_hwnd(hwnd as usize as *mut std::ffi::c_void);
+      Reader::start_free_threaded(settings(window, &feed)?)?
+    }
+  };
+  let _watched = monitor.map(|_| watch(hwnd, Arc::clone(&feed), unseen));
+  Ok(Stream {
+    feed,
+    control,
+    monitor,
+    _watched,
+  })
 }
 
 impl Streams {
-  /// The window's feed, its stream started where none runs.
-  pub async fn feed(&self, window: &str, hwnd: u64) -> Result<Arc<Feed>, Refusal> {
+  /// The window's feed, its stream started where none runs. `unseen` keeps the program's drawings out of a
+  /// monitor's picture, and is asked for where the window covers one.
+  pub async fn feed(
+    &self,
+    window: &str,
+    hwnd: u64,
+    unseen: impl FnOnce() -> Option<Unseen>,
+  ) -> Result<Arc<Feed>, Refusal> {
+    let monitor = windows::covering(hwnd).map(|(monitor, _)| monitor as usize);
+    let unseen = monitor.and_then(|_| unseen());
     let open = Arc::clone(&self.open);
     let window = window.to_owned();
     let started = tokio::task::spawn_blocking(move || {
       let mut streams = locked(&open);
-      if streams.get(&window).is_some_and(ended) {
+      // A window that began or stopped covering its monitor is pictured anew.
+      if streams.get(&window).is_some_and(|stream| ended(stream) || stream.monitor != monitor) {
         streams.remove(&window).into_iter().for_each(stop);
       }
       if let Some(stream) = streams.get(&window) {
         return Ok(Arc::clone(&stream.feed));
       }
-      let stream = start(hwnd)?;
+      let stream = start(hwnd, monitor, unseen)?;
       let feed = Arc::clone(&stream.feed);
       streams.insert(window, stream);
       Ok::<_, Failure>(feed)

@@ -53,6 +53,9 @@ struct Pc {
   late: Arc<Mutex<Vec<Element>>>,
   /// Where each click went.
   places: Arc<Mutex<Vec<String>>>,
+  /// Whether window `cover` lies over the screen, and whether it goes as its picture is waited for.
+  covered: Arc<AtomicBool>,
+  closing: Arc<AtomicBool>,
 }
 
 impl Pc {
@@ -102,10 +105,12 @@ impl Desktop for Pc {
 
   async fn windows(&self) -> Result<Vec<Window>, Refusal> {
     let started = self.started.load(Ordering::Relaxed).then_some("three");
+    let cover = self.covered.load(Ordering::Relaxed).then_some("cover");
     Ok(
       ["one", "two", "game", "dead", "web"]
         .into_iter()
         .chain(started)
+        .chain(cover)
         .map(|id| Window {
           id: id.into(),
           program: "editor".into(),
@@ -114,6 +119,7 @@ impl Desktop for Pc {
           minimized: false,
           covered: false,
           elevated: false,
+          overlay: id == "cover",
           blocked_by: None,
         })
         .collect(),
@@ -163,8 +169,12 @@ impl Screen for Pc {
     Ok(())
   }
 
-  async fn still(&self, _: &str, since: Option<Instant>) -> Result<(), Refusal> {
+  async fn still(&self, window: &str, since: Option<Instant>) -> Result<(), Refusal> {
     self.waits.lock().unwrap().push(since);
+    if window == "cover" && self.closing.load(Ordering::Relaxed) {
+      self.covered.store(false, Ordering::Relaxed);
+      return Err(Refusal::plain("The window closed."));
+    }
     Ok(())
   }
 
@@ -318,6 +328,26 @@ fn typing(window: &str, texts: &[&str]) -> Value {
   let mut actions = vec![json!({ "kind": "window", "id": window })];
   actions.extend(texts.iter().map(|text| json!({ "kind": "type", "text": text })));
   Value::Array(actions)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_covering_window_that_goes_gives_way_to_the_one_worked_before_it() {
+  let app = app_on(kept("cover"));
+  app.ask("a", typing("one", &["first"])).await;
+  app.pc.covered.store(true, Ordering::Relaxed);
+  let over = app.ask("a", typing("cover", &["over"])).await;
+  assert_eq!(over["window"]["id"], "cover", "{over}");
+
+  app.pc.covered.store(false, Ordering::Relaxed);
+  let back = app.ask("a", json!([{ "kind": "type", "text": "under" }])).await;
+  assert_eq!((&back["ok"], &back["window"]["id"]), (&json!(true), &json!("one")), "{back}");
+  assert_eq!(back["holders"][0]["window"], "one");
+  assert_eq!(back["notes"].as_array().map(Vec::len), Some(1), "{back}");
+
+  app.pc.covered.store(true, Ordering::Relaxed);
+  app.pc.closing.store(true, Ordering::Relaxed);
+  let gone = app.ask("a", typing("cover", &["last"])).await;
+  assert_eq!((&gone["ok"], &gone["window"]["id"]), (&json!(true), &json!("one")), "{gone}");
 }
 
 #[tokio::test(start_paused = true)]
