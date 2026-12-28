@@ -591,11 +591,15 @@ describe("the PC's controls on a Linux host under WSL", () => {
 
   const answered = (id: string) => Buffer.concat(connection.all((f) => f.id === id && f.type === "stream-data").map(bytesOf)).toString();
 
+  function say(id: string, line: string, seq: number): void {
+    const sent = Buffer.from(line);
+    connection.send({ type: "stream-data", id, seq, chunk: { bytes: sent.length, base64: sent.toString("base64") } });
+  }
+
   async function send(id: string, request: string): Promise<void> {
     connection.send({ type: "stream-open", id, port: 7575 });
     await connection.next((f) => f.id === id && f.type === "stream-opened", `${id} opened`);
-    const sent = Buffer.from(request);
-    connection.send({ type: "stream-data", id, seq: 0, chunk: { bytes: sent.length, base64: sent.toString("base64") } });
+    say(id, request, 0);
   }
 
   async function closed(id: string): Promise<string> {
@@ -608,7 +612,8 @@ describe("the PC's controls on a Linux host under WSL", () => {
     return closed(id);
   }
 
-  // A relay that serves: `hold` is answered once the fifo is written to, `never` not at all, `die` ends it.
+  // A relay that serves: `hold` is answered once the fifo is written to, `never` not at all, `die` ends it; a
+  // live request gets two pictures, and its `act` the last answer.
   function lay(version: string, { mode = 0o755, gate = "" } = {}): void {
     mkdirSync(join(control, version), { recursive: true });
     const script = `#!/bin/sh
@@ -623,6 +628,9 @@ while IFS= read -r line; do
   echo "${version} got $request" >> '${log}'
   case $request in
     die) exit 1 ;;
+    *'"live":"watch"'*) printf '%s {"live":"frame","n":%s}\\n' "$number" 1 "$number" 2 ;;
+    *'"live":"seen"'*) ;;
+    *'"live":"act"'*) printf '%s {"ok":true}\\n' "$number" ;;
     never) ;;
     hold) (read -r go < '${fifo}'; printf '%s held by ${version}\\n' "$number") & ;;
     *) printf '%s ${version} took %s\\n' "$number" "$request" ;;
@@ -648,6 +656,17 @@ echo "${version} ended" >> '${log}'
     use("v2");
     expect(await Promise.all([ask("c2", "two\n"), ask("c3", "three\n")])).toEqual(["v2 took two\n", "v2 took three\n"]);
     expect(logged().filter((line) => line === "v2 up")).toHaveLength(1);
+  });
+
+  test("carries the lines of a live call both ways and closes it at the answer that is not live", async () => {
+    const [watch, seen, act] = ['{"live":"watch"}', '{"live":"seen"}', '{"live":"act"}'];
+    const pictures = '{"live":"frame","n":1}\n{"live":"frame","n":2}\n';
+    // The line behind the request comes in one piece with it and is not lost.
+    await send("l1", `${watch}\n${seen}\n`);
+    await until("both pictures", () => answered("l1") === pictures);
+    say("l1", `${act}\n`, 1);
+    expect(await closed("l1")).toBe(`${pictures}{"ok":true}\n`);
+    expect(logged().filter((line) => line.startsWith('v2 got {"live"'))).toEqual([watch, seen, act].map((line) => `v2 got ${line}`));
   });
 
   test("moves to the version current.txt names, letting the relay before it finish and end", async () => {

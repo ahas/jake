@@ -14,7 +14,8 @@ use tokio::io::{
 use tokio::net::{TcpListener, TcpStream};
 
 /// A PC where each link answers with the next of `answers`, breaks without one for none, or for `hold` stays
-/// silent until it is let go.
+/// silent until it is let go. A `live` one sends a picture, tells back each line it takes, and answers
+/// `engine-outdated` at `end`.
 #[derive(Default)]
 struct Pc {
   answers: Mutex<Vec<Option<&'static str>>>,
@@ -38,7 +39,20 @@ impl Pc {
         return;
       }
       sent.fetch_add(1, Ordering::Relaxed);
-      if answer == Some("hold") {
+      if answer == Some("live") {
+        let mut far = far.into_inner();
+        let (from, mut to) = tokio::io::split(&mut far);
+        let mut from = BufReader::new(from).lines();
+        let _ = to.write_all(b"{\"live\":\"frame\"}\n").await;
+        while let Ok(Some(said)) = from.next_line().await {
+          if said.contains("end") {
+            let _ = to.write_all(format!("{}\n", json!({ "code": "engine-outdated" })).as_bytes()).await;
+            return;
+          }
+          let _ = to.write_all(format!("{{\"live\":\"took\",\"said\":{said}}}\n").as_bytes()).await;
+        }
+        let_go.fetch_add(1, Ordering::Relaxed);
+      } else if answer == Some("hold") {
         let _ = far.read_line(&mut line).await;
         let_go.fetch_add(1, Ordering::Relaxed);
       } else if let Some(code) = answer {
@@ -261,4 +275,59 @@ async fn a_served_request_whose_link_breaks_is_not_sent_again() {
   served.ask(2).await;
   assert_eq!(served.line().await, format!("2 {}", json!({ "code": "done" })));
   assert_eq!(pc.sent.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lines_of_two_live_calls_reach_each_its_own_link_until_its_caller_leaves() {
+  let pc = Arc::new(pc(true, &[Some("live"), Some("live")]));
+  let mut served = Served::by(&pc).await;
+  for number in [1, 2] {
+    served.ask(number).await;
+    assert_eq!(served.line().await, format!("{number} {{\"live\":\"frame\"}}"));
+  }
+  // A tool may put `live` anywhere in its line.
+  for (number, said) in [(2, r#"{"live":"act","id":2}"#), (1, r#"{"frame":1,"live":"seen"}"#)] {
+    served.send(&format!("{number} {said}")).await;
+    assert_eq!(served.line().await, format!("{number} {{\"live\":\"took\",\"said\":{said}}}"));
+  }
+
+  served.send(r#"2 {"live":"end"}"#).await;
+  assert_eq!(served.line().await, format!("2 {}", json!({ "code": "engine-outdated" })));
+  // What comes for a call that has ended asks for nothing, and one that watched is not asked again.
+  served.send(r#"2 {"frame":1,"live":"seen"}"#).await;
+  served.send("1").await;
+  assert_eq!(served.line().await, "1");
+  reaches(&pc.let_go, 1).await;
+  assert_eq!((pc.sent.load(Ordering::Relaxed), pc.started.load(Ordering::Relaxed)), (2, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_call_alone_carries_lines_both_ways_and_ends_at_the_answer_that_is_not_live() {
+  let pc = pc(true, &[Some("live"), Some("done")]);
+  let (near, far) = tokio::io::duplex(4096);
+  let (reader, writer) = tokio::io::split(far);
+  let (from, mut to) = tokio::io::split(near);
+  let caller = async {
+    let mut from = BufReader::new(from).lines();
+    // The line behind the request is read with it and still reaches the engine.
+    to.write_all(b"{\"engine\":\"new\"}\n{\"live\":\"seen\"}\n").await.unwrap();
+    let mut heard = Vec::new();
+    for _ in 0..2 {
+      heard.push(from.next_line().await.unwrap().unwrap());
+    }
+    to.write_all(b"{\"live\":\"end\"}\n").await.unwrap();
+    heard.push(from.next_line().await.unwrap().unwrap());
+    to.shutdown().await.unwrap();
+    heard
+  };
+  let (heard, ()) = tokio::join!(caller, carry(&pc, "new", BufReader::new(reader), writer));
+  assert_eq!(
+    heard,
+    [
+      r#"{"live":"frame"}"#.to_owned(),
+      r#"{"live":"took","said":{"live":"seen"}}"#.to_owned(),
+      json!({ "code": "engine-outdated" }).to_string(),
+    ]
+  );
+  assert_eq!(pc.sent.load(Ordering::Relaxed), 1);
 }

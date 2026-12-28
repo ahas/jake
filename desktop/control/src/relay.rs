@@ -18,7 +18,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
 use crate::platform::Refusal;
-use crate::wire::{Answer, Code};
+use crate::wire::{Answer, Code, LIVE_LINE};
 
 /// How long a caller is waited for, to connect and to send a line.
 const CALLER_MOST: Duration = Duration::from_secs(60);
@@ -100,8 +100,9 @@ pub async fn admit(
   (first.trim_ascii_end() == token.as_bytes()).then_some((reader, writer))
 }
 
-/// Carry the caller's one request and its answer. A caller that leaves takes its connection to the engine with
-/// it, and a connection that breaks under a request sent ends with no answer, since what ran is not known.
+/// Carry the caller's one request and its answer, and between them the lines a live call sends each way. A
+/// caller that leaves takes its connection to the engine with it, and a connection that breaks under a request
+/// sent ends with no answer, since what ran is not known.
 pub async fn carry<H: Host>(
   host: &H,
   version: &str,
@@ -117,19 +118,20 @@ pub async fn carry<H: Host>(
       "The engine here is another version than asked for; nothing was done.",
     )))
   } else {
-    deliver(host, &request, &mut caller).await
+    deliver(host, &request, &mut caller, &mut back).await
   };
   let Some(answer) = answer else {
     return;
   };
-  if back.write_all(&answer).await.is_ok() && back.shutdown().await.is_ok() {
+  if write(&mut back, &answer).await.is_ok() && back.shutdown().await.is_ok() {
     let _ = timeout(CLOSE_MOST, gone(&mut caller)).await;
   }
 }
 
 /// Carry many callers' requests over one input and output, after a line saying `@@ready`. A line in is
-/// `<number> <request>`, or the number alone once that caller has left; a line out is `<number> <answer>`, or
-/// the number alone where there is none. The end of the input is every caller leaving.
+/// `<number> <line>`: a number's first is its request, and those after go to that call while it runs. The number
+/// alone says that caller has left. A line out is `<number> <line>`, of which the last does not start as a live
+/// line does, or the number alone where there is no answer. The end of the input is every caller leaving.
 pub async fn serve<H: Host + Send + 'static>(
   host: Arc<H>,
   version: &str,
@@ -140,8 +142,8 @@ pub async fn serve<H: Host + Send + 'static>(
   let version: Arc<str> = version.into();
   let (told, mut answers) = mpsc::unbounded_channel::<Vec<u8>>();
   let taken = async move {
-    // Dropping a caller's sender is that caller leaving.
-    let mut staying = HashMap::<u64, oneshot::Sender<()>>::new();
+    // Dropping a caller's senders is that caller leaving.
+    let mut staying = HashMap::<u64, Staying>::new();
     loop {
       let mut line = Vec::new();
       let mut bounded = (&mut input).take(NUMBER_MOST + REQUEST_MOST);
@@ -155,19 +157,26 @@ pub async fn serve<H: Host + Send + 'static>(
         staying.remove(&number);
         continue;
       }
-      staying.retain(|_, stays| !stays.is_closed());
+      staying.retain(|_, stays| !stays.left.is_closed());
+      if let Some(stays) = staying.get(&number) {
+        // One that ends as this is sent takes no more of it.
+        let _ = stays.lines.send(request.to_vec());
+        continue;
+      }
+      // A live call's line that comes after its call has ended asks for nothing.
+      if late(request) {
+        continue;
+      }
       let (stays, left) = oneshot::channel();
-      staying.insert(number, stays);
+      let (lines, more) = mpsc::unbounded_channel();
+      staying.insert(number, Staying { lines, left: stays });
       let (host, version, told) = (Arc::clone(&host), Arc::clone(&version), told.clone());
       let request = request.to_vec();
       tokio::spawn(async move {
-        let mut answered = format!("{number} ").into_bytes();
-        match carried(&*host, &version, request, left).await {
-          Some(answer) => answered.extend(answer),
-          None => answered = format!("{number}\n").into_bytes(),
+        if !carried(&*host, &version, number, request, more, left, &told).await {
+          // The receiver stands until every sender is gone.
+          let _ = told.send(format!("{number}\n").into_bytes());
         }
-        // The receiver stands until every sender is gone.
-        let _ = told.send(answered);
       });
     }
   };
@@ -184,30 +193,74 @@ pub async fn serve<H: Host + Send + 'static>(
   tokio::join!(taken, given).1
 }
 
-// One numbered request carried as a caller of its own, over a pipe in memory.
+// A call under way on a serving relay.
+struct Staying {
+  lines: mpsc::UnboundedSender<Vec<u8>>,
+  left: oneshot::Sender<()>,
+}
+
+// One numbered call carried as a caller of its own, over a pipe in memory; whether it was answered.
 async fn carried<H: Host>(
   host: &H,
   version: &str,
+  number: u64,
   request: Vec<u8>,
+  mut more: mpsc::UnboundedReceiver<Vec<u8>>,
   left: oneshot::Receiver<()>,
-) -> Option<Vec<u8>> {
+  told: &mpsc::UnboundedSender<Vec<u8>>,
+) -> bool {
   let (near, far) = tokio::io::duplex(PIPE);
   let (reader, writer) = tokio::io::split(far);
   let caller = async move {
-    let (mut from, mut to) = tokio::io::split(near);
-    let talk = async {
-      to.write_all(&request).await.ok()?;
-      let mut answer = Vec::new();
-      from.read_to_end(&mut answer).await.ok()?;
-      (!answer.is_empty()).then_some(answer)
+    let (from, mut to) = tokio::io::split(near);
+    let up = async {
+      let mut next = Some(request);
+      while let Some(line) = next {
+        if to.write_all(&line).await.is_err() {
+          break;
+        }
+        next = more.recv().await;
+      }
+      // Only `left` says the caller is gone, and the answer may still wait to be read.
+      std::future::pending::<()>().await;
+    };
+    let down = async {
+      let mut from = BufReader::new(from);
+      loop {
+        let mut line = Vec::new();
+        if from.read_until(b'\n', &mut line).await.is_err() || !line.ends_with(b"\n") {
+          return false;
+        }
+        let last = !live(&line);
+        let _ = told.send([format!("{number} ").into_bytes(), line].concat());
+        if last {
+          return true;
+        }
+      }
     };
     tokio::select! {
       biased;
-      _ = left => None,
-      answer = talk => answer,
+      _ = left => false,
+      () = up => false,
+      answered = down => answered,
     }
   };
   tokio::join!(caller, carry(host, version, BufReader::new(reader), writer)).0
+}
+
+// Whether the line is one of a live call's but its last answer.
+fn live(line: &[u8]) -> bool {
+  line.starts_with(LIVE_LINE.as_bytes())
+}
+
+// Whether the line is one a caller sends while it watches, read by its `live` in any place of the object.
+fn late(line: &[u8]) -> bool {
+  #[derive(Deserialize)]
+  struct Said {
+    #[serde(rename = "live")]
+    _live: String,
+  }
+  serde_json::from_slice::<Said>(line).is_ok()
 }
 
 // A whole line's number and what follows it; none where it is not one.
@@ -223,16 +276,18 @@ async fn write(to: &mut (impl AsyncWrite + Unpin), line: &[u8]) -> io::Result<()
   to.flush().await
 }
 
+// The last answer to the request; the lines before it have gone to `back`.
 async fn deliver<H: Host>(
   host: &H,
   request: &[u8],
-  caller: &mut (impl AsyncRead + Unpin),
+  caller: &mut (impl AsyncBufRead + Unpin),
+  back: &mut (impl AsyncWrite + Unpin),
 ) -> Option<Vec<u8>> {
   let mut resent = false;
   loop {
     let opened = tokio::select! {
       biased;
-      () = gone(caller) => return None,
+      () = closed(caller) => return None,
       opened = host.open() => opened,
     };
     let link = match opened {
@@ -248,9 +303,9 @@ async fn deliver<H: Host>(
       Ok(link) => link,
       Err(refusal) => return Some(refused(refusal)),
     };
-    let answer = exchange(link, request, caller).await?;
+    let (answer, watched) = exchange(link, request, caller, back).await?;
     // Nothing was done: the engine that said so is leaving, and the next one is asked once.
-    if resent || !outdated(&answer) {
+    if resent || watched || !outdated(&answer) {
       return Some(answer);
     }
     resent = true;
@@ -258,22 +313,52 @@ async fn deliver<H: Host>(
   }
 }
 
+// The engine's last answer, and whether any live line went to the caller before it.
 async fn exchange(
   link: impl AsyncRead + AsyncWrite + Unpin,
   request: &[u8],
-  caller: &mut (impl AsyncRead + Unpin),
-) -> Option<Vec<u8>> {
-  let mut link = BufReader::new(link);
-  let talk = async {
-    link.write_all(request).await.ok()?;
-    let mut answer = Vec::new();
-    link.read_until(b'\n', &mut answer).await.ok()?;
-    answer.ends_with(b"\n").then_some(answer)
+  caller: &mut (impl AsyncBufRead + Unpin),
+  back: &mut (impl AsyncWrite + Unpin),
+) -> Option<(Vec<u8>, bool)> {
+  let (from, mut to) = tokio::io::split(link);
+  // Resolves where nothing is to be answered: the caller left, or its request did not go.
+  let up = async {
+    if to.write_all(request).await.is_err() {
+      return;
+    }
+    loop {
+      // Only the first line is waited for in a set time: a caller says nothing while the engine waits for it.
+      let mut line = Vec::new();
+      let read = (&mut *caller).take(REQUEST_MOST).read_until(b'\n', &mut line).await;
+      if read.is_err() || !line.ends_with(b"\n") {
+        return;
+      }
+      if to.write_all(&line).await.is_err() {
+        // The last answer may still wait to be read.
+        std::future::pending::<()>().await;
+      }
+    }
+  };
+  let down = async {
+    let mut from = BufReader::new(from);
+    let mut watched = false;
+    loop {
+      let mut line = Vec::new();
+      from.read_until(b'\n', &mut line).await.ok()?;
+      if !line.ends_with(b"\n") {
+        return None;
+      }
+      if !live(&line) {
+        return Some((line, watched));
+      }
+      watched = true;
+      write(back, &line).await.ok()?;
+    }
   };
   tokio::select! {
     biased;
-    () = gone(caller) => None,
-    answer = talk => answer,
+    () = up => None,
+    answer = down => answer,
   }
 }
 
@@ -283,6 +368,13 @@ async fn line(reader: &mut (impl AsyncBufRead + Unpin), most: u64) -> Option<Vec
   let mut bounded = reader.take(most);
   let read = timeout(CALLER_MOST, bounded.read_until(b'\n', &mut line)).await;
   (matches!(read, Ok(Ok(_))) && line.ends_with(b"\n")).then_some(line)
+}
+
+// Resolves once the caller has closed its side, taking nothing it sent; never while something of it waits.
+async fn closed(caller: &mut (impl AsyncBufRead + Unpin)) {
+  if caller.fill_buf().await.is_ok_and(|waiting| !waiting.is_empty()) {
+    std::future::pending::<()>().await;
+  }
 }
 
 // Resolves once the caller has closed its side.

@@ -10,11 +10,11 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio::io::{
-  AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+  AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
   DuplexStream,
 };
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{OnceCell, mpsc, oneshot};
+use tokio::sync::{OnceCell, mpsc};
 use tokio::time::timeout;
 
 use crate::platform::Platform;
@@ -27,6 +27,8 @@ const ASK_MOST: Duration = Duration::from_secs(30);
 /// How long a caller is given to send its request.
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 const REQUEST_MOST: u64 = 1024 * 1024;
+/// What every line of a live call but its last starts with (`desktop/control/src/wire.rs`).
+const LIVE_LINE: &[u8] = b"{\"live\":";
 /// How long a started relay is given to say it is ready.
 const READY_MOST: Duration = Duration::from_secs(60);
 /// How long a relay whose input closed is given to end by itself, so a start it has under way is cleared up.
@@ -48,7 +50,9 @@ struct Relay {
 }
 
 enum Call {
-  Asks(u64, Vec<u8>, oneshot::Sender<Vec<u8>>),
+  Asks(u64, Vec<u8>, mpsc::UnboundedSender<Vec<u8>>),
+  /// A further line of a call under way.
+  Says(u64, Vec<u8>),
   Left(u64),
 }
 
@@ -84,7 +88,9 @@ pub fn served() -> Option<mpsc::UnboundedSender<DuplexStream>> {
 
 impl Relays {
   async fn carry(&self, stream: DuplexStream) {
-    let (mut from, mut to) = tokio::io::split(stream);
+    let (from, mut to) = tokio::io::split(stream);
+    // One reader to the end, so nothing read ahead of the request is lost.
+    let mut from = BufReader::new(from);
     // Read before a relay is looked for, so the caller's sending does not fail on a stream already closed.
     let Some(request) = request_line(&mut from).await else {
       return;
@@ -229,7 +235,7 @@ async fn keep(
   mut stdout: BufReader<ChildStdout>,
   mut calls: mpsc::UnboundedReceiver<Call>,
 ) {
-  let waiting = Arc::new(Mutex::new(HashMap::<u64, oneshot::Sender<Vec<u8>>>::new()));
+  let waiting = Arc::new(Mutex::new(HashMap::<u64, mpsc::UnboundedSender<Vec<u8>>>::new()));
   let asked = Arc::clone(&waiting);
   let taken = async move {
     while let Some(call) = calls.recv().await {
@@ -237,6 +243,12 @@ async fn keep(
         Call::Asks(number, request, back) => {
           asked.lock().unwrap_or_else(PoisonError::into_inner).insert(number, back);
           [format!("{number} ").into_bytes(), request].concat()
+        }
+        Call::Says(number, line) => {
+          if !asked.lock().unwrap_or_else(PoisonError::into_inner).contains_key(&number) {
+            continue;
+          }
+          [format!("{number} ").into_bytes(), line].concat()
         }
         Call::Left(number) => {
           asked.lock().unwrap_or_else(PoisonError::into_inner).remove(&number);
@@ -260,10 +272,20 @@ async fn keep(
       let Some(number) = std::str::from_utf8(digits).ok().and_then(|digits| digits.parse().ok()) else {
         break;
       };
-      let back = waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&number);
       // A number with nothing after it has no answer, which dropping the way back tells.
-      if let (Some(back), Some(space)) = (back, space) {
-        let _ = back.send(line.split_off(space + 1));
+      let said = space.map(|space| line.split_off(space + 1));
+      let mut waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+      match said {
+        Some(said) if said.starts_with(LIVE_LINE) => {
+          if let Some(back) = waiting.get(&number) {
+            let _ = back.send(said);
+          }
+        }
+        said => {
+          if let (Some(back), Some(said)) = (waiting.remove(&number), said) {
+            let _ = back.send(said);
+          }
+        }
       }
     }
   };
@@ -274,49 +296,66 @@ async fn keep(
   let _ = timeout(END_MOST, child.wait()).await;
 }
 
+// One call over the relay: the caller's lines go to it and its lines back, until the answer that is not live.
 async fn ask(
   relay: &Relay,
   number: u64,
   request: Vec<u8>,
-  from: &mut (impl AsyncRead + Unpin),
+  from: &mut (impl AsyncBufRead + Unpin),
   to: &mut (impl AsyncWrite + Unpin),
 ) {
-  let left = async {
-    let mut rest = [0; 256];
-    while !matches!(from.read(&mut rest).await, Ok(0) | Err(_)) {}
-  };
-  tokio::pin!(left);
   // A caller that left while the relay came up has nothing sent for it.
   tokio::select! {
     biased;
-    () = &mut left => return,
+    true = async { from.fill_buf().await.map_or(true, <[u8]>::is_empty) } => return,
     () = std::future::ready(()) => {}
   }
-  let (back, answer) = oneshot::channel();
+  let (back, mut answers) = mpsc::unbounded_channel();
   if relay.calls.send(Call::Asks(number, request, back)).is_err() {
     let _ = to.shutdown().await;
     return;
   }
-  tokio::select! {
-    biased;
-    answer = answer => {
-      let sent = match answer {
-        Ok(answer) => to.write_all(&answer).await,
-        Err(_) => Ok(()),
+  // Resolves once the caller has left: it closed, or sent what is no whole line.
+  let said = async {
+    loop {
+      let mut line = Vec::new();
+      let read = (&mut *from).take(REQUEST_MOST).read_until(b'\n', &mut line).await;
+      if read.is_err() || !line.ends_with(b"\n") {
+        return;
+      }
+      // A relay that ended takes nothing more, which the channel of its answers tells.
+      let _ = relay.calls.send(Call::Says(number, line));
+    }
+  };
+  let answered = async {
+    while let Some(answer) = answers.recv().await {
+      let sent = match to.write_all(&answer).await {
+        Ok(()) => to.flush().await,
+        failed => failed,
       };
-      if sent.is_ok() {
-        let _ = to.shutdown().await;
+      if sent.is_err() {
+        return false;
+      }
+      if !answer.starts_with(LIVE_LINE) {
+        break;
       }
     }
-    () = &mut left => {
-      let _ = relay.calls.send(Call::Left(number));
-    }
+    let _ = to.shutdown().await;
+    true
+  };
+  let answered = tokio::select! {
+    biased;
+    answered = answered => answered,
+    () = said => false,
+  };
+  if !answered {
+    let _ = relay.calls.send(Call::Left(number));
   }
 }
 
-async fn request_line(from: &mut (impl AsyncRead + Unpin)) -> Option<Vec<u8>> {
+async fn request_line(from: &mut (impl AsyncBufRead + Unpin)) -> Option<Vec<u8>> {
   let mut request = Vec::new();
-  let mut bounded = BufReader::new(from).take(REQUEST_MOST);
+  let mut bounded = from.take(REQUEST_MOST);
   let read = timeout(REQUEST_WAIT, bounded.read_until(b'\n', &mut request)).await;
   (matches!(read, Ok(Ok(_))) && request.ends_with(b"\n")).then_some(request)
 }

@@ -619,7 +619,9 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   answers there. The agent advertises such a port beside the configured ones.
 - An installed agent on Windows, or on a Linux under WSL that reaches its Windows, answers port 7575 itself:
   one `BMO-Specter-Link.exe` kept up, of the version the PC's `current.txt` names, carries every stream, each
-  as one numbered line each way. The first stream starts it and no idle time ends it. Where `current.txt` names
+  as the lines of one number. A request is answered in one line; a live call (docs/desktop.md, 「Operating the
+  PC」) sends lines both ways until the first from the PC that does not start with `{"live":`, its answer. The
+  first stream starts the relay and no idle time ends it. Where `current.txt` names
   another version, a relay of that one takes the next stream and the one before ends once its streams have.
   A stream is answered `engine-absent` where the PC holds no engine, `engine-outdated` where its relay ends
   without saying it is ready (docs/desktop.md, 「A PC without the app」), and closed with no answer where the
