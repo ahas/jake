@@ -244,7 +244,7 @@ The declaration says the rest:
   one-line install downloads: the Windows `jake.exe`, the Linux `jake`, the install and uninstall
   scripts, the example config, the agent's unit, the install guide, and `version.txt`, the version
   stamped into both binaries.
-- The same step builds the control engine into `agents/control/`, which the hub serves from the release and
+- The same step builds BMO Specter, the control engine, into `agents/control/`, which the hub serves from the release and
   the publish leaves out (docs/architecture.md, 「The build and the install」). It needs the network the first
   time, since the desktop workspace pins a git dependency.
 - Once the hub answers its health, the deployment publishes that layout (section 9), so the download

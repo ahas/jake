@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use super::resident::START_FAILURE;
 use super::{pipe, sessions, shared_folder};
+use crate::former;
 use crate::platform::Refusal;
 use crate::relay::{Host, Session, admit, carry, own_version, serve};
 use crate::wire::Code;
@@ -66,6 +67,9 @@ async fn relay(arguments: &[String]) -> io::Result<()> {
     engine: std::env::current_exe()?.with_file_name("BMO-Specter.exe"),
     folder: shared_folder()?,
   };
+  if let Some(own) = pc.engine.parent() {
+    former::beside(own);
+  }
   match arguments {
     [] => carry(&pc, &version, BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await,
     [flag] if flag == "--serve" => {
@@ -129,7 +133,11 @@ impl Host for Pc {
       Ok(()) => self.up().await,
       Err(why) => Err(unstarted(why)),
     };
-    let removed = format!("Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false");
+    // With its own task go those a link under a former name left behind.
+    let removed = format!(
+      "Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false
+Get-ScheduledTask -TaskName 'BMO-PC-Control-*', 'bmo-control-*' | Unregister-ScheduledTask -Confirm:$false"
+    );
     // A task that stays has no trigger and never runs again.
     let _ = run(&removed).await;
     started.map_err(|refusal| match std::fs::read_to_string(&failure) {

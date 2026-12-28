@@ -38,7 +38,7 @@ the all-in-one app, which installs and runs the whole BMO set on the person's ow
 - **`desktop` is a Cargo workspace of its own inside this repository,** reading the agent crate by its
   path, so the app and the installed agent run the same code with no dependency across repositories.
 - **Seeing and working the PC is a crate of that workspace,** `desktop/control` (「Operating the PC」). It also
-  builds the engine and the relay a PC without the app runs.
+  builds BMO Specter, the engine and the relay a PC without the app runs.
 - **It stands outside the root workspace for two present reasons.** The root workspace is what the
   hub's deployment builds and lints in full, every package of it, and that build must need no webview
   system libraries and pay no webview build time. And the root's release build aborts on a panic,
@@ -550,11 +550,10 @@ implements and the rules every system shares; Windows is the one implemented, an
 
 ### A PC without the app
 
-`bmo/pc` also works a Windows PC with no desktop app on it and nobody signed in to one. What answers is
-`BMO-PC-Control.exe`, a program with no window that runs the same rules as the app, and
-`BMO-PC-Control-Link.exe`, which carries requests to it. Task Manager shows them as BMO PC 제어 and
-BMO PC 제어 연결. A copy of the latter is laid as `bmo-control-relay.exe`, the only name an agent not yet updated
-looks for.
+`bmo/pc` also works a Windows PC with no desktop app on it and nobody signed in to one. What answers is BMO
+Specter: `BMO-Specter.exe`, a program with no window that runs the same rules as the app, and
+`BMO-Specter-Link.exe`, which carries requests to it. Task Manager, the file properties and the tray show
+비모 스펙터 and 비모 스펙터 연결 in Korean, and BMO Specter and BMO Specter Link in every other language.
 
 - **The tool lays both** under `%LOCALAPPDATA%\bmo\control\<version>\`, `current.txt` naming the version in
   use, over the SSH login or the Jake connection (bmo-node's `docs/tools.md`, 「The PC tool」). Nothing is
@@ -571,6 +570,12 @@ looks for.
 - **The reasons it does not** are answered: `signed-out` where nobody is signed in, `other-person` where
   somebody else is at the screen, `locked`, and `engine-not-started` with why. `engine-absent` and
   `engine-outdated` mean nothing was done and the tool lays its version before asking again.
+- **The former program is cleared away** by the new one. Once the engine holds the pipe it removes each
+  version folder that holds `BMO-PC-Control.exe`, `BMO-PC-Control-Link.exe`, `bmo-control.exe` or
+  `bmo-control-relay.exe` and no `BMO-Specter.exe`, leaving the one `current.txt` names and one being laid. A
+  program still running from such a folder is ended after 15 minutes. The link removes the copies under its
+  former names beside itself, which the tool lays for an agent not yet updated, and, when it starts an
+  engine, the start tasks left under the former names. The app's engine clears nothing.
 - **A newer version replaces it** once nobody is attached; while somebody is, the engine that runs serves.
 - **It ends** after 30 minutes with nobody attached and no panel on screen.
 - **Its tray icon stands while the panel does,** with 조작 모두 연결 해제 and 다시 허락 as in the app's tray. It is the

@@ -2,10 +2,13 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+  CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, POINT, RECT,
+};
 use windows_sys::Win32::Graphics::Dwm::{
   DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
 };
@@ -20,12 +23,15 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
   GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+  CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::StationsAndDesktops::{
   CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
-  GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
-  QueryFullProcessImageNameW,
+  GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+  QueryFullProcessImageNameW, TerminateProcess,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   EnumChildWindows, EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetClientRect,
@@ -278,6 +284,35 @@ fn process(pid: u32) -> Process {
   };
   unsafe { CloseHandle(process) };
   found
+}
+
+/// Ends every program running from one of `folders`.
+pub fn end_programs_in(folders: &[PathBuf]) {
+  let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+  let folders: Vec<String> = folders.iter().map(|folder| lower(folder)).collect();
+  let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+  if snapshot == INVALID_HANDLE_VALUE {
+    return;
+  }
+  let mut entry = PROCESSENTRY32W {
+    dwSize: size_of::<PROCESSENTRY32W>() as u32,
+    ..unsafe { std::mem::zeroed() }
+  };
+  let mut more = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
+  while more {
+    // One handle for both, so that the process ended is the one whose path was read.
+    let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+    let process = unsafe { OpenProcess(rights, 0, entry.th32ProcessID) };
+    if !process.is_null() {
+      let path = image_path(process);
+      if Path::new(&path).parent().is_some_and(|folder| folders.contains(&lower(folder))) {
+        unsafe { TerminateProcess(process, 0) };
+      }
+      unsafe { CloseHandle(process) };
+    }
+    more = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+  }
+  unsafe { CloseHandle(snapshot) };
 }
 
 /// The path of the program a window is of, empty where the system does not tell it.

@@ -5,6 +5,7 @@ pub mod check;
 pub mod controls;
 pub mod cuts;
 pub mod draw;
+pub mod former;
 pub mod input;
 pub mod level;
 pub mod open;

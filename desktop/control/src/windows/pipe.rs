@@ -27,7 +27,7 @@ use crate::platform::Platform;
 use crate::wire::YIELD;
 
 /// How long a holder that agreed to yield is waited for: the longest wait a call may ask for, and more.
-const TAKE_MOST: Duration = Duration::from_secs(900);
+pub(super) const TAKE_MOST: Duration = Duration::from_secs(900);
 const TAKE_POLL: Duration = Duration::from_millis(500);
 const ANSWER_MOST: Duration = Duration::from_secs(5);
 /// How many tries in a row may fail to reach any holder before the pipe counts as one that cannot be made.
