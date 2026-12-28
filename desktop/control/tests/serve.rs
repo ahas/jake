@@ -81,7 +81,7 @@ impl Desktop for Pc {
     if self.hung.load(Ordering::Relaxed) {
       std::future::pending::<()>().await;
     }
-    let page = self.check.lock().unwrap().clone().filter(|_| window == "two");
+    let page = self.check.lock().unwrap().clone().filter(|_| matches!(window, "two" | "web"));
     let check = page.map(|page| Found {
       page,
       rect: [10, 20, 30, 40],
@@ -89,6 +89,7 @@ impl Desktop for Pc {
     });
     (window != "dead").then(|| Reading {
       bare: window == "game",
+      web: window == "web",
       check,
     })
   }
@@ -96,7 +97,7 @@ impl Desktop for Pc {
   async fn windows(&self) -> Result<Vec<Window>, Refusal> {
     let started = self.started.load(Ordering::Relaxed).then_some("three");
     Ok(
-      ["one", "two", "game", "dead"]
+      ["one", "two", "game", "dead", "web"]
         .into_iter()
         .chain(started)
         .map(|id| Window {
@@ -182,6 +183,11 @@ impl Hands for Pc {
     }
     self.unseen.store(text == "unseen", Ordering::Relaxed);
     self.note(format!("{key} types {text}"));
+    if text == "raise" {
+      // The page asks for a person as this text goes in, and takes a moment over it.
+      *self.check.lock().unwrap() = Some("page".into());
+      tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     if text == "held" {
       self.release.notified().await;
     }
@@ -693,4 +699,32 @@ async fn a_look_reads_the_window_once_not_at_all_for_the_list_and_waits_only_aft
     (json!("waiting"), json!("picture"))
   );
   assert_eq!(reads(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn inputs_follow_each_other_without_a_read_between_them_only_where_no_web_page_shows() {
+  for (window, reads, seconds) in [("one", 3, 2), ("web", 6, 6)] {
+    let app = app_on(kept(&format!("follow-{window}")));
+    app.pc.slow.store(true, Ordering::Relaxed);
+    let asked = Instant::now();
+    let done = app.ask("a", typing(window, &["a", "b", "c", "d", "e"])).await;
+    assert_eq!((done["ok"].clone(), done["did"].clone()), (json!(true), json!(6)), "{done}");
+    // One read ahead of the first, one beside the rest or one ahead of each, and the one of the look.
+    assert_eq!(app.pc.reads.load(Ordering::Relaxed), reads, "{window}");
+    assert_eq!(asked.elapsed(), Duration::from_secs(seconds), "{window}");
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_check_that_appears_between_two_inputs_stops_those_left() {
+  for window in ["two", "web"] {
+    let app = app_on(kept(&format!("appears-{window}")));
+    let stopped = app.ask("a", typing(window, &["a", "raise", "c", "d"])).await;
+    assert_eq!(
+      (stopped["code"].clone(), stopped["did"].clone()),
+      (json!("human-check"), json!(3)),
+      "{stopped}"
+    );
+    assert_eq!(app.pc.did(), ["a types a".into(), "a types raise".into(), format!("a shows {window}")]);
+  }
 }

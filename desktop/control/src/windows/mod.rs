@@ -317,10 +317,7 @@ impl Windows {
     let read = self.state(controller, window).await?;
     // A read that does not tell the window's controls is not held to.
     if let Some(picture) = picture.filter(|_| bare(&read.1, windows::inside(hwnd)).is_some()) {
-      let program = windows::program_path(hwnd);
-      let program = program.rsplit('\\').next().unwrap_or_default();
-      let web = web_document(&read.1) || open::is_browser(program);
-      let kept = Kept::new(read.clone(), picture, bounds, web, at);
+      let kept = Kept::new(read.clone(), picture, bounds, web(hwnd, &read.1), at);
       locked(&self.kept).insert((controller.to_owned(), window.to_owned()), kept);
     }
     Ok(read)
@@ -381,8 +378,16 @@ fn judged(hwnd: u64, state: &Value) -> Option<Reading> {
   // A read that tells of neither is none: it says nothing about a check held before.
   (bare.is_some() || check.is_some()).then(|| Reading {
     bare: bare.unwrap_or(false),
+    web: web(hwnd, state),
     check,
   })
+}
+
+// Whether the window shows a web page or may: what it reads of one, its program, or a browser's window within it.
+fn web(hwnd: u64, state: &Value) -> bool {
+  let program = windows::program_path(hwnd);
+  let program = program.rsplit('\\').next().unwrap_or_default();
+  web_document(state) || open::is_browser(program) || windows::holds_browser(hwnd)
 }
 
 struct Launcher<'a> {
@@ -531,6 +536,8 @@ impl Desktop for Windows {
   }
 
   async fn windows(&self) -> Result<Vec<Window>, Refusal> {
+    // Every call ends by listing the windows, so the first one has an engine started ahead of its first use.
+    self.engines.prepare();
     Ok(windows::list()?.into_iter().map(|open| open.window).collect())
   }
 
@@ -642,7 +649,7 @@ impl Hands for Windows {
   async fn perform(&self, controller: &str, window: &str, input: &Input) -> Result<(), Unperformed> {
     let open = input::target(window).map_err(Unperformed::Refused)?;
     self.drop_kept(window);
-    match input {
+    let done = match input {
       Input::Type { text } => self.enter(controller, &open, text).await,
       Input::Keys { keys } => {
         locked(&self.focus).remove(controller);
@@ -650,7 +657,11 @@ impl Hands for Windows {
         self.press(controller, &open, keys).await
       }
       _ => self.point(controller, &open, input, "background").await,
+    };
+    if done.is_ok() {
+      input::taken(open.hwnd).await;
     }
+    done
   }
 
   async fn borrow(&self, controller: &str, window: &str, input: &Input) -> Result<(), Refusal> {
@@ -664,6 +675,9 @@ impl Hands for Windows {
       Input::Keys { keys } => self.press_real(controller, &open, keys).await,
       _ => self.point(controller, &open, input, "foreground").await,
     };
+    if done.is_ok() {
+      input::taken(open.hwnd).await;
+    }
     // A person who takes the pointer ends this call before here, and keeps it where they put it.
     if let Some(home) = home {
       borrow::travel(home).await;

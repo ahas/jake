@@ -62,6 +62,8 @@ pub struct Pictures {
 pub struct Reading {
   /// It reports no control of its own, as a game's window does.
   pub bare: bool,
+  /// It shows a web page or may: a browser's window, or one that holds a browser's.
+  pub web: bool,
   /// The check for a person it shows.
   pub check: Option<Found>,
 }

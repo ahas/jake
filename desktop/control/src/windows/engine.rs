@@ -1,5 +1,5 @@
-// One engine process per controller runs Cua's tools, so that a cut is the end of a process. Cua is called from
-// this file alone.
+// One engine process per controller runs Cua's tools, so that a cut is the end of a process, and one more stands
+// ready for whoever next needs one. Cua is called from this file alone.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
@@ -135,7 +135,7 @@ struct Engine {
   orders: ChildStdin,
   replies: Lines<BufReader<ChildStdout>>,
   // Ends with the value: a dropped engine is a killed one.
-  _child: Child,
+  child: Child,
 }
 
 impl Engine {
@@ -166,8 +166,12 @@ impl Engine {
       generation: GENERATION.fetch_add(1, Ordering::Relaxed),
       orders,
       replies: BufReader::new(replies).lines(),
-      _child: child,
+      child,
     })
+  }
+
+  fn running(&mut self) -> bool {
+    matches!(self.child.try_wait(), Ok(None))
   }
 
   async fn ask(&mut self, order: &Order) -> std::io::Result<Reply> {
@@ -181,6 +185,50 @@ impl Engine {
 }
 
 #[derive(Default)]
+struct Ready {
+  engine: Option<Engine>,
+  starting: bool,
+}
+
+/// The engine started ahead of need, so no caller waits for a program to load.
+#[derive(Clone, Default)]
+struct Spare(Arc<Mutex<Ready>>);
+
+impl Spare {
+  fn ready(&self) -> std::sync::MutexGuard<'_, Ready> {
+    self.0.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  // The engine standing ready, else one started now; another is started behind it.
+  fn take(&self) -> std::io::Result<Engine> {
+    let standing = self.ready().engine.take().and_then(|mut engine| engine.running().then_some(engine));
+    let engine = match standing {
+      Some(engine) => engine,
+      None => Engine::start()?,
+    };
+    self.refill();
+    Ok(engine)
+  }
+
+  fn refill(&self) {
+    let mut ready = self.ready();
+    if ready.engine.is_some() || ready.starting {
+      return;
+    }
+    ready.starting = true;
+    let spare = self.clone();
+    // Off the runtime's threads: Windows may take seconds to load the program.
+    tokio::task::spawn_blocking(move || {
+      // One that does not start is told of by the call that then starts its own.
+      let started = Engine::start().ok();
+      let mut ready = spare.ready();
+      ready.starting = false;
+      ready.engine = started;
+    });
+  }
+}
+
+#[derive(Default)]
 struct Slot {
   stopped: watch::Sender<bool>,
   engine: Arc<tokio::sync::Mutex<Option<Engine>>>,
@@ -189,18 +237,24 @@ struct Slot {
 #[derive(Default)]
 pub struct Engines {
   slots: Mutex<HashMap<String, Arc<Slot>>>,
+  spare: Spare,
 }
 
-// One order to the engine held, started where none runs. It is taken out while it works: an engine left with a
-// reply unread is dropped, never asked again.
-async fn exchange(held: &mut Option<Engine>, tool: &str, args: Value) -> Result<(u64, Value), Failure> {
+// One order to the engine held, taken from the spare where none runs. It is taken out while it works: an engine
+// left with a reply unread is dropped, never asked again.
+async fn exchange(
+  held: &mut Option<Engine>,
+  spare: &Spare,
+  tool: &str,
+  args: Value,
+) -> Result<(u64, Value), Failure> {
   let failed = |message: String| Failure {
     message,
     ..Failure::default()
   };
   let mut engine = match held.take() {
     Some(engine) => engine,
-    None => Engine::start().map_err(|error| failed(format!("The engine did not start: {error}.")))?,
+    None => spare.take().map_err(|error| failed(format!("The engine did not start: {error}.")))?,
   };
   let order = Order {
     tool: tool.to_owned(),
@@ -225,6 +279,11 @@ async fn exchange(held: &mut Option<Engine>, tool: &str, args: Value) -> Result<
 }
 
 impl Engines {
+  /// Start the spare engine where none stands.
+  pub fn prepare(&self) {
+    self.spare.refill();
+  }
+
   fn slot(&self, key: &str) -> Arc<Slot> {
     let mut slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
     Arc::clone(slots.entry(key.to_owned()).or_default())
@@ -254,7 +313,7 @@ impl Engines {
         message: "The controller was stopped.".to_owned(),
         ..Failure::default()
       }),
-      done = exchange(&mut held, tool, args) => done,
+      done = exchange(&mut held, &self.spare, tool, args) => done,
     }
   }
 
@@ -262,7 +321,8 @@ impl Engines {
   /// an order already sent runs to its end, so the engine and what it holds open stay.
   pub async fn call_shared(&self, key: &str, tool: &'static str, args: Value) -> Result<Value, Failure> {
     let mut held = Arc::clone(&self.slot(key).engine).lock_owned().await;
-    let sent = tokio::spawn(async move { exchange(&mut held, tool, args).await });
+    let spare = self.spare.clone();
+    let sent = tokio::spawn(async move { exchange(&mut held, &spare, tool, args).await });
     match sent.await {
       Ok(done) => done.map(|(_, answer)| answer),
       Err(error) => Err(Failure {

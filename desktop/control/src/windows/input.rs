@@ -1,11 +1,13 @@
 // An input on a window: what bars it, the place it goes to, and the engine's calls that carry it out.
 
+use std::time::Duration;
+
 use serde_json::{Map, Value, json};
 use windows_sys::Win32::Foundation::{HWND, POINT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   GA_ROOT, GUITHREADINFO, GW_OWNER, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
-  GetWindowThreadProcessId, PostMessageW, WM_CANCELMODE, WM_LBUTTONUP, WM_MBUTTONUP, WM_RBUTTONUP,
-  WindowFromPoint,
+  GetWindowThreadProcessId, PostMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CANCELMODE,
+  WM_LBUTTONUP, WM_MBUTTONUP, WM_NULL, WM_RBUTTONUP, WindowFromPoint,
 };
 
 use super::windows::{self, Open};
@@ -33,6 +35,32 @@ pub fn target(window: &str) -> Result<Open, Refusal> {
     return Err(Refusal::coded(Code::Minimized, "The window is minimized; open brings it back."));
   }
   Ok(one)
+}
+
+/// How long each answer of a window's thread is waited for.
+const ANSWER_MOST_MS: u32 = 250;
+
+/// How long the window's thread is left to pick up the input between the two answers.
+const PICKS_UP: Duration = Duration::from_millis(30);
+
+/// Gives the window's thread time to take the input before the next one. A thread answers a sent message ahead of
+/// the input posted to it, so one answer tells nothing of the input: after a pause the second one waits out the
+/// handler then running. A pace, not a proof; a hung window is not waited for.
+pub async fn taken(hwnd: u64) {
+  let answered = tokio::task::spawn_blocking(move || {
+    let answer = || {
+      let window = hwnd as usize as HWND;
+      let mut result = 0;
+      unsafe {
+        SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG, ANSWER_MOST_MS, &mut result);
+      }
+    };
+    answer();
+    std::thread::sleep(PICKS_UP);
+    answer();
+  });
+  // A wait that could not be made leaves the input as it is: sent.
+  let _ = answered.await;
 }
 
 /// The names the engine takes for the window.

@@ -24,8 +24,8 @@ const CLEAR: u32 = 0xff00ff;
 const TIP: i32 = 16;
 const TAG: i32 = 24;
 const ARROW: [[i32; 2]; 7] = [[0, 0], [0, 20], [5, 15], [9, 23], [13, 21], [9, 14], [15, 14]];
-const MOVE_LEAST: Duration = Duration::from_millis(80);
-const MOVE_MOST: Duration = Duration::from_millis(350);
+const MOVE_LEAST: Duration = Duration::from_millis(40);
+const MOVE_MOST: Duration = Duration::from_millis(160);
 const PRESSED: Duration = Duration::from_millis(200);
 
 struct Cursor {
@@ -96,7 +96,7 @@ impl Cursors {
     cursor.from = cursor.at;
     cursor.to = to;
     cursor.moved = Instant::now();
-    cursor.takes = Duration::from_millis((far / 3.0) as u64).clamp(MOVE_LEAST, MOVE_MOST);
+    cursor.takes = Duration::from_millis((far / 6.0) as u64).clamp(MOVE_LEAST, MOVE_MOST);
     cursor.press = press;
     cursor.pressed = None;
     cursor.arrived = done;

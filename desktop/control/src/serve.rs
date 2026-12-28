@@ -65,9 +65,17 @@ enum Judged {
   At(Rect),
 }
 
+/// A window that shows no web page, judged for an input, where the next input need not wait for a read of it:
+/// no check for a person can stand there but one a read running beside the inputs will tell of.
+struct Ahead {
+  window: String,
+  bare: bool,
+  read: Option<JoinHandle<Option<Reading>>>,
+}
+
 /// The PC's controls as every caller reaches them.
 pub struct Control<P> {
-  platform: P,
+  platform: Arc<P>,
   registry: Registry,
   cuts: Cuts,
   checks: Checks,
@@ -98,7 +106,7 @@ impl<P: Platform> Control<P> {
 
   fn of(platform: P, cuts: Cuts, locked: watch::Receiver<bool>, version: Option<String>) -> Arc<Self> {
     Arc::new(Self {
-      platform,
+      platform: Arc::new(platform),
       registry: Registry::default(),
       cuts,
       checks: Checks::default(),
@@ -593,9 +601,10 @@ impl<P: Platform> Control<P> {
     opened: &mut Option<Opening>,
     acted: &mut Option<Instant>,
   ) -> Result<(), Refusal> {
+    let mut ahead = None;
     for action in &request.actions {
       self.check(&request.controller.key)?;
-      let done = self.act(request, action).await;
+      let done = self.act(request, action, &mut ahead).await;
       // Timed as it ends, so nothing that moved while it was readied counts as its effect.
       if matches!(action, Action::Input(_) | Action::Open(_) | Action::Approve { .. }) {
         *acted = Some(Instant::now());
@@ -606,10 +615,19 @@ impl<P: Platform> Control<P> {
     Ok(())
   }
 
-  async fn act(&self, request: &Request, action: &Action) -> Result<Option<Opening>, Refusal> {
+  async fn act(
+    &self,
+    request: &Request,
+    action: &Action,
+    ahead: &mut Option<Ahead>,
+  ) -> Result<Option<Opening>, Refusal> {
     let controller = &request.controller;
     let key = controller.key.as_str();
     let wait = Duration::from_millis(request.wait_ms);
+    // Anything but the next input may change what the window shows, which the input after it waits to read.
+    if !matches!(action, Action::Input(_)) {
+      *ahead = None;
+    }
     match action {
       Action::Windows => {}
       Action::View => {
@@ -688,11 +706,7 @@ impl<P: Platform> Control<P> {
       Action::Input(input) => {
         let window = self.chosen(key)?.window;
         self.take(controller, &window, wait).await?;
-        let reading = self.platform.reading(&window).await;
-        if let Some(check) = self.checked(controller, &window, reading.as_ref()).await {
-          return Err(refusal(check.state));
-        }
-        let judged = match reading.is_some_and(|reading| reading.bare) {
+        let judged = match self.judge(controller, &window, ahead).await? {
           true => Judged::Whole,
           false => Judged::No,
         };
@@ -700,6 +714,60 @@ impl<P: Platform> Control<P> {
       }
     }
     Ok(None)
+  }
+
+  // Refuses an input into a window that shows a check; whether the window reports no controls.
+  async fn judge(
+    &self,
+    controller: &Controller,
+    window: &str,
+    ahead: &mut Option<Ahead>,
+  ) -> Result<bool, Refusal> {
+    let mut known = ahead.take().filter(|known| known.window == window);
+    if let Some(mut standing) = known.take() {
+      known = match standing.read.take() {
+        Some(read) if read.is_finished() => {
+          let reading = read.await.ok().flatten();
+          self.unchecked(controller, window, reading.as_ref()).await?;
+          // A window that stopped reading or shows a web page now is waited for again.
+          reading.filter(|reading| !reading.web).map(|reading| Ahead {
+            bare: reading.bare,
+            ..standing
+          })
+        }
+        read => Some(Ahead { read, ..standing }),
+      };
+    }
+    if let Some(mut standing) = known {
+      // Run on a task of its own: a read dropped part way would take its engine with it.
+      standing.read.get_or_insert_with(|| {
+        let (platform, window) = (Arc::clone(&self.platform), window.to_owned());
+        tokio::spawn(async move { platform.reading(&window).await })
+      });
+      let bare = standing.bare;
+      *ahead = Some(standing);
+      return Ok(bare);
+    }
+    let reading = self.platform.reading(window).await;
+    self.unchecked(controller, window, reading.as_ref()).await?;
+    *ahead = reading.as_ref().filter(|reading| !reading.web).map(|reading| Ahead {
+      window: window.to_owned(),
+      bare: reading.bare,
+      read: None,
+    });
+    Ok(reading.is_some_and(|reading| reading.bare))
+  }
+
+  async fn unchecked(
+    &self,
+    controller: &Controller,
+    window: &str,
+    reading: Option<&Reading>,
+  ) -> Result<(), Refusal> {
+    match self.checked(controller, window, reading).await {
+      Some(check) => Err(refusal(check.state)),
+      None => Ok(()),
+    }
   }
 
   fn chosen(&self, key: &str) -> Result<Opened, Refusal> {

@@ -463,7 +463,7 @@ implements and the rules every system shares; Windows is the one implemented, an
   minutes is detached. The windows of the app itself are left out, so no controller reaches what lifts a cut.
 - **Windows are read by the app, controls and program starts by [Cua Driver](https://github.com/trycua/cua),** run
   as one child process per controller (the app started with `--control-engine`), so that a cut is the end of a
-  process. Each window has one Windows Graphics Capture stream that every controller shares. `open` goes on in an
+  process; one more is kept started for whoever next needs one. Each window has one Windows Graphics Capture stream that every controller shares. `open` goes on in an
   open window or browser where one serves the request.
 - **A call is answered with the screen as it stands.** The chosen window is read once, for its controls and for
   what an input is judged by, and a call that only lists the windows reads none. The picture is waited for only
@@ -506,7 +506,12 @@ implements and the rules every system shares; Windows is the one implemented, an
 - **A check for a person is the person's to answer.** Before every input, before `open` goes elsewhere in a
   window and at every look, the window is read for a web page's "are you a person" box (reCAPTCHA, Turnstile,
   hCaptcha) or picture puzzle, recognised by what its controls are called; a puzzle's words count only inside a
-  frame that names reCAPTCHA or hCaptcha. On finding one the app brings the
+  frame that names reCAPTCHA or hCaptcha. The first input of a call waits for that read, and so does every
+  input into a window that shows a web page or may: a browser's, one holding a browser engine's window, or one
+  whose last read showed a web document or did not tell. In any other window the inputs after the first follow
+  each other while the next read runs beside them, so a check that appears there may take a few more inputs
+  before it is seen and stops the rest. After each input the window's thread is waited on for a moment (at most half
+  a second), so that it takes one input before the next: a pace, not a proof. On finding one the app brings the
   window forward without the keyboard, moves the cursor onto the box, presses nothing, and answers `check` with
   the whole picture. From then every input into that window, anyone's, is refused with `human-check`.
 - **One yes is one press of one box on one page.** It comes from the panel (누르기, pressed once the person's

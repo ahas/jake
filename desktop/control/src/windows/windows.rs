@@ -28,10 +28,11 @@ use windows_sys::Win32::System::Threading::{
   QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow,
-  GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-  HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-  SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WS_EX_TOOLWINDOW,
+  EnumChildWindows, EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetClientRect,
+  GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
+  GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
+  SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+  ShowWindowAsync, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
@@ -89,6 +90,30 @@ pub fn class(hwnd: u64) -> String {
   let mut class = [0u16; 256];
   unsafe { GetClassNameW(handle(hwnd), class.as_mut_ptr(), class.len() as i32) };
   text(&class)
+}
+
+/// Whether the window, or one within it, is a browser engine's, which shows web pages in any program.
+pub fn holds_browser(hwnd: u64) -> bool {
+  unsafe extern "system" fn found(window: HWND, held: LPARAM) -> BOOL {
+    if browser_class(&class(window as usize as u64)) {
+      unsafe { *(held as *mut bool) = true };
+      return 0;
+    }
+    1
+  }
+  let mut held = browser_class(&class(hwnd));
+  if !held {
+    unsafe { EnumChildWindows(handle(hwnd), Some(found), (&raw mut held) as LPARAM) };
+  }
+  held
+}
+
+// The window classes of Chromium and what is built on it, Gecko, the embedded Chromium framework and the old
+// system browser control.
+fn browser_class(class: &str) -> bool {
+  ["Chrome_", "Mozilla", "Cef", "Internet Explorer_Server"]
+    .iter()
+    .any(|start| class.starts_with(start))
 }
 
 /// Refuses while a secure desktop, a consent prompt or the lock screen, has the input.
