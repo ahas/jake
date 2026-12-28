@@ -16,14 +16,27 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
   WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
+use super::borrow::{self, Act};
 use super::screen::{self, Window, scaled};
 use super::shared_folder;
 use crate::draw::{self, Theme};
-use crate::panel::{Layout, Order, Press, Standing, borrowing, layout};
+use crate::input::persons_own;
+use crate::panel::{Layout, Order, Press, Rect, Standing, borrowing, layout};
 use crate::place::{self, Kept, Monitor};
 
-// Between the notice and the screen's top, at 100% scale.
+// Between the notice and the screen's top, and between a tip and what it names, at 100% scale.
 const EDGE: i32 = 8;
+// How far the pointer goes before a press on the panel is a drag, at 100% scale.
+const SLACK: i32 = 4;
+
+// The person's hold on the panel while its button is down.
+#[derive(Clone, Copy)]
+struct Drag {
+  // Where the hold is within the panel, and where on the screen it began.
+  grab: [i32; 2],
+  from: [i32; 2],
+  moved: bool,
+}
 
 pub struct Panel {
   ordered: mpsc::UnboundedSender<Order>,
@@ -41,6 +54,9 @@ pub struct Panel {
   aside: Option<Kept>,
   hover: Option<usize>,
   down: Option<Press>,
+  drag: Option<Drag>,
+  // The tip on screen and what it names, within the panel.
+  tip: Option<(Rect, Window)>,
   notice: Option<Window>,
 }
 
@@ -59,6 +75,8 @@ impl Panel {
       aside: None,
       hover: None,
       down: None,
+      drag: None,
+      tip: None,
       notice: None,
     }
   }
@@ -104,6 +122,11 @@ impl Panel {
       self.take_down();
       return;
     }
+    // One the person holds stays in their hand, and is laid out again once let go.
+    if self.drag.is_some() {
+      return;
+    }
+    self.tip = None;
     if self.window.is_none() {
       self.aside = None;
       self.saved = saved();
@@ -132,6 +155,43 @@ impl Panel {
   fn take_down(&mut self) {
     self.window = None;
     self.down = None;
+    self.tip = None;
+    self.release();
+  }
+
+  // The drag over, without a word of where it ended.
+  fn release(&mut self) -> Option<Drag> {
+    borrow::dragging(false);
+    self.drag.take()
+  }
+
+  fn dragged(&mut self, at: [i32; 2]) {
+    let Some(drag) = &mut self.drag else {
+      return;
+    };
+    let slack = scaled(SLACK, self.scale);
+    drag.moved |= (0..2).any(|side| (at[side] - drag.from[side]).abs() > slack);
+    if !drag.moved {
+      return;
+    }
+    let [x, y] = [0, 1].map(|side| at[side] - drag.grab[side]);
+    self.place = [x, y, self.place[2], self.place[3]];
+    self.down = None;
+    if let Some(window) = &self.window {
+      window.place(self.place);
+    }
+  }
+
+  fn dropped(&mut self) {
+    let moved = self.release().is_some_and(|drag| drag.moved);
+    if let Some(kept) = moved.then(|| place::keep(&monitors(), self.place)).flatten() {
+      if let Err(error) = keep(&kept) {
+        eprintln!("The panel's place could not be written: {error}");
+      }
+      self.aside = None;
+      self.saved = Some(kept);
+    }
+    self.arrange();
   }
 
   fn draw(&self) {
@@ -152,6 +212,9 @@ impl Panel {
   /// Step aside where `at`, a place about to be pressed, lies under the panel.
   pub fn clear_of(&mut self, at: [i32; 2]) {
     if self.window.is_some() && place::holds(self.place, at) {
+      // A target the panel is carried over ends the drag.
+      self.release();
+      self.down = None;
       self.aside = place::aside(&monitors(), |scale| self.size(scale), at);
       self.arrange();
     }
@@ -162,7 +225,24 @@ impl Panel {
     [0, 1].map(|side| at[side] - self.place[side])
   }
 
-  pub fn pointer(&mut self, down: bool, at: [i32; 2], flags: u32) {
+  pub fn pointer(&mut self, act: Act, at: [i32; 2], flags: u32) {
+    let own = persons_own(flags, LLMHF_INJECTED);
+    if self.drag.is_some() {
+      match act {
+        Act::Move if own => self.dragged(at),
+        Act::Up if own => self.dropped(),
+        // A press of the person's while one holds says the release was never heard.
+        Act::Down if own => self.dropped(),
+        _ => {}
+      }
+      if !matches!(act, Act::Down) || !own {
+        return;
+      }
+    }
+    if matches!(act, Act::Move) {
+      return;
+    }
+    let down = matches!(act, Act::Down);
     let Some(window) = &self.window else {
       return;
     };
@@ -174,7 +254,16 @@ impl Panel {
     };
     let held = self.down.is_some();
     if down {
+      self.tip = None;
       self.down = over.then_some(press);
+      if over && self.layout.grabbed(press) {
+        self.drag = Some(Drag {
+          grab: press.at,
+          from: at,
+          moved: false,
+        });
+        borrow::dragging(true);
+      }
     } else if let Some(order) =
       self.down.take().filter(|_| over).and_then(|down| self.layout.pressed(down, press))
     {
@@ -191,10 +280,46 @@ impl Panel {
       return;
     }
     // The system gives the place from the window's corner.
+    let named = at.and_then(|at| self.layout.tip(at)).map(|(anchor, _)| anchor);
+    if self.tip.as_ref().is_some_and(|(anchor, _)| named != Some(*anchor)) {
+      self.tip = None;
+    }
     let over = at.and_then(|at| self.layout.button_at(at));
     if over != self.hover {
       self.hover = over;
       self.draw();
+    }
+  }
+
+  /// Name what the pointer rests on, by the panel or else below it.
+  pub fn rest(&mut self, window: isize, at: [i32; 2]) {
+    if self.drag.is_some() || self.window.as_ref().is_none_or(|panel| panel.handle() as isize != window) {
+      return;
+    }
+    let Some((anchor, lines)) = self.layout.tip(at) else {
+      return;
+    };
+    if self.tip.as_ref().is_some_and(|(shown, _)| *shown == anchor) {
+      return;
+    }
+    let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let Some(tip) = Window::new(style) else {
+      return;
+    };
+    let Some(picture) = draw::tip(&lines, theme(), self.scale, &screen::Gdi) else {
+      return;
+    };
+    let [left, top, width, height] = self.place;
+    let size = [picture.width() as i32, picture.height() as i32];
+    let area = monitor_area(POINT {
+      x: left + width / 2,
+      y: top + height / 2,
+    });
+    let by = [left + anchor[0], top, anchor[2], height];
+    let [x, y] = place::beside(area, by, size, scaled(EDGE, self.scale));
+    if tip.picture([x, y], &picture) {
+      tip.place([x, y, size[0], size[1]]);
+      self.tip = Some((anchor, tip));
     }
   }
 
@@ -255,6 +380,10 @@ fn theme() -> Theme {
 // A place that cannot be read is none: the panel stands where it would had nobody moved it.
 fn saved() -> Option<Kept> {
   place::read(&shared_folder().ok()?.join(place::FILE)).ok()?
+}
+
+fn keep(kept: &Kept) -> std::io::Result<()> {
+  place::write(&shared_folder()?.join(place::FILE), kept)
 }
 
 unsafe extern "system" fn found(monitor: HMONITOR, _: HDC, _: *mut RECT, into: LPARAM) -> i32 {

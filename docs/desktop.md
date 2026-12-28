@@ -533,15 +533,20 @@ implements and the rules every system shares; Windows is the one implemented, an
   or retries past a refusal.
 - **What recognition cannot do:** a check whose controls the window does not report, or whose words are none the
   app knows, is not seen.
-- **The panel stands at the screen's edge** while a controller is attached, a check waits or is handed over, and
-  for two minutes after a cut: 끊기
-  by each name, 모두 끊기, and 다시 허락 for the cut ones. It moves to the other edge where a target lies under
-  it. It says below its buttons that remote debugging, once on, reaches the pages the person is signed in to.
-  It is pressed only by the person's own mouse, never by input a program made, nor by a touch or a pen, which
-  is not told apart from made input; the tray serves those.
-- **The tray holds 조작 모두 끊기 and 다시 허락** too, the latter lifting every cut; a full-screen program does not
-  hide them. A cut is kept in `%LOCALAPPDATA%\bmo\control\cuts.json`, which the app and the engine share, and
-  outlives a restart; the app moves a `control-cuts.json` of its configuration folder there once.
+- **The panel is small and stands in a corner** while a controller is attached, a check waits or is handed
+  over, and for two minutes after a cut: a line to each with its name and an unplug button, 연결 해제; 모두
+  연결 해제 only where two or more are attached; and 다시 허락 for the cut ones. Unmoved, it takes the first
+  bottom corner that covers no window being worked, the primary monitor's right then left, then another
+  monitor's, and it steps aside from a place about to be pressed. It follows Windows' light or dark.
+- **The person drags it** by any part but a button. The place is kept as a monitor, its nearest corner and the
+  distance from it in `%LOCALAPPDATA%\bmo\control\panel.json`, and is used wherever that monitor is there.
+- **A tip shows where the pointer rests:** an icon button's name, and on a controller's line that remote
+  debugging, once on, reaches the pages the person is signed in to.
+- **It is pressed and dragged only by the person's own mouse,** never by input a program made, nor by a touch or
+  a pen, which is not told apart from made input; the tray serves those.
+- **The tray holds 조작 모두 연결 해제 and 다시 허락** too, the latter lifting every cut; a full-screen program
+  does not hide them. A cut is kept in `%LOCALAPPDATA%\bmo\control\cuts.json`, which the app and the engine
+  share, and outlives a restart; the app moves a `control-cuts.json` of its configuration folder there once.
 
 ### A PC without the app
 
@@ -568,7 +573,7 @@ looks for.
   `engine-outdated` mean nothing was done and the tool lays its version before asking again.
 - **A newer version replaces it** once nobody is attached; while somebody is, the engine that runs serves.
 - **It ends** after 30 minutes with nobody attached and no panel on screen.
-- **Its tray icon stands while the panel does,** with 조작 모두 끊기 and 다시 허락 as in the app's tray. It is the
+- **Its tray icon stands while the panel does,** with 조작 모두 연결 해제 and 다시 허락 as in the app's tray. It is the
   way to stop the engine by touch or pen. The app's engine adds none of its own.
 
 

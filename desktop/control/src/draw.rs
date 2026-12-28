@@ -59,6 +59,8 @@ const CONTROL_RADIUS: i32 = 4;
 const DOT: i32 = 8;
 const DOT_FROM_WORDS: i32 = 16;
 const ICON: i32 = 20;
+const TIP_PAD: [i32; 2] = [8, 6];
+const TIP_MOST: i32 = 320;
 
 const WHITE: u32 = 0xffffff;
 const NOTICE_GROUND: u32 = 0xb3261e;
@@ -91,6 +93,33 @@ pub fn cursor(label: &str, rgb: u32, scale: f64, pressed: bool, letters: &impl L
   let middle = top + (tag[3] - name.height as i32) / 2;
   write(&mut pixels, &name, WHITE, [left + pad, middle]);
   Some(Cursor { pixels, spot })
+}
+
+/// The tip that names what the pointer rests on, a line to each of `lines`.
+pub fn tip(lines: &[&str], theme: Theme, scale: f64, letters: &impl Letters) -> Option<Pixmap> {
+  let shades = theme.shades();
+  let at = |length| scaled(length, scale);
+  let face = Face {
+    size: at(12),
+    bold: false,
+  };
+  let inks: Vec<Ink> =
+    lines.iter().map(|line| letters.line(line, face, at(TIP_MOST))).collect::<Option<_>>()?;
+  let [across, down] = TIP_PAD.map(at);
+  let width = inks.iter().map(|ink| ink.width as i32).max()? + 2 * across;
+  let height = inks.iter().map(|ink| ink.height as i32).sum::<i32>() + 2 * down;
+  let mut pixels = Pixmap::new(width as u32, height as u32)?;
+  let edge = at(1).max(1);
+  let radius = at(CONTROL_RADIUS);
+  fill_box(&mut pixels, [0, 0, width, height], radius, paint(shades.border, 255))?;
+  let inside = [edge, edge, width - 2 * edge, height - 2 * edge];
+  fill_box(&mut pixels, inside, radius - edge, paint(shades.ground, 255))?;
+  let mut top = down;
+  for ink in &inks {
+    write(&mut pixels, ink, shades.words, [across, top]);
+    top += ink.height as i32;
+  }
+  Some(pixels)
 }
 
 /// The notice that the real mouse and keyboard are borrowed: what says so, and what stops it.

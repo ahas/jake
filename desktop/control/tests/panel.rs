@@ -48,3 +48,21 @@ fn input_a_program_made_neither_cuts_nor_lets_back() {
     }
   }
 }
+
+#[test]
+fn the_panel_is_taken_hold_of_by_the_persons_own_press_off_its_buttons_alone() {
+  let layout = laid(&attached(&["Alpha"]), 1.0);
+  let [left, top, ..] = layout.buttons[0].rect;
+  let own = Press {
+    flags: 0,
+    made: 0x01,
+    at: [1, 1],
+  };
+  assert!(layout.grabbed(own));
+  assert!(!layout.grabbed(Press { flags: 0x01, ..own }));
+  assert!(!layout.grabbed(Press {
+    at: [left + 1, top + 1],
+    ..own
+  }));
+  assert!(!layout.grabbed(Press { at: [-1, 1], ..own }));
+}

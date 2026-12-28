@@ -283,6 +283,32 @@ pub struct Press {
 }
 
 impl Layout {
+  /// Whether this press takes hold of the panel to move it: the person's own, on the panel and on no button.
+  pub fn grabbed(&self, press: Press) -> bool {
+    let [width, height] = self.size;
+    let [x, y] = press.at;
+    persons_own(press.flags, press.made)
+      && (0..width).contains(&x)
+      && (0..height).contains(&y)
+      && self.button_at(press.at).is_none()
+  }
+
+  /// What there is to say of the thing at the place, and where that thing stands: an icon button's name, or what
+  /// more there is of a line.
+  pub fn tip(&self, [x, y]: [i32; 2]) -> Option<(Rect, Vec<&'static str>)> {
+    let holds = |[left, top, width, height]: Rect| {
+      (left..left + width).contains(&x) && (top..top + height).contains(&y)
+    };
+    let icon = self.buttons.iter().find(|button| button.shows != Shows::Name && holds(button.rect));
+    if let Some(button) = icon {
+      return Some((button.rect, vec![button.name]));
+    }
+    // The line with what stands left of its words.
+    let line = |text: &Text| [0, text.rect[1], text.rect[0] + text.rect[2], text.rect[3]];
+    let text = self.texts.iter().find(|text| !text.description.is_empty() && holds(line(text)))?;
+    Some((line(text), text.description.iter().map(String::as_str).collect()))
+  }
+
   pub fn button_at(&self, at: [i32; 2]) -> Option<usize> {
     self.buttons.iter().position(|button| {
       let [left, top, width, height] = button.rect;

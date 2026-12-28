@@ -20,8 +20,8 @@ use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNot
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT,
   LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_SWAPBUTTON, SetCursorPos, SetForegroundWindow,
-  SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN,
-  WM_RBUTTONUP,
+  SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+  WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 use super::windows;
@@ -38,13 +38,27 @@ const STEPS: i32 = 20;
 const STEP: Duration = Duration::from_millis(12);
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
+static DRAGGING: AtomicBool = AtomicBool::new(false);
 
-type Tap = Box<dyn Fn(bool, [i32; 2], u32) + Send + Sync>;
+/// What the main button or, while something is dragged, the pointer did.
+#[derive(Clone, Copy)]
+pub enum Act {
+  Down,
+  Up,
+  Move,
+}
+
+type Tap = Box<dyn Fn(Act, [i32; 2], u32) + Send + Sync>;
 static TAP: OnceLock<Tap> = OnceLock::new();
+
+/// Have the pointer's moves handed to the tap too, or no longer.
+pub fn dragging(on: bool) {
+  DRAGGING.store(on, Ordering::Relaxed);
+}
 
 /// Have every press and release of the main button handed to `tap`, the made ones too, with the system's flags.
 /// `tap` runs on the hook's thread and so does nothing that waits.
-pub fn tap(tap: impl Fn(bool, [i32; 2], u32) + Send + Sync + 'static) {
+pub fn tap(tap: impl Fn(Act, [i32; 2], u32) + Send + Sync + 'static) {
   let _ = TAP.set(Box::new(tap));
   heard();
 }
@@ -103,12 +117,17 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     // The hook hears the buttons as the hand has them, swapped or not.
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
     let (down, up) = if swapped { (WM_RBUTTONDOWN, WM_RBUTTONUP) } else { (WM_LBUTTONDOWN, WM_LBUTTONUP) };
-    let button = wparam as u32;
-    if let Some(tap) = TAP.get().filter(|_| button == down || button == up) {
+    let act = match wparam as u32 {
+      button if button == down => Some(Act::Down),
+      button if button == up => Some(Act::Up),
+      WM_MOUSEMOVE if DRAGGING.load(Ordering::Relaxed) => Some(Act::Move),
+      _ => None,
+    };
+    if let Some((tap, act)) = TAP.get().zip(act) {
       // A press made of a touch or a pen carries no sure mark of who made it, so it counts as made.
       let touch = event.dwExtraInfo & TOUCH_MASK == TOUCH_MARK;
       let flags = if touch { event.flags | LLMHF_INJECTED } else { event.flags };
-      tap(button == down, [event.pt.x, event.pt.y], flags);
+      tap(act, [event.pt.x, event.pt.y], flags);
     }
   }
   unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }

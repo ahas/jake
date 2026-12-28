@@ -107,6 +107,18 @@ pub fn aside(monitors: &[Monitor], size: impl Fn(f64) -> [i32; 2], target: [i32;
     .find(|corner| stand(monitors, &size, corner).is_some_and(|placed| !holds(placed.rect, target)))
 }
 
+/// Where a box of `size` stands by `anchor`, its left, top, width and height: centred above it, else below, and
+/// within `area`, its left, top, right and bottom.
+pub fn beside(area: [i32; 4], anchor: [i32; 4], [width, height]: [i32; 2], gap: i32) -> [i32; 2] {
+  let [left, top, right, _] = area;
+  let [x, y, across, down] = anchor;
+  let above = y - gap - height;
+  [
+    (x + across / 2 - width / 2).min(right - width).max(left),
+    if above >= top { above } else { y + down + gap },
+  ]
+}
+
 /// Whether the place lies within `rect`, its left, top, width and height.
 pub fn holds([left, top, width, height]: [i32; 4], [x, y]: [i32; 2]) -> bool {
   (left..left + width).contains(&x) && (top..top + height).contains(&y)

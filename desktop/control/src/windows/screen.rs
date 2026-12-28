@@ -20,7 +20,9 @@ use windows_sys::Win32::UI::HiDpi::{
   DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
   SetThreadDpiAwarenessContext,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+  TME_HOVER, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_TOPMOST, KillTimer,
   MA_NOACTIVATE, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SWP_NOACTIVATE,
@@ -34,6 +36,9 @@ use crate::panel::{Order, Standing};
 
 pub use crate::draw::scaled;
 
+const WM_MOUSEHOVER: u32 = 0x02a1;
+/// The system's own wait before a pointer at rest counts as hovering.
+const HOVER_DEFAULT: u32 = u32::MAX;
 const WM_MOUSELEAVE: u32 = 0x02a3;
 /// How often a moving cursor is drawn again.
 const FRAME_MS: u32 = 15;
@@ -62,9 +67,9 @@ pub enum Command {
     shown: oneshot::Sender<bool>,
   },
   Returned,
-  /// A press or release of the main button anywhere, as the mouse hook heard it.
+  /// The main button or a dragged pointer anywhere, as the mouse hook heard it.
   Pointer {
-    down: bool,
+    act: borrow::Act,
     at: [i32; 2],
     flags: u32,
   },
@@ -136,9 +141,9 @@ fn start(ordered: mpsc::UnboundedSender<Order>, tray: bool) -> Option<Link> {
     thread: thread.recv().ok()?,
   };
   let heard = link.clone();
-  borrow::tap(move |down, at, flags| {
+  borrow::tap(move |act, at, flags| {
     if !tray::menu_open() {
-      heard.send(Command::Pointer { down, at, flags });
+      heard.send(Command::Pointer { act, at, flags });
     }
   });
   Some(link)
@@ -205,11 +210,14 @@ fn run(
             let _ = shown.send(panel.borrowing(&label));
           }
           Command::Returned => panel.returned(),
-          Command::Pointer { down, at, flags } => panel.pointer(down, at, flags),
+          Command::Pointer { act, at, flags } => panel.pointer(act, at, flags),
         }
       }
       if let Some((window, at)) = HOVER.take() {
         panel.hover(window, at);
+      }
+      if let Some((window, at)) = REST.take() {
+        panel.rest(window, at);
       }
       if let Some(order) = tray.as_mut().and_then(tray::Tray::answer) {
         // The engine has gone where nobody takes it.
@@ -235,6 +243,8 @@ fn run(
 thread_local! {
   // Where the pointer is over a window of ours, or none where it left.
   static HOVER: Cell<Option<(isize, Option<[i32; 2]>)>> = const { Cell::new(None) };
+  // Where the pointer has come to rest over one.
+  static REST: Cell<Option<(isize, [i32; 2])>> = const { Cell::new(None) };
 }
 
 /// A borderless window above the others that never takes the keyboard; destroyed when dropped.
@@ -322,20 +332,33 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
       let at = (message == WM_MOUSEMOVE).then(|| {
         let mut track = TRACKMOUSEEVENT {
           cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-          dwFlags: TME_LEAVE,
+          dwFlags: TME_LEAVE | TME_HOVER,
           hwndTrack: window,
-          dwHoverTime: 0,
+          dwHoverTime: HOVER_DEFAULT,
         };
         unsafe { TrackMouseEvent(&mut track) };
-        [i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16)]
+        point(lparam)
       });
+      if at.is_none() {
+        REST.set(None);
+      }
       HOVER.set(Some((window as isize, at)));
+      unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0) };
+      0
+    }
+    WM_MOUSEHOVER => {
+      REST.set(Some((window as isize, point(lparam))));
       unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_APP, 0, 0) };
       0
     }
     _ if tray::heard(message, lparam) => 0,
     _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
   }
+}
+
+// The place in a mouse message, from the window's corner.
+fn point(lparam: LPARAM) -> [i32; 2] {
+  [i32::from(lparam as u16 as i16), i32::from((lparam >> 16) as u16 as i16)]
 }
 
 /// How large a pixel of a 100% screen is on the monitor at `at`.
