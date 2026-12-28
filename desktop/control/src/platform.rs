@@ -99,11 +99,13 @@ pub trait Desktop {
     found: Option<&Opened>,
   ) -> impl Future<Output = Result<Opened, Refusal>> + Send;
 
-  /// The window read for `controller`: a control's id names it to that controller alone.
+  /// The window read for `controller`: a control's id names it to that controller alone. A read kept of an
+  /// unchanged picture serves unless `fresh` asks for a new one.
   fn contents(
     &self,
     controller: &str,
     window: &str,
+    fresh: bool,
   ) -> impl Future<Output = Result<Contents, Refusal>> + Send;
 
   /// What did not go as asked for `controller` since its last answer, though nothing was refused.
@@ -257,7 +259,7 @@ impl Desktop for Unsupported {
     Err(unsupported())
   }
 
-  async fn contents(&self, _: &str, _: &str) -> Result<Contents, Refusal> {
+  async fn contents(&self, _: &str, _: &str, _: bool) -> Result<Contents, Refusal> {
     Err(unsupported())
   }
 

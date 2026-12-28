@@ -69,18 +69,22 @@ pub fn within(
 }
 
 /// The input with each name it gives turned into the control of `read` that bears it; none while a name is not
-/// there. A name several controls bear is refused, since either could be meant.
+/// there. A field also answers to its label alone, and a text the window only shows answers only where no control
+/// does. A name several of those bear is refused, since either could be meant.
 pub fn resolved(input: &Input, read: &[Element]) -> Result<Option<Input>, Refusal> {
   let mut resolved = input.clone();
   for spot in resolved.spots_mut() {
     let Spot::Named { name, role } = spot else {
       continue;
     };
-    let found: Vec<&Element> = read
+    let mut found: Vec<&Element> = read
       .iter()
-      .filter(|element| element.name == *name)
+      .filter(|element| element.name == *name || element.label == *name)
       .filter(|element| role.as_ref().is_none_or(|role| element.role == *role))
       .collect();
+    if found.iter().any(|element| !element.text) {
+      found.retain(|element| !element.text);
+    }
     match found[..] {
       [] => return Ok(None),
       [one] => *spot = Spot::Control(one.id.clone()),
@@ -191,6 +195,39 @@ mod tests {
       assert!(persons_own(0x80, made));
       assert!(!persons_own(0x80 | made, made));
     }
+  }
+
+  #[test]
+  fn a_field_answers_to_its_label_and_a_shown_text_only_where_no_control_does() {
+    let one = |id: &str, name: &str, label: &str, text: bool| Element {
+      id: id.into(),
+      role: if text { "Text" } else { "Edit" }.into(),
+      name: name.into(),
+      rect: [0; 4],
+      label: label.into(),
+      text,
+    };
+    let read = [
+      one("field", "Width: 33", "Width", false),
+      one("caption", "Width", "Width", true),
+      one("note", "Done", "Done", true),
+    ];
+    let found = |name: &str| {
+      let at = Spot::Named {
+        name: name.into(),
+        role: None,
+      };
+      resolved(&Input::Move { at }, &read).unwrap()
+    };
+    let on = |id: &str| {
+      Some(Input::Move {
+        at: Spot::Control(id.into()),
+      })
+    };
+    assert_eq!(found("Width"), on("field"));
+    assert_eq!(found("Width: 33"), on("field"));
+    assert_eq!(found("Done"), on("note"));
+    assert_eq!(found("Height"), None);
   }
 
   #[test]

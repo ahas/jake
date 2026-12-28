@@ -473,7 +473,8 @@ implements and the rules every system shares; Windows is the one implemented, an
   since a browser behind other windows may stop drawing. An input drops what was read of its window.
 - **A place is named by a control's id, its name or a point.** A name, with a role where given, is looked for in
   a read taken when the input's turn comes, which is its check for a person too; the input waits for the name to
-  appear, `waitMs` and 5 seconds at most, and a name several controls bear is refused. One request names controls
+  appear, `waitMs` and 5 seconds at most. A field also answers to its label without what it holds, a text the
+  window only shows answers only where no control does, and a name several bear is refused. One request names controls
   by id or by name, not both, since a new read numbers them anew. Controls alike in role, name and place are told
   once.
 - **An answer tells where its time went** (`took`): each action's milliseconds and whether it used the virtual or

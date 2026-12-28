@@ -34,6 +34,8 @@ pub(crate) fn element(row: &Value, id: String, origin: [i32; 2]) -> Option<Eleme
     id,
     role: text(row, "role").to_owned(),
     name: name(row),
+    label: text(row, "label").to_owned(),
+    text: false,
     rect: [frame("x")? - origin[0], frame("y")? - origin[1], width, height],
   })
 }
@@ -47,7 +49,8 @@ pub fn elements(state: &Value, origin: [i32; 2], generation: u64) -> Vec<Element
   });
   let texts = rows(state, "observations")
     .enumerate()
-    .filter_map(|(at, row)| element(row, format!("{generation}.text{at}"), origin));
+    .filter_map(|(at, row)| element(row, format!("{generation}.text{at}"), origin))
+    .map(|one| Element { text: true, ..one });
   // Nothing a caller is told sets two controls of one role, name and place apart.
   let mut told = HashSet::new();
   controls

@@ -570,7 +570,7 @@ impl Desktop for Windows {
     opened
   }
 
-  async fn contents(&self, controller: &str, window: &str) -> Result<Contents, Refusal> {
+  async fn contents(&self, controller: &str, window: &str, fresh: bool) -> Result<Contents, Refusal> {
     let (hwnd, _) = windows::parse(window)?;
     let feed = match windows::minimized(hwnd) {
       true => None,
@@ -579,7 +579,8 @@ impl Desktop for Windows {
     if let Some(feed) = &feed {
       feed.first().await;
     }
-    let held = feed.as_deref().and_then(|feed| self.held(Some(controller), window, hwnd, feed));
+    let kept = feed.as_deref().filter(|_| !fresh);
+    let held = kept.and_then(|feed| self.held(Some(controller), window, hwnd, feed));
     // A window that will not be read, an elevated or a hung one, still has its picture.
     let read = match held {
       Some(read) => Ok(read),

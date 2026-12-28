@@ -770,8 +770,11 @@ impl<P: Platform> Control<P> {
     ahead: &mut Option<Ahead>,
   ) -> Result<(Input, bool), Refusal> {
     let deadline = Instant::now() + wait.min(NAMED_MOST);
+    // A read kept of a picture that stands still would miss a control the window reports only later.
+    let mut fresh = false;
     loop {
-      let contents = self.platform.contents(&controller.key, window).await?;
+      let contents = self.platform.contents(&controller.key, window, fresh).await?;
+      fresh = true;
       let reading = contents.reading.as_ref();
       self.unchecked(controller, window, reading).await?;
       if let Some(found) = input::resolved(input, &contents.controls)? {
@@ -957,8 +960,10 @@ impl<P: Platform> Control<P> {
       return Ok(());
     }
     let window = chosen.window.as_str();
-    let ((contents, read), (still, settled)) =
-      tokio::join!(timed(self.platform.contents(key, window)), timed(self.platform.still(window, acted)));
+    let ((contents, read), (still, settled)) = tokio::join!(
+      timed(self.platform.contents(key, window, false)),
+      timed(self.platform.still(window, acted))
+    );
     (took.controls, took.settle) = (Some(read), Some(settled));
     let contents = contents?;
     answer.controls = contents.controls;

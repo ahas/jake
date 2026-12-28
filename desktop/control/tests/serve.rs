@@ -49,6 +49,8 @@ struct Pc {
   clicked: Arc<Mutex<Option<Instant>>>,
   /// The controls every window reports.
   controls: Arc<Mutex<Vec<Element>>>,
+  /// Those only a fresh read reports.
+  late: Arc<Mutex<Vec<Element>>>,
   /// Where each click went.
   places: Arc<Mutex<Vec<String>>>,
 }
@@ -132,12 +134,13 @@ impl Desktop for Pc {
     }))
   }
 
-  async fn contents(&self, _: &str, window: &str) -> Result<Contents, Refusal> {
+  async fn contents(&self, _: &str, window: &str, fresh: bool) -> Result<Contents, Refusal> {
     let reading = self.reading(window).await;
-    Ok(Contents {
-      controls: self.controls.lock().unwrap().clone(),
-      reading,
-    })
+    let mut controls = self.controls.lock().unwrap().clone();
+    if fresh {
+      controls.extend(self.late.lock().unwrap().clone());
+    }
+    Ok(Contents { controls, reading })
   }
 
   fn notes(&self, _: &str) -> Vec<String> {
@@ -741,6 +744,8 @@ fn button(id: &str, name: &str) -> Element {
     role: "Button".into(),
     name: name.into(),
     rect: [0, 0, 9, 9],
+    label: name.into(),
+    text: false,
   }
 }
 
@@ -771,6 +776,10 @@ async fn a_control_is_pressed_by_its_name_once_it_appears_and_only_where_one_bea
   assert_eq!(absent["code"], "stale", "{absent}");
   assert_eq!(asked.elapsed(), Duration::from_secs(1));
   assert_eq!(clicks(&app), 1);
+
+  app.pc.late.lock().unwrap().push(button("2.ok", "OK"));
+  assert_eq!(app.ask("a", press("one")).await["ok"], true);
+  assert_eq!(clicks(&app), 2);
 }
 
 #[tokio::test(start_paused = true)]

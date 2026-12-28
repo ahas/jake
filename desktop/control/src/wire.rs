@@ -63,6 +63,9 @@ impl Request {
         _ => Vec::new(),
       })
     };
+    if spots().any(|spot| matches!(spot, Spot::Named { name, .. } if name.is_empty())) {
+      return Err("A control's name is not empty.".to_owned());
+    }
     // A name is looked for in a new read, which numbers the controls anew.
     if spots().any(|spot| matches!(spot, Spot::Control(_)))
       && spots().any(|spot| matches!(spot, Spot::Named { .. }))
@@ -275,6 +278,12 @@ pub struct Element {
   pub role: String,
   pub name: String,
   pub rect: Rect,
+  /// What a field is called, without what it holds.
+  #[serde(skip)]
+  pub label: String,
+  /// A text the window only shows, which takes nothing.
+  #[serde(skip)]
+  pub text: bool,
 }
 
 /// One place that changed, cut from the picture before and after; both base64 JPEG.
@@ -472,6 +481,7 @@ mod tests {
       json!({ "kind": "click", "x": 1, "y": 2, "control": "c" }),
       json!({ "kind": "click", "name": "OK", "control": "c" }),
       json!({ "kind": "click", "x": 1, "y": 2, "role": "Button" }),
+      json!({ "kind": "click", "name": "" }),
       json!({ "kind": "drag", "from": { "control": "c" }, "to": { "name": "OK" } }),
       json!({ "kind": "keys", "keys": [] }),
       json!({ "kind": "open" }),
