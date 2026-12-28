@@ -128,6 +128,9 @@ pub trait Desktop {
 
   /// What did not go as asked for `controller` since its last answer, though nothing was refused.
   fn notes(&self, controller: &str) -> Vec<String>;
+
+  /// Whether the window in front is this one or one it owns.
+  fn in_front(&self, window: &str) -> bool;
 }
 
 pub trait Screen {
@@ -181,6 +184,12 @@ pub trait Hands {
   /// Bring the window to the front, where the real mouse and keyboard reach it. It stays there until the
   /// controller leaves, and a halt leaves the front as it is.
   fn front(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// Bring a minimized window back; any other is left as it is.
+  fn unminimize(&self, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// Send the window behind the others, without giving it the keyboard.
+  fn back(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
 
   /// Carry `input` out with the real mouse and keyboard.
   fn borrow(
@@ -294,6 +303,10 @@ impl Desktop for Unsupported {
   fn notes(&self, _: &str) -> Vec<String> {
     Vec::new()
   }
+
+  fn in_front(&self, _: &str) -> bool {
+    false
+  }
 }
 
 impl Screen for Unsupported {
@@ -326,6 +339,14 @@ impl Hands for Unsupported {
   }
 
   async fn front(&self, _: &str, _: &str) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  async fn unminimize(&self, _: &str) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  async fn back(&self, _: &str, _: &str) -> Result<(), Refusal> {
     Err(unsupported())
   }
 

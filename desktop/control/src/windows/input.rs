@@ -124,14 +124,23 @@ fn shows_at(hwnd: HWND, point: POINT) -> bool {
   if top.is_null() {
     return false;
   }
-  let mut window = unsafe { GetAncestor(top, GA_ROOT) };
+  owned_by(unsafe { GetAncestor(top, GA_ROOT) }, hwnd)
+}
+
+// Whether `window` is `owner` or one it owns.
+fn owned_by(mut window: HWND, owner: HWND) -> bool {
   while !window.is_null() {
-    if window == hwnd {
+    if window == owner {
       return true;
     }
     window = unsafe { GetWindow(window, GW_OWNER) };
   }
   false
+}
+
+/// Whether the window in front is this one or one it owns.
+pub fn in_front(hwnd: u64) -> bool {
+  owned_by(unsafe { GetForegroundWindow() }, hwnd as usize as HWND)
 }
 
 /// A background drag under way. Dropped before it is done, a cut's doing, it lets the window's button go.

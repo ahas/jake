@@ -26,6 +26,10 @@ use tokio::time::Instant;
 /// Typed text `hang` never ends, `held` ends once released, `real` asks for the real keyboard and `real-hang` never gives it back.
 #[derive(Clone, Default)]
 struct Pc {
+  /// The window the person has in front.
+  fronted: Arc<Mutex<Option<String>>>,
+  /// What was brought to the front or sent behind, apart from what was done in a window.
+  moved_windows: Arc<Mutex<Vec<String>>>,
   did: Arc<Mutex<Vec<String>>>,
   person: Arc<Notify>,
   happened: Arc<Notify>,
@@ -161,6 +165,10 @@ impl Desktop for Pc {
   fn notes(&self, _: &str) -> Vec<String> {
     Vec::new()
   }
+
+  fn in_front(&self, window: &str) -> bool {
+    self.fronted.lock().unwrap().as_deref() == Some(window)
+  }
 }
 
 impl Screen for Pc {
@@ -215,6 +223,9 @@ impl Hands for Pc {
       self.note(format!("{key} clicks"));
       *self.clicked.lock().unwrap() = Some(Instant::now());
     }
+    if let Input::Stroke { .. } = input {
+      return Err(Unperformed::NeedsRealInput);
+    }
     let Input::Type { text } = input else {
       return Ok(by);
     };
@@ -237,16 +248,27 @@ impl Hands for Pc {
     Ok(by)
   }
 
-  async fn front(&self, _: &str, _: &str) -> Result<(), Refusal> {
+  async fn front(&self, key: &str, window: &str) -> Result<(), Refusal> {
+    self.moved_windows.lock().unwrap().push(format!("{key} fronts {window}"));
     match self.stuck.load(Ordering::Relaxed) {
       true => Err(Refusal::coded(Code::Covered, "stuck")),
       false => Ok(()),
     }
   }
 
+  async fn unminimize(&self, _: &str) -> Result<(), Refusal> {
+    Ok(())
+  }
+
+  async fn back(&self, key: &str, window: &str) -> Result<(), Refusal> {
+    self.moved_windows.lock().unwrap().push(format!("{key} lowers {window}"));
+    Ok(())
+  }
+
   async fn borrow(&self, key: &str, _: &str, input: &Input) -> Result<(), Refusal> {
     self.note(format!("{key} borrows"));
-    if matches!(input, Input::Type { text } if text == "real-hang") {
+    let held = matches!(input, Input::Stroke { .. });
+    if held || matches!(input, Input::Type { text } if text == "real-hang") {
       std::future::pending::<()>().await;
     }
     self.unseen.store(self.deaf.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -582,6 +604,43 @@ async fn a_window_the_real_mouse_was_needed_for_takes_it_from_the_first_until_th
   app.pc.stuck.store(true, Ordering::Relaxed);
   let (answer, did) = tried(&app, "three", drag).await;
   assert_eq!((&answer["code"], did), (&json!("covered"), vec!["returned".to_owned()]), "{answer}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_moves_front_or_back_neither_when_another_has_it_nor_under_the_persons_hand() {
+  let app = app_on(kept("front"));
+  app.ask("b", typing("two", &["theirs"])).await;
+  for kind in ["front", "back"] {
+    let refused = app.ask("a", json!([{ "kind": kind, "id": "two" }])).await;
+    assert_eq!(refused["code"], "window-busy", "{kind} {refused}");
+  }
+
+  *app.pc.moved.lock().unwrap() = Some(Instant::now());
+  *app.pc.fronted.lock().unwrap() = Some("one".into());
+  for kind in ["front", "back"] {
+    let refused = app.ask("a", json!([{ "kind": kind, "id": "one" }])).await;
+    assert_eq!(refused["code"], "person-active", "{kind} {refused}");
+  }
+  assert!(app.pc.moved_windows.lock().unwrap().is_empty());
+
+  // A window the person does not have in front goes back while they work.
+  assert_eq!(app.ask("a", json!([{ "kind": "back", "id": "game" }])).await["ok"], true);
+  *app.pc.moved.lock().unwrap() = None;
+  let fronted = app.ask("a", json!([{ "kind": "front", "id": "one" }])).await;
+  assert_eq!((&fronted["ok"], &fronted["window"]["id"]), (&json!(true), &json!("one")), "{fronted}");
+  assert_eq!(*app.pc.moved_windows.lock().unwrap(), ["a lowers game", "a fronts one"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stroke_stops_at_the_persons_touch() {
+  let app = app_on(kept("stroke"));
+  let points = json!([{ "x": 1, "y": 1 }, { "x": 9, "y": 9 }]);
+  let actions = json!([{ "kind": "window", "id": "one" }, { "kind": "stroke", "points": points }]);
+  let stream = app.send(request("a", actions)).await;
+  app.pc.until("a borrows").await;
+  app.pc.person.notify_waiters();
+  assert_eq!(answer(stream).await["code"], "person-active");
+  assert_eq!(app.pc.did(), ["a borrows", "a halted", "returned"]);
 }
 
 fn clicks(app: &App) -> usize {

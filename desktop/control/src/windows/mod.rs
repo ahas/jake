@@ -6,6 +6,7 @@ mod browser;
 mod capture;
 mod engine;
 mod folder;
+mod hand;
 mod host;
 mod input;
 mod overlay;
@@ -185,15 +186,9 @@ impl Windows {
     input: &Input,
     mode: &str,
   ) -> Result<Sent, Unperformed> {
-    let (window, read) = locked(&self.read).get(controller).cloned().unwrap_or_default();
-    // Without its own window's controls, an input resolves only where it names none.
-    if window != open.window.id && input::places(input, &[], false).is_err() {
-      let message = "That control was read in another window; look at this one first.";
-      return Err(Unperformed::Refused(Refusal::coded(Code::Stale, message)));
-    }
     // LibreOffice's controls are clicked by moving the person's cursor, so it is given places alone.
     let tokens = !windows::class(open.hwnd).starts_with("SAL");
-    let places = input::places(input, &read, tokens).map_err(Unperformed::Refused)?;
+    let places = self.places(controller, open, input, tokens)?;
     // The real mouse would press whatever stands outside the window.
     let [left, top, right, bottom] = windows::bounds(open.hwnd);
     // A control the engine acts on by name may stand scrolled out of the window.
@@ -288,6 +283,44 @@ impl Windows {
       locked(&self.focus).insert(controller.to_owned(), focus);
     }
     Ok(by)
+  }
+
+  // The places the input names, against the controls the controller read of this window.
+  fn places(
+    &self,
+    controller: &str,
+    open: &windows::Open,
+    input: &Input,
+    tokens: bool,
+  ) -> Result<Vec<Place>, Unperformed> {
+    let (window, read) = locked(&self.read).get(controller).cloned().unwrap_or_default();
+    // Without its own window's controls, an input resolves only where it names none.
+    if window != open.window.id && input::places(input, &[], false).is_err() {
+      let message = "That control was read in another window; look at this one first.";
+      return Err(Unperformed::Refused(Refusal::coded(Code::Stale, message)));
+    }
+    input::places(input, &read, tokens).map_err(Unperformed::Refused)
+  }
+
+  // The real mouse held along the points, none of which lies outside the window.
+  async fn stroke(&self, controller: &str, open: &windows::Open, input: &Input) -> Result<(), Unperformed> {
+    let places = self.places(controller, open, input, false)?;
+    let [left, top, right, bottom] = windows::bounds(open.hwnd);
+    within(places.iter().map(|place| place.at), [right - left, bottom - top])
+      .map_err(Unperformed::Refused)?;
+    locked(&self.focus).remove(controller);
+    locked(&self.pointed).remove(controller);
+    let points: Vec<[i32; 2]> =
+      places.iter().map(|place| [left + place.at[0], top + place.at[1]]).collect();
+    let (Some(first), Some(last)) = (places.first(), points.last()) else {
+      return Ok(());
+    };
+    self.glide(controller, points[0], true).await;
+    borrow::travel(points[0]).await;
+    input::uncover(open.hwnd, first.at).map_err(Unperformed::Refused)?;
+    hand::stroke(&points).await;
+    self.glide(controller, *last, false).await;
+    Ok(())
   }
 
   // The cursor gets there before anything is done there; a cursor that cannot be drawn holds nothing up.
@@ -532,17 +565,22 @@ impl Launch for Launcher<'_> {
   }
 
   async fn restore(&self, window: &str) -> Result<(), Refusal> {
-    let (hwnd, _) = windows::parse(window)?;
-    if !windows::minimized(hwnd) {
-      return Ok(());
-    }
-    windows::restore(hwnd);
-    let deadline = Instant::now() + RESTORE_MOST;
-    while windows::minimized(hwnd) && Instant::now() < deadline {
-      sleep(POLL).await;
-    }
-    Ok(())
+    restore(window).await
   }
+}
+
+// Bring a minimized window back and give it its moment to come.
+async fn restore(window: &str) -> Result<(), Refusal> {
+  let (hwnd, _) = windows::parse(window)?;
+  if !windows::minimized(hwnd) {
+    return Ok(());
+  }
+  windows::restore(hwnd);
+  let deadline = Instant::now() + RESTORE_MOST;
+  while windows::minimized(hwnd) && Instant::now() < deadline {
+    sleep(POLL).await;
+  }
+  Ok(())
 }
 
 impl Desktop for Windows {
@@ -619,6 +657,10 @@ impl Desktop for Windows {
 
   fn notes(&self, controller: &str) -> Vec<String> {
     locked(&self.notes).remove(controller).unwrap_or_default()
+  }
+
+  fn in_front(&self, window: &str) -> bool {
+    windows::parse(window).is_ok_and(|(hwnd, _)| input::in_front(hwnd))
   }
 }
 
@@ -714,6 +756,7 @@ impl Hands for Windows {
         locked(&self.pointed).remove(controller);
         self.press(controller, &open, keys).await.map(|()| Sent::Posted)
       }
+      Input::Stroke { .. } => Err(Unperformed::NeedsRealInput),
       _ => self.point(controller, &open, input, "background").await,
     };
     if done.is_ok() {
@@ -727,6 +770,25 @@ impl Hands for Windows {
     self.fronts.bring(controller, open.hwnd).await
   }
 
+  async fn unminimize(&self, window: &str) -> Result<(), Refusal> {
+    // Every other bar is told first, so a window that takes no input is not restored.
+    match input::target(window) {
+      Err(refusal) if refusal.code == Some(Code::Minimized) => restore(window).await,
+      target => target.map(drop),
+    }
+  }
+
+  async fn back(&self, controller: &str, window: &str) -> Result<(), Refusal> {
+    let open = match input::target(window) {
+      // A minimized window is behind everything already.
+      Err(refusal) if refusal.code == Some(Code::Minimized) => return Ok(()),
+      target => target?,
+    };
+    self.fronts.give_back_from(controller, open.hwnd);
+    windows::lower(open.hwnd);
+    Ok(())
+  }
+
   async fn borrow(&self, controller: &str, window: &str, input: &Input) -> Result<(), Refusal> {
     let open = input::target(window)?;
     self.drop_kept(window);
@@ -736,6 +798,7 @@ impl Hands for Windows {
     let done = match input {
       Input::Type { text } => self.type_real(controller, &open, text).await,
       Input::Keys { keys } => self.press_real(controller, &open, keys).await,
+      Input::Stroke { .. } => self.stroke(controller, &open, input).await,
       _ => self.point(controller, &open, input, "foreground").await.map(drop),
     };
     if done.is_ok() {

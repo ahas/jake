@@ -110,10 +110,10 @@ fn at_a_point(input: &Input) -> bool {
   input.spots().iter().any(|spot| matches!(spot, Spot::Point { .. }))
 }
 
-// Whether the input is the pointer's at a place of the picture: a click or wheel at a point, or any drag.
+// Whether the input is the pointer's at a place of the picture: a click or wheel at a point, any drag or stroke.
 fn placed(input: &Input) -> bool {
   match input {
-    Input::Drag { .. } => true,
+    Input::Drag { .. } | Input::Stroke { .. } => true,
     Input::Click { .. } | Input::Wheel { .. } => at_a_point(input),
     _ => false,
   }
@@ -728,7 +728,15 @@ impl<P: Platform> Control<P> {
         },
       });
       // Timed as it ends, so nothing that moved while it was readied counts as its effect.
-      if matches!(action, Action::Input(_) | Action::Open(_) | Action::Approve { .. }) {
+      let reaches = matches!(
+        action,
+        Action::Input(_)
+          | Action::Open(_)
+          | Action::Approve { .. }
+          | Action::Front { .. }
+          | Action::Back { .. }
+      );
+      if reaches {
         *acted = Some(Instant::now());
       }
       *opened = done?.or(*opened);
@@ -797,19 +805,20 @@ impl<P: Platform> Control<P> {
         }
       }
       Action::Window { id } => {
-        let open = self.platform.windows().await?;
-        let Some(covers) = open.iter().find(|window| window.id == *id).map(|window| window.overlay) else {
-          return Err(Refusal::coded(Code::Stale, format!("No window {id} is open now.")));
-        };
-        self.take(controller, id, wait).await?;
-        // The window chosen again keeps the tab it was left on.
-        if self.registry.remembered(key).is_none_or(|last| last.window != *id) {
-          let opened = Opened {
-            window: id.clone(),
-            tab: None,
-          };
-          self.registry.remember(key, opened, covers);
+        let covers = self.take_open(controller, id, wait).await?;
+        self.choose(key, id, covers);
+      }
+      Action::Front { id } => {
+        let covers = self.take_open(controller, id, wait).await?;
+        self.bring_forward(controller, id).await?;
+        self.choose(key, id, covers);
+      }
+      Action::Back { id } => {
+        self.take_open(controller, id, wait).await?;
+        if self.platform.still_for() < STILL && self.platform.in_front(id) {
+          return Err(person_active());
         }
+        self.platform.back(key, id).await?;
       }
       Action::Open(target) => {
         let last = self.registry.remembered(key);
@@ -849,6 +858,62 @@ impl<P: Platform> Control<P> {
       }
     }
     Ok(None)
+  }
+
+  // The turn on a window that is open now; whether it lies over a monitor.
+  async fn take_open(&self, controller: &Controller, id: &str, wait: Duration) -> Result<bool, Refusal> {
+    let open = self.platform.windows().await?;
+    let Some(covers) = open.iter().find(|window| window.id == id).map(|window| window.overlay) else {
+      return Err(Refusal::coded(Code::Stale, format!("No window {id} is open now.")));
+    };
+    self.take(controller, id, wait).await?;
+    Ok(covers)
+  }
+
+  // The window chosen again keeps the tab it was left on.
+  fn choose(&self, key: &str, id: &str, covers: bool) {
+    if self.registry.remembered(key).is_none_or(|last| last.window != id) {
+      let opened = Opened {
+        window: id.to_owned(),
+        tab: None,
+      };
+      self.registry.remember(key, opened, covers);
+    }
+  }
+
+  // The front is moved under the person's eyes, so it is taken as the real mouse and keyboard are.
+  async fn bring_forward(&self, controller: &Controller, window: &str) -> Result<(), Refusal> {
+    let key = controller.key.as_str();
+    if !self.registry.borrow(key) {
+      return Err(lent_elsewhere());
+    }
+    let done = self.brought_forward(controller, window).await;
+    self.registry.give_back(key);
+    done
+  }
+
+  async fn brought_forward(&self, controller: &Controller, window: &str) -> Result<(), Refusal> {
+    let key = controller.key.as_str();
+    let touched = self.platform.touched();
+    tokio::pin!(touched);
+    if self.platform.still_for() < STILL {
+      return Err(person_active());
+    }
+    self.platform.borrowing(controller).await?;
+    let brought = async {
+      self.platform.unminimize(window).await?;
+      self.platform.front(key, window).await
+    };
+    let done = tokio::select! {
+      biased;
+      () = &mut touched => {
+        self.platform.halt(key).await;
+        Err(person_active())
+      }
+      done = brought => done,
+    };
+    self.platform.returned();
+    done
   }
 
   // A name is looked for in a read of the controller's own, which is the check for a person too: the input with
@@ -1001,12 +1066,13 @@ impl<P: Platform> Control<P> {
     }
     told.effect = None;
     if !self.registry.borrow(key) {
-      let message = "The real mouse and keyboard are lent to another controller.";
-      return Err(Refusal::coded(Code::BorrowBusy, message));
+      return Err(lent_elsewhere());
     }
     let done = self.borrowed(controller, window, input, judged, sent, told).await;
     let worked = done.is_ok() && told.effect != Some(Effect::Nothing);
-    if worked && placed(input) && matches!(judged, Judged::Whole(_)) {
+    // A stroke takes the real mouse in every window, so it tells nothing of this one.
+    let tells = placed(input) && !matches!(input, Input::Stroke { .. });
+    if worked && tells && matches!(judged, Judged::Whole(_)) {
       self.registry.needs_real(key, window);
     }
     self.registry.give_back(key);
@@ -1033,11 +1099,10 @@ impl<P: Platform> Control<P> {
     told: &mut Told,
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
-    let active = || Refusal::coded(Code::PersonActive, "The person is using the mouse or keyboard.");
     let touched = self.platform.touched();
     tokio::pin!(touched);
     if self.platform.still_for() < STILL {
-      return Err(active());
+      return Err(person_active());
     }
     self.platform.borrowing(controller).await?;
     if let Err(refusal) = self.platform.front(key, window).await {
@@ -1051,7 +1116,7 @@ impl<P: Platform> Control<P> {
       biased;
       () = &mut touched => {
         self.platform.halt(key).await;
-        Err(active())
+        Err(person_active())
       }
       done = self.platform.borrow(key, window, input) => done,
     };
@@ -1159,6 +1224,14 @@ async fn timed<T>(segment: impl Future<Output = T>) -> (T, u64) {
   let began = Instant::now();
   let done = segment.await;
   (done, millis(began.elapsed()))
+}
+
+fn person_active() -> Refusal {
+  Refusal::coded(Code::PersonActive, "The person is using the mouse or keyboard.")
+}
+
+fn lent_elsewhere() -> Refusal {
+  Refusal::coded(Code::BorrowBusy, "The real mouse and keyboard are lent to another controller.")
 }
 
 fn cut() -> Refusal {

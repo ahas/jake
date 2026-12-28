@@ -1,5 +1,7 @@
 // One request and one answer, a line of JSON each, as `bmo/pc` sends and reads them.
 
+use std::ops::RangeInclusive;
+
 use serde::{Deserialize, Serialize};
 
 use crate::check::Shown;
@@ -7,6 +9,7 @@ use crate::check::Shown;
 /// The version of the request this app reads.
 const VERSION: u32 = 1;
 const WAIT_MOST_MS: u64 = 600_000;
+const STROKE_POINTS: RangeInclusive<usize> = 2..=200;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -53,6 +56,9 @@ impl Request {
         }
         Action::Input(Input::Keys { keys }) if keys.is_empty() => {
           return Err("keys names at least one key.".to_owned());
+        }
+        Action::Input(Input::Stroke { points }) if !STROKE_POINTS.contains(&points.len()) => {
+          return Err("A stroke has 2 to 200 points.".to_owned());
         }
         _ => {}
       }
@@ -108,6 +114,14 @@ pub enum Action {
   Window {
     id: String,
   },
+  /// Bring the window to the front, where it stays chosen.
+  Front {
+    id: String,
+  },
+  /// Send the window behind the others.
+  Back {
+    id: String,
+  },
   Open(Target),
   #[serde(untagged)]
   Input(Input),
@@ -141,6 +155,10 @@ pub enum Input {
     from: Spot,
     to: Spot,
   },
+  /// The main button held along the points, in their order.
+  Stroke {
+    points: Vec<Spot>,
+  },
   Type {
     text: String,
   },
@@ -155,6 +173,7 @@ impl Input {
     match self {
       Self::Move { at } | Self::Click { at, .. } | Self::Wheel { at, .. } => vec![at],
       Self::Drag { from, to } => vec![from, to],
+      Self::Stroke { points } => points.iter().collect(),
       Self::Type { .. } | Self::Keys { .. } => Vec::new(),
     }
   }
@@ -163,6 +182,7 @@ impl Input {
     match self {
       Self::Move { at } | Self::Click { at, .. } | Self::Wheel { at, .. } => vec![at],
       Self::Drag { from, to } => vec![from, to],
+      Self::Stroke { points } => points.iter_mut().collect(),
       Self::Type { .. } | Self::Keys { .. } => Vec::new(),
     }
   }
@@ -401,6 +421,14 @@ mod tests {
       (json!({ "kind": "view" }), format!("{:?}", Action::View)),
       (json!({ "kind": "wait" }), format!("{:?}", Action::Wait)),
       (json!({ "kind": "done" }), format!("{:?}", Action::Done)),
+      (json!({ "kind": "front", "id": "w" }), format!("{:?}", Action::Front { id: "w".into() })),
+      (json!({ "kind": "back", "id": "w" }), format!("{:?}", Action::Back { id: "w".into() })),
+      (
+        json!({ "kind": "stroke", "points": [{ "x": 1, "y": 2 }, { "control": "c" }] }),
+        input(Input::Stroke {
+          points: vec![point(), named()],
+        }),
+      ),
       (
         json!({ "kind": "window", "id": "w" }),
         format!("{:?}", Action::Window { id: "w".into() }),

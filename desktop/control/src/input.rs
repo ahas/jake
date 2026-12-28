@@ -77,6 +77,30 @@ pub fn within(
   Err(Refusal::plain("The place lies outside the window."))
 }
 
+/// The pixels from one pointer place to the next that draw the lines between `points`, `most` apart at most;
+/// the first point is not among them.
+pub fn path(points: &[[i32; 2]], most: i32) -> Vec<[i32; 2]> {
+  points
+    .windows(2)
+    .flat_map(|pair| {
+      let (from, to) = (pair[0], pair[1]);
+      let longest = (to[0] - from[0]).abs().max((to[1] - from[1]).abs());
+      let steps = (longest + most - 1) / most;
+      (1..=steps).map(move |step| [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * step / steps))
+    })
+    .collect()
+}
+
+/// A pixel of the desktop, which spans `[left, top, width, height]`, as the 65536 steps an absolute mouse move
+/// counts each way; rounded up, so the system's rounding down lands on the pixel.
+pub fn absolute([x, y]: [i32; 2], [left, top, width, height]: [i32; 4]) -> [i32; 2] {
+  let steps = |at: i32, size: i32| {
+    let (at, size) = (i64::from(at), i64::from(size.max(1)));
+    i32::try_from((at * 65_536 + size - 1) / size).unwrap_or(0)
+  };
+  [steps(x - left, width), steps(y - top, height)]
+}
+
 /// The input with each name it gives turned into the control of `read` that bears it; none while a name is not
 /// there. A field also answers to its label alone, and a text the window only shows answers only where no control
 /// does. A name several of those bear is refused, since either could be meant.
@@ -255,6 +279,20 @@ mod tests {
     for outside in [[10, 0], [0, 5], [-1, 0]] {
       assert!(within([[0, 0], outside], [10, 5]).is_err(), "{outside:?}");
     }
+  }
+
+  #[test]
+  fn an_absolute_move_lands_on_its_pixel_of_a_desktop_that_begins_left_of_zero() {
+    let desk = [-1920, 0, 4480, 1440];
+    for at in [[-1920, 0], [-1, 1], [0, 719], [2559, 1439]] {
+      let steps = absolute(at, desk);
+      let back = [0, 1].map(|axis| {
+        let pixels = i64::from(steps[axis]) * i64::from(desk[axis + 2]) / 65_536;
+        desk[axis] + i32::try_from(pixels).unwrap()
+      });
+      assert_eq!(back, at);
+    }
+    assert_eq!(path(&[[0, 0], [10, 0], [10, 4]], 5), [[5, 0], [10, 0], [10, 4]]);
   }
 
   #[test]

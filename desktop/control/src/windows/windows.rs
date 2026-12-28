@@ -37,7 +37,7 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   EnumChildWindows, EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetClientRect,
   GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-  GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
+  GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
   SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
   ShowWindowAsync,
 };
@@ -257,6 +257,12 @@ pub fn raise(hwnd: u64) {
     SetWindowPos(handle(hwnd), HWND_TOPMOST, 0, 0, 0, 0, flags);
     SetWindowPos(handle(hwnd), HWND_NOTOPMOST, 0, 0, 0, 0, flags);
   }
+}
+
+/// Send the window behind every other without giving or taking the keyboard.
+pub fn lower(hwnd: u64) {
+  let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+  unsafe { SetWindowPos(handle(hwnd), HWND_BOTTOM, 0, 0, 0, 0, flags) };
 }
 
 unsafe extern "system" fn collect_window(hwnd: HWND, into: LPARAM) -> BOOL {

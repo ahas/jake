@@ -357,6 +357,13 @@ impl Fronts {
     }
   }
 
+  /// Give the person their window back where `window` is the one brought for the controller.
+  pub fn give_back_from(&self, controller: &str, window: u64) {
+    if self.brought().get(controller).is_some_and(|brought| brought.window == window) {
+      self.give_back(controller);
+    }
+  }
+
   /// Leave the front as it is: the person has taken over.
   pub fn forget(&self, controller: &str) {
     self.brought().remove(controller);
