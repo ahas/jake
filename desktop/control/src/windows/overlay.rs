@@ -5,25 +5,14 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
-use windows_sys::Win32::Foundation::POINT;
-use windows_sys::Win32::Graphics::Gdi::{
-  CreatePen, CreateSolidBrush, DeleteObject, Ellipse, GetStockObject, HDC, NULL_BRUSH, PS_SOLID, Polygon,
-  SelectObject,
-};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  LWA_COLORKEY, SetLayeredWindowAttributes, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-  WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+  WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
-use super::screen::{self, Type, Window, scaled};
+use super::screen::{self, Window};
+use crate::draw;
 use crate::panel::colour;
 
-/// What is left unpainted shows the screen behind.
-const CLEAR: u32 = 0xff00ff;
-/// The room around the arrow's tip for the ring of a press.
-const TIP: i32 = 16;
-const TAG: i32 = 24;
-const ARROW: [[i32; 2]; 7] = [[0, 0], [0, 20], [5, 15], [9, 23], [13, 21], [9, 14], [15, 14]];
 const MOVE_LEAST: Duration = Duration::from_millis(40);
 const MOVE_MOST: Duration = Duration::from_millis(160);
 const PRESSED: Duration = Duration::from_millis(200);
@@ -40,8 +29,16 @@ struct Cursor {
   press: bool,
   pressed: Option<Instant>,
   arrived: Option<oneshot::Sender<()>>,
-  // The scale the window is drawn at, and whether with the ring of a press.
-  drawn: Option<(f64, bool)>,
+  drawn: Option<Drawn>,
+}
+
+/// The picture a cursor's window holds.
+#[derive(Clone, Copy)]
+struct Drawn {
+  // The scale it is drawn at, and whether with the ring of a press.
+  of: (f64, bool),
+  spot: [i32; 2],
+  size: [i32; 2],
 }
 
 #[derive(Default)]
@@ -59,7 +56,6 @@ impl Cursors {
     let Some(window) = Window::new(style) else {
       return false;
     };
-    unsafe { SetLayeredWindowAttributes(window.handle(), screen::colour(CLEAR), 0, LWA_COLORKEY) };
     let turn = (0..).find(|turn| self.held.values().all(|held| held.turn != *turn)).unwrap_or_default();
     let mut cursor = Cursor {
       window,
@@ -141,59 +137,23 @@ impl Cursor {
   }
 
   fn show(&mut self) {
-    let scale = screen::scale_at(self.at);
-    let set = Type {
-      size: scaled(14, scale),
-      bold: true,
-      rgb: 0xffffff,
-    };
-    let tag = screen::width(&self.label, set).min(scaled(240, scale)) + scaled(16, scale);
-    let size = [scaled(TIP + 16, scale) + tag, scaled(TIP + 24 + TAG, scale)];
-    let drawn = (scale, self.pressed.is_some());
-    if self.drawn != Some(drawn) {
+    let of = (screen::scale_at(self.at), self.pressed.is_some());
+    if self.drawn.is_none_or(|drawn| drawn.of != of)
+      && let Some(drawn) = self.redraw(of)
+    {
       self.drawn = Some(drawn);
-      let (label, rgb, pressed) = (self.label.clone(), colour(self.turn), drawn.1);
-      self.window.draw(move |dc| paint(dc, size, scale, rgb, &label, set, pressed));
     }
-    let tip = scaled(TIP, scale);
-    self.window.place([self.at[0] - tip, self.at[1] - tip, size[0], size[1]]);
+    if let Some(Drawn { spot, size, .. }) = self.drawn {
+      self.window.place([self.at[0] - spot[0], self.at[1] - spot[1], size[0], size[1]]);
+    }
   }
-}
 
-fn paint(dc: HDC, size: [i32; 2], scale: f64, rgb: u32, label: &str, set: Type, pressed: bool) {
-  screen::fill(dc, [0, 0, size[0] + 1, size[1] + 1], 0, CLEAR);
-  let tip = scaled(TIP, scale);
-  if pressed {
-    ring(dc, tip, scaled(12, scale), scaled(3, scale), rgb);
-  }
-  let arrow = ARROW.map(|[x, y]| POINT {
-    x: tip + scaled(x, scale),
-    y: tip + scaled(y, scale),
-  });
-  unsafe {
-    let brush = CreateSolidBrush(screen::colour(rgb));
-    let pen = CreatePen(PS_SOLID, scaled(2, scale), screen::colour(0xffffff));
-    let before = (SelectObject(dc, brush), SelectObject(dc, pen));
-    Polygon(dc, arrow.as_ptr(), arrow.len() as i32);
-    SelectObject(dc, before.0);
-    SelectObject(dc, before.1);
-    DeleteObject(brush);
-    DeleteObject(pen);
-  }
-  let left = tip + scaled(12, scale);
-  let tag = [left, scaled(TIP + 24, scale), size[0] - left, scaled(TAG, scale)];
-  screen::fill(dc, tag, scaled(4, scale), rgb);
-  let pad = scaled(8, scale);
-  screen::write(dc, label, set, [tag[0] + pad, tag[1], tag[2] - 2 * pad + 1, tag[3]], false);
-}
-
-fn ring(dc: HDC, centre: i32, radius: i32, thick: i32, rgb: u32) {
-  unsafe {
-    let pen = CreatePen(PS_SOLID, thick, screen::colour(rgb));
-    let before = (SelectObject(dc, GetStockObject(NULL_BRUSH)), SelectObject(dc, pen));
-    Ellipse(dc, centre - radius, centre - radius, centre + radius, centre + radius);
-    SelectObject(dc, before.0);
-    SelectObject(dc, before.1);
-    DeleteObject(pen);
+  fn redraw(&self, of: (f64, bool)) -> Option<Drawn> {
+    let (scale, pressed) = of;
+    let draw::Cursor { pixels, spot } =
+      draw::cursor(&self.label, colour(self.turn), scale, pressed, &screen::Gdi)?;
+    let corner = [0, 1].map(|side| self.at[side] - spot[side]);
+    let size = [pixels.width() as i32, pixels.height() as i32];
+    self.window.picture(corner, &pixels).then_some(Drawn { of, spot, size })
   }
 }

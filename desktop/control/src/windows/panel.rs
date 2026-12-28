@@ -8,21 +8,19 @@ use windows_sys::Win32::Graphics::Gdi::{
   GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  GetCursorPos, IsWindowVisible, LLMHF_INJECTED, LWA_ALPHA, SPI_GETWORKAREA, SetLayeredWindowAttributes,
-  SystemParametersInfoW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-  WS_EX_TRANSPARENT, WindowFromPoint,
+  GetCursorPos, IsWindowVisible, LLMHF_INJECTED, SPI_GETWORKAREA, SystemParametersInfoW, WS_EX_LAYERED,
+  WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
 use super::screen::{self, Type, Window, scaled};
+use crate::draw;
 use crate::panel::{Layout, Order, Press, Standing, layout};
 
 const GROUND: u32 = 0x202124;
 const WORDS: u32 = 0xffffff;
-const HINT: u32 = 0xf2f2f2;
 // Rest, hover and press of a button that lets work on, and of one that stops it.
 const LETS: [u32; 3] = [0x3c4043, 0x4a4e51, 0x5f6368];
 const STOPS: [u32; 3] = [0xb3261e, 0xc5362d, 0x8c1d18];
-const NOTICE: [i32; 2] = [440, 72];
 const EDGE: i32 = 8;
 
 pub struct Panel {
@@ -191,36 +189,21 @@ impl Panel {
     let Some(window) = Window::new(style) else {
       return false;
     };
-    unsafe { SetLayeredWindowAttributes(window.handle(), 0, 242, LWA_ALPHA) };
     let mut pointer = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut pointer) };
     let scale = screen::scale_at([pointer.x, pointer.y]);
     let area = monitor_area(pointer);
-    let [width, height] = NOTICE.map(|length| scaled(length, scale));
     let words = format!("{label} · 마우스와 키보드 사용 중");
-    window.draw(move |dc| {
-      screen::fill(dc, [0, 0, width + 1, height + 1], 0, STOPS[0]);
-      let (pad, line) = (scaled(12, scale), scaled(24, scale));
-      let title = Type {
-        size: scaled(18, scale),
-        bold: true,
-        rgb: WORDS,
-      };
-      screen::write(dc, &words, title, [pad, pad, width - 2 * pad, line], true);
-      let hint = Type {
-        size: scaled(14, scale),
-        bold: false,
-        rgb: HINT,
-      };
-      screen::write(
-        dc,
-        "마우스나 키보드를 만지면 바로 중지됩니다",
-        hint,
-        [pad, pad + line, width - 2 * pad, line],
-        true,
-      );
-    });
-    window.place([area[0] + (area[2] - area[0] - width) / 2, area[1] + scaled(EDGE, scale), width, height]);
+    let hint = "마우스나 키보드를 만지면 바로 중지됩니다";
+    let Some(picture) = draw::notice(&words, hint, scale, &screen::Gdi) else {
+      return false;
+    };
+    let [width, height] = [picture.width() as i32, picture.height() as i32];
+    let corner = [area[0] + (area[2] - area[0] - width) / 2, area[1] + scaled(EDGE, scale)];
+    if !window.picture(corner, &picture) {
+      return false;
+    }
+    window.place([corner[0], corner[1], width, height]);
     let shown = unsafe { DwmFlush() } == 0 && unsafe { IsWindowVisible(window.handle()) } != 0;
     self.notice = shown.then_some(window);
     shown

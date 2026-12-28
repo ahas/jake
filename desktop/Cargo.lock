@@ -2604,6 +2604,7 @@ dependencies = [
  "platform-windows",
  "serde",
  "serde_json",
+ "tiny-skia",
  "tokio",
  "unicode-normalization",
  "url",
