@@ -1,5 +1,5 @@
-// The console program a connection to the PC starts: one request from its standard input, or from the one
-// caller of a loopback port, carried to the PC's controls.
+// The console program a connection to the PC starts: requests from its standard input, or one from the caller
+// of a loopback port, carried to the PC's controls.
 
 #[cfg(windows)]
 fn main() {

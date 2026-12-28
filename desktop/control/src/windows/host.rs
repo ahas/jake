@@ -5,6 +5,7 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -20,7 +21,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use super::resident::START_FAILURE;
 use super::{pipe, sessions, shared_folder};
 use crate::platform::Refusal;
-use crate::relay::{Host, Session, admit, carry, own_version};
+use crate::relay::{Host, Session, admit, carry, own_version, serve};
 use crate::wire::Code;
 
 /// How long a pipe whose holder listens no more is waited for.
@@ -67,6 +68,10 @@ async fn relay(arguments: &[String]) -> io::Result<()> {
   };
   match arguments {
     [] => carry(&pc, &version, BufReader::new(tokio::io::stdin()), tokio::io::stdout()).await,
+    [flag] if flag == "--serve" => {
+      let input = BufReader::new(tokio::io::stdin());
+      serve(Arc::new(pc), &version, input, tokio::io::stdout()).await?;
+    }
     [flag, port, token] if flag == "--listen" => {
       let port: u16 = port.parse().map_err(io::Error::other)?;
       let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
@@ -77,7 +82,7 @@ async fn relay(arguments: &[String]) -> io::Result<()> {
         carry(&pc, &version, caller, back).await;
       }
     }
-    _ => return Err(io::Error::other("usage: bmo-control-relay [--listen <port> <token>]")),
+    _ => return Err(io::Error::other("usage: bmo-control-relay [--serve | --listen <port> <token>]")),
   }
   Ok(())
 }

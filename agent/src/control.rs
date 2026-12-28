@@ -1,9 +1,11 @@
-// The PC's controls behind an installed agent (docs/architecture.md, 「Carrying a byte stream」): each stream
-// to their port is carried by a relay of its own, the one the PC was last laid with.
+// The PC's controls behind an installed agent (docs/architecture.md, 「Carrying a byte stream」): every stream
+// to their port is carried by one relay kept up, of the version the PC was last laid with.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::json;
@@ -11,8 +13,8 @@ use tokio::io::{
   AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
   DuplexStream,
 };
-use tokio::process::{Child, Command};
-use tokio::sync::{OnceCell, mpsc};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{OnceCell, mpsc, oneshot};
 use tokio::time::timeout;
 
 use crate::platform::Platform;
@@ -22,16 +24,39 @@ pub const PORT: u16 = 7575;
 
 /// How long Windows' PowerShell is given to name the person's folder.
 const ASK_MOST: Duration = Duration::from_secs(30);
-/// How long a caller is given to send its request where no relay takes it.
+/// How long a caller is given to send its request.
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 const REQUEST_MOST: u64 = 1024 * 1024;
-/// How long a relay whose caller left is given to end by itself, so a start it has under way is cleared up.
+/// How long a started relay is given to say it is ready.
+const READY_MOST: Duration = Duration::from_secs(60);
+/// How long a relay whose input closed is given to end by itself, so a start it has under way is cleared up.
 const END_MOST: Duration = Duration::from_secs(60);
 
 struct Relays {
   /// Windows' PowerShell where this host is a Linux under WSL; none on Windows itself.
   powershell: Option<String>,
   folder: OnceCell<PathBuf>,
+  kept: tokio::sync::Mutex<Option<Relay>>,
+  numbered: AtomicU64,
+}
+
+/// The relay kept up, as its callers reach it. Its input closes once nobody holds a way to it.
+#[derive(Clone)]
+struct Relay {
+  program: PathBuf,
+  calls: mpsc::UnboundedSender<Call>,
+}
+
+enum Call {
+  Asks(u64, Vec<u8>, oneshot::Sender<Vec<u8>>),
+  Left(u64),
+}
+
+/// Why no relay takes a request, none of which has reached the PC.
+enum Unready {
+  Absent,
+  Outdated,
+  Failed(String),
 }
 
 /// Where streams to `PORT` are handed, on a host with a Windows behind it; none elsewhere. Called on the
@@ -44,6 +69,8 @@ pub fn served() -> Option<mpsc::UnboundedSender<DuplexStream>> {
   let relays = Arc::new(Relays {
     powershell,
     folder: OnceCell::new(),
+    kept: tokio::sync::Mutex::new(None),
+    numbered: AtomicU64::new(0),
   });
   let (handed, mut streams) = mpsc::unbounded_channel();
   tokio::spawn(async move {
@@ -58,23 +85,45 @@ pub fn served() -> Option<mpsc::UnboundedSender<DuplexStream>> {
 impl Relays {
   async fn carry(&self, stream: DuplexStream) {
     let (mut from, mut to) = tokio::io::split(stream);
-    let started = match self.relay().await {
-      Ok(Some(relay)) => start(&relay).map(Some),
-      Ok(None) => Ok(None),
-      Err(why) => Err(why),
+    // Read before a relay is looked for, so the caller's sending does not fail on a stream already closed.
+    let Some(request) = request_line(&mut from).await else {
+      return;
     };
-    match started {
-      Ok(Some(child)) => join(child, from, to).await,
-      Ok(None) => refuse(&mut from, &mut to, "engine-absent", "The PC holds no control engine.").await,
-      Err(why) => {
+    match self.relay().await {
+      Ok(relay) => {
+        let number = self.numbered.fetch_add(1, Ordering::Relaxed);
+        ask(&relay, number, request, &mut from, &mut to).await;
+      }
+      Err(Unready::Absent) => refuse(&mut to, "engine-absent", "The PC holds no control engine.").await,
+      Err(Unready::Outdated) => {
+        let message = "The PC's control engine is an older one; nothing was done.";
+        refuse(&mut to, "engine-outdated", message).await;
+      }
+      Err(Unready::Failed(why)) => {
         let message = format!("The control engine did not start: {why}");
-        refuse(&mut from, &mut to, "engine-not-started", &message).await;
+        refuse(&mut to, "engine-not-started", &message).await;
       }
     }
   }
 
+  // The kept relay where it is of the version `current.txt` names, else one started now.
+  async fn relay(&self) -> Result<Relay, Unready> {
+    let mut kept = self.kept.lock().await;
+    let program = self.program().await.map_err(Unready::Failed)?.ok_or(Unready::Absent)?;
+    if let Some(relay) = kept.as_ref()
+      && relay.program == program
+      && !relay.calls.is_closed()
+    {
+      return Ok(relay.clone());
+    }
+    *kept = None;
+    let relay = start(program).await?;
+    *kept = Some(relay.clone());
+    Ok(relay)
+  }
+
   // The relay `current.txt` names; none where the PC holds no engine.
-  async fn relay(&self) -> Result<Option<PathBuf>, String> {
+  async fn program(&self) -> Result<Option<PathBuf>, String> {
     let root = self.folder.get_or_try_init(|| self.shared_folder()).await?;
     let version = match tokio::fs::read_to_string(root.join("current.txt")).await {
       Ok(version) => version,
@@ -118,9 +167,29 @@ async fn local_from_wsl(powershell: &str) -> Result<PathBuf, String> {
   crate::transfer::mapped(named).await
 }
 
-fn start(relay: &Path) -> Result<Child, String> {
+// A relay that ends without saying it is ready is one from before it served many requests.
+async fn start(program: PathBuf) -> Result<Relay, Unready> {
+  let mut child = spawn(&program).map_err(Unready::Failed)?;
+  let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+    return Err(Unready::Failed("The relay has no input or output.".to_owned()));
+  };
+  let mut stdout = BufReader::new(stdout);
+  let mut said = Vec::new();
+  match timeout(READY_MOST, stdout.read_until(b'\n', &mut said)).await {
+    Ok(Ok(_)) if said == b"@@ready\n" => {}
+    Ok(Ok(_)) => return Err(Unready::Outdated),
+    Ok(Err(error)) => return Err(Unready::Failed(error.to_string())),
+    Err(_) => return Err(Unready::Failed("The relay did not come up in time.".to_owned())),
+  }
+  let (calls, taken) = mpsc::unbounded_channel();
+  tokio::spawn(keep(child, stdin, stdout, taken));
+  Ok(Relay { program, calls })
+}
+
+fn spawn(relay: &Path) -> Result<Child, String> {
   let mut command = Command::new(relay);
   command
+    .arg("--serve")
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::null())
@@ -152,46 +221,107 @@ fn allow_execution(relay: &Path) -> Result<(), String> {
   allowed.map_err(|error| format!("{} cannot be given execute permission: {error}", relay.display()))
 }
 
-// The relay reads the end of its input as the caller leaving, so it stays open while the stream does.
-async fn join(mut child: Child, mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin) {
-  let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
-    return;
-  };
-  let left = {
-    let sent = async {
-      // A relay that takes no more has answered or is ending, which the other side tells.
-      if tokio::io::copy(&mut from, &mut stdin).await.is_err() {
-        std::future::pending::<()>().await;
+// Carries the calls to one relay and its answers back, until it ends or nobody holds a way to it. A relay that
+// ends leaves what it was asked without an answer, since what ran is not known.
+async fn keep(
+  mut child: Child,
+  mut stdin: ChildStdin,
+  mut stdout: BufReader<ChildStdout>,
+  mut calls: mpsc::UnboundedReceiver<Call>,
+) {
+  let waiting = Arc::new(Mutex::new(HashMap::<u64, oneshot::Sender<Vec<u8>>>::new()));
+  let asked = Arc::clone(&waiting);
+  let taken = async move {
+    while let Some(call) = calls.recv().await {
+      let line = match call {
+        Call::Asks(number, request, back) => {
+          asked.lock().unwrap_or_else(PoisonError::into_inner).insert(number, back);
+          [format!("{number} ").into_bytes(), request].concat()
+        }
+        Call::Left(number) => {
+          asked.lock().unwrap_or_else(PoisonError::into_inner).remove(&number);
+          format!("{number}\n").into_bytes()
+        }
+      };
+      if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
+        break;
       }
-    };
-    let answered = async {
-      let _ = tokio::io::copy(&mut stdout, &mut to).await;
-      let _ = to.shutdown().await;
-    };
-    tokio::select! {
-      () = sent => true,
-      () = answered => false,
     }
   };
-  if left {
-    drop(stdin);
-    let _ = timeout(END_MOST, child.wait()).await;
+  let answered = async move {
+    loop {
+      let mut line = Vec::new();
+      let read = stdout.read_until(b'\n', &mut line).await;
+      if read.is_err() || !line.ends_with(b"\n") {
+        break;
+      }
+      let space = line.iter().position(|byte| *byte == b' ');
+      let digits = &line[..space.unwrap_or(line.len() - 1)];
+      let Some(number) = std::str::from_utf8(digits).ok().and_then(|digits| digits.parse().ok()) else {
+        break;
+      };
+      let back = waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&number);
+      // A number with nothing after it has no answer, which dropping the way back tells.
+      if let (Some(back), Some(space)) = (back, space) {
+        let _ = back.send(line.split_off(space + 1));
+      }
+    }
+  };
+  tokio::select! {
+    () = taken => {}
+    () = answered => {}
+  }
+  let _ = timeout(END_MOST, child.wait()).await;
+}
+
+async fn ask(
+  relay: &Relay,
+  number: u64,
+  request: Vec<u8>,
+  from: &mut (impl AsyncRead + Unpin),
+  to: &mut (impl AsyncWrite + Unpin),
+) {
+  let left = async {
+    let mut rest = [0; 256];
+    while !matches!(from.read(&mut rest).await, Ok(0) | Err(_)) {}
+  };
+  tokio::pin!(left);
+  // A caller that left while the relay came up has nothing sent for it.
+  tokio::select! {
+    biased;
+    () = &mut left => return,
+    () = std::future::ready(()) => {}
+  }
+  let (back, answer) = oneshot::channel();
+  if relay.calls.send(Call::Asks(number, request, back)).is_err() {
+    let _ = to.shutdown().await;
+    return;
+  }
+  tokio::select! {
+    biased;
+    answer = answer => {
+      let sent = match answer {
+        Ok(answer) => to.write_all(&answer).await,
+        Err(_) => Ok(()),
+      };
+      if sent.is_ok() {
+        let _ = to.shutdown().await;
+      }
+    }
+    () = &mut left => {
+      let _ = relay.calls.send(Call::Left(number));
+    }
   }
 }
 
-// The request is read first, so the caller's sending does not fail on a stream already closed.
-async fn refuse(
-  from: &mut (impl AsyncRead + Unpin),
-  to: &mut (impl AsyncWrite + Unpin),
-  code: &str,
-  message: &str,
-) {
+async fn request_line(from: &mut (impl AsyncRead + Unpin)) -> Option<Vec<u8>> {
   let mut request = Vec::new();
   let mut bounded = BufReader::new(from).take(REQUEST_MOST);
   let read = timeout(REQUEST_WAIT, bounded.read_until(b'\n', &mut request)).await;
-  if !matches!(read, Ok(Ok(_))) || !request.ends_with(b"\n") {
-    return;
-  }
+  (matches!(read, Ok(Ok(_))) && request.ends_with(b"\n")).then_some(request)
+}
+
+async fn refuse(to: &mut (impl AsyncWrite + Unpin), code: &str, message: &str) {
   let answer = json!({ "ok": false, "code": code, "message": message, "did": 0 });
   if to.write_all(format!("{answer}\n").as_bytes()).await.is_ok() {
     let _ = to.shutdown().await;

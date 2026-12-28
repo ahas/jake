@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -570,7 +571,8 @@ describe("file transfer", () => {
 describe("the PC's controls on a Linux host under WSL", () => {
   let connection: HubConnection;
   let control: string;
-  let asked: string;
+  let log: string;
+  let fifo: string;
 
   beforeAll(async () => {
     const windows = tempDir();
@@ -578,7 +580,10 @@ describe("the PC's controls on a Linux host under WSL", () => {
     const powershell = join(tempDir(), "powershell");
     writeFileSync(powershell, "#!/bin/sh\nprintf '%s' 'C:\\Users\\tester\\AppData\\Local'\n", { mode: 0o755 });
     control = join(windows, "c", "Users", "tester", "AppData", "Local", "bmo", "control");
-    asked = join(tempDir(), "asked");
+    const scratch = tempDir();
+    log = join(scratch, "log");
+    fifo = join(scratch, "fifo");
+    execFileSync("mkfifo", [fifo]);
     const hub = standInHub();
     wslAgent(hub.url, powershell, { PATH: `${tools}:${process.env.PATH ?? ""}` });
     connection = await hub.welcomed(0);
@@ -586,30 +591,115 @@ describe("the PC's controls on a Linux host under WSL", () => {
 
   const answered = (id: string) => Buffer.concat(connection.all((f) => f.id === id && f.type === "stream-data").map(bytesOf)).toString();
 
-  async function ask(id: string, request: string): Promise<string> {
+  async function send(id: string, request: string): Promise<void> {
     connection.send({ type: "stream-open", id, port: 7575 });
     await connection.next((f) => f.id === id && f.type === "stream-opened", `${id} opened`);
     const sent = Buffer.from(request);
     connection.send({ type: "stream-data", id, seq: 0, chunk: { bytes: sent.length, base64: sent.toString("base64") } });
+  }
+
+  async function closed(id: string): Promise<string> {
     await connection.next((f) => f.id === id && f.type === "stream-close", `${id} closed`);
     return answered(id);
   }
 
-  test("answers that no engine is there until one is laid, then carries the request to the relay current.txt names", async () => {
-    expect(JSON.parse(await ask("c1", '{"n":1}\n'))).toMatchObject({ ok: false, code: "engine-absent", did: 0 });
+  async function ask(id: string, request: string): Promise<string> {
+    await send(id, request);
+    return closed(id);
+  }
 
-    mkdirSync(join(control, "v2"), { recursive: true });
-    writeFileSync(join(control, "current.txt"), "v2");
-    writeFileSync(join(control, "v2", "bmo-control-relay.exe"), `#!/bin/sh\nread -r line\nprintf '%s\\n' "$line" > '${asked}'\nprintf 'from the relay\\n'\n`, { mode: 0o755 });
-    expect(await ask("c2", '{"n":2}\n')).toBe("from the relay\n");
-    expect(readFileSync(asked, "utf8")).toBe('{"n":2}\n');
+  // A relay that serves: `hold` is answered once the fifo is written to, `never` not at all, `die` ends it.
+  function lay(version: string, { mode = 0o755, gate = "" } = {}): void {
+    mkdirSync(join(control, version), { recursive: true });
+    const script = `#!/bin/sh
+[ "$1" = --serve ] || exit 2
+echo "${version} up" >> '${log}'
+${gate && `read -r go < '${gate}'`}
+printf '@@ready\\n'
+while IFS= read -r line; do
+  number=\${line%% *}
+  if [ "$number" = "$line" ]; then echo "${version} left" >> '${log}'; continue; fi
+  request=\${line#* }
+  echo "${version} got $request" >> '${log}'
+  case $request in
+    die) exit 1 ;;
+    never) ;;
+    hold) (read -r go < '${fifo}'; printf '%s held by ${version}\\n' "$number") & ;;
+    *) printf '%s ${version} took %s\\n' "$number" "$request" ;;
+  esac
+done
+wait
+echo "${version} ended" >> '${log}'
+`;
+    writeFileSync(join(control, version, "bmo-control-relay.exe"), script, { mode });
+  }
+
+  const logged = () => readFileSync(log, "utf8").split("\n").slice(0, -1);
+  const use = (version: string) => writeFileSync(join(control, "current.txt"), version);
+
+  async function loggedLine(line: string): Promise<void> {
+    await until(`the relay logged ${line}`, () => logged().includes(line));
+  }
+
+  test("answers that no engine is there until one is laid, then carries every request to one relay", async () => {
+    expect(JSON.parse(await ask("c1", "one\n"))).toMatchObject({ ok: false, code: "engine-absent", did: 0 });
+
+    lay("v2");
+    use("v2");
+    expect(await Promise.all([ask("c2", "two\n"), ask("c3", "three\n")])).toEqual(["v2 took two\n", "v2 took three\n"]);
+    expect(logged().filter((line) => line === "v2 up")).toHaveLength(1);
+  });
+
+  test("moves to the version current.txt names, letting the relay before it finish and end", async () => {
+    await send("c4", "hold\n");
+    await loggedLine("v2 got hold");
+    await send("c5", "never\n");
+    await loggedLine("v2 got never");
+    connection.send({ type: "stream-close", id: "c5", reason: "the caller left" });
+    await loggedLine("v2 left");
+
+    lay("v3");
+    use("v3");
+    expect(await ask("c6", "six\n")).toBe("v3 took six\n");
+    expect(logged()).not.toContain("v2 ended");
+    writeFileSync(fifo, "go\n");
+    expect(await closed("c4")).toBe("held by v2\n");
+    await loggedLine("v2 ended");
+  });
+
+  test("sends nothing again to a relay that died under a request, and starts one for the next", async () => {
+    expect(await ask("c7", "die\n")).toBe("");
+    expect(await ask("c8", "eight\n")).toBe("v3 took eight\n");
+    expect(logged().filter((line) => line === "v3 got die")).toHaveLength(1);
+    expect(logged().filter((line) => line === "v3 up")).toHaveLength(2);
+  });
+
+  test("sends nothing for a caller that left while its relay was coming up", async () => {
+    const gate = `${fifo}-gate`;
+    execFileSync("mkfifo", [gate]);
+    lay("v5", { gate });
+    use("v5");
+    await send("c11", "gone\n");
+    await loggedLine("v5 up");
+    connection.send({ type: "stream-close", id: "c11", reason: "the caller left" });
+    // A command's round trip gives the close time to reach the stream before the relay comes up.
+    await run(connection, "true");
+    writeFileSync(gate, "go\n");
+    expect(await ask("c12", "stays\n")).toBe("v5 took stays\n");
+    expect(logged()).not.toContain("v5 got gone");
+  });
+
+  test("answers that a relay which cannot serve is outdated", async () => {
+    mkdirSync(join(control, "v1"), { recursive: true });
+    writeFileSync(join(control, "v1", "bmo-control-relay.exe"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    use("v1");
+    expect(JSON.parse(await ask("c9", "nine\n"))).toMatchObject({ ok: false, code: "engine-outdated", did: 0 });
   });
 
   test("starts a relay that was laid without execute permission", async () => {
-    mkdirSync(join(control, "v3"), { recursive: true });
-    writeFileSync(join(control, "v3", "bmo-control-relay.exe"), "#!/bin/sh\nread -r line\nprintf 'from the unmarked relay\\n'\n", { mode: 0o644 });
-    writeFileSync(join(control, "current.txt"), "v3");
-    expect(await ask("c3", '{"n":3}\n')).toBe("from the unmarked relay\n");
+    lay("v4", { mode: 0o644 });
+    use("v4");
+    expect(await ask("c10", "ten\n")).toBe("v4 took ten\n");
   });
 });
 

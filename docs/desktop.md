@@ -527,13 +527,14 @@ implements and the rules every system shares; Windows is the one implemented, an
 
 `bmo/pc` also works a Windows PC with no desktop app on it and nobody signed in to one. What answers is
 `bmo-control.exe`, a program with no window that runs the same rules as the app, and `bmo-control-relay.exe`,
-which carries one request to it.
+which carries requests to it.
 
 - **The tool lays both** under `%LOCALAPPDATA%\bmo\control\<version>\`, `current.txt` naming the version in
   use, over the SSH login or the Jake connection (bmo-node's `docs/tools.md`, 「The PC tool」). Nothing is
   installed or switched on by hand.
 - **The relay is reached** through an installed agent's port 7575 (docs/architecture.md, 「Carrying a byte
-  stream」) or started by the SSH login, listening on a loopback port for the one caller that names its token.
+  stream」), which keeps one up for every request, or started by the SSH login, listening on a loopback port for
+  the one caller that names its token.
 - **One pipe a user.** The app or the engine holds the PC's named pipe, open to that user's processes on this
   PC alone, so cursors, turns and borrowing are never split. The app takes it from an engine at its start: the
   engine finishes the calls under way and leaves.

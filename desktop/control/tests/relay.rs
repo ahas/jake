@@ -1,29 +1,35 @@
 // The relay over a stand-in PC: who may have an engine started, and what is sent once.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use jake_control::platform::Refusal;
-use jake_control::relay::{Host, Session, admit, carry, may_start};
+use jake_control::relay::{Host, Session, admit, carry, may_start, serve};
 use jake_control::wire::Code;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
+use tokio::io::{
+  AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream, Lines, ReadHalf,
+  WriteHalf,
+};
 use tokio::net::{TcpListener, TcpStream};
 
-/// A PC where each link answers with the next of `answers`, or breaks without one for none.
+/// A PC where each link answers with the next of `answers`, breaks without one for none, or for `hold` stays
+/// silent until it is let go.
 #[derive(Default)]
 struct Pc {
   answers: Mutex<Vec<Option<&'static str>>>,
   held: bool,
   sessions: Vec<Session>,
   started: AtomicUsize,
-  sent: std::sync::Arc<AtomicUsize>,
+  sent: Arc<AtomicUsize>,
+  let_go: Arc<AtomicUsize>,
 }
 
 impl Pc {
   fn link(&self) -> DuplexStream {
     let answer = self.answers.lock().unwrap().remove(0);
     let sent = self.sent.clone();
+    let let_go = self.let_go.clone();
     let (near, far) = tokio::io::duplex(4096);
     tokio::spawn(async move {
       let mut far = BufReader::new(far);
@@ -32,7 +38,10 @@ impl Pc {
         return;
       }
       sent.fetch_add(1, Ordering::Relaxed);
-      if let Some(code) = answer {
+      if answer == Some("hold") {
+        let _ = far.read_line(&mut line).await;
+        let_go.fetch_add(1, Ordering::Relaxed);
+      } else if let Some(code) = answer {
         let _ = far.write_all(format!("{}\n", json!({ "code": code })).as_bytes()).await;
       }
     });
@@ -175,4 +184,81 @@ async fn a_caller_with_the_wrong_token_is_not_admitted() {
     assert_eq!(admit(listener, "secret").await.is_some(), admitted, "{sent}");
     caller.await.unwrap();
   }
+}
+
+/// The far side of a serving relay, as whoever started it sees it.
+struct Served {
+  to: WriteHalf<DuplexStream>,
+  from: Lines<BufReader<ReadHalf<DuplexStream>>>,
+  ended: tokio::task::JoinHandle<()>,
+}
+
+impl Served {
+  async fn by(pc: &Arc<Pc>) -> Served {
+    let (near, far) = tokio::io::duplex(4096);
+    let (input, output) = tokio::io::split(far);
+    let host = pc.clone();
+    let ended = tokio::spawn(async move {
+      serve(host, "new", BufReader::new(input), output).await.unwrap();
+    });
+    let (from, to) = tokio::io::split(near);
+    let mut served = Served {
+      to,
+      from: BufReader::new(from).lines(),
+      ended,
+    };
+    assert_eq!(served.line().await, "@@ready");
+    served
+  }
+
+  async fn line(&mut self) -> String {
+    self.from.next_line().await.unwrap().unwrap()
+  }
+
+  async fn send(&mut self, line: &str) {
+    self.to.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+  }
+
+  async fn ask(&mut self, number: u64) {
+    self.send(&format!("{number} {}", json!({ "engine": "new" }))).await;
+  }
+}
+
+async fn reaches(count: &AtomicUsize, most: usize) {
+  while count.load(Ordering::Relaxed) < most {
+    tokio::task::yield_now().await;
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_stands_holds_up_no_other_and_each_ends_with_its_caller() {
+  let pc = Arc::new(pc(true, &[Some("hold"), Some("done"), Some("hold")]));
+  let mut served = Served::by(&pc).await;
+  served.ask(1).await;
+  reaches(&pc.sent, 1).await;
+  served.ask(2).await;
+  assert_eq!(served.line().await, format!("2 {}", json!({ "code": "done" })));
+  served.ask(3).await;
+  reaches(&pc.sent, 3).await;
+
+  served.send("1").await;
+  assert_eq!(served.line().await, "1");
+  assert_eq!(pc.let_go.load(Ordering::Relaxed), 1);
+
+  served.to.shutdown().await.unwrap();
+  assert_eq!(served.line().await, "3");
+  served.ended.await.unwrap();
+  reaches(&pc.let_go, 2).await;
+  assert_eq!(pc.sent.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_served_request_whose_link_breaks_is_not_sent_again() {
+  let pc = Arc::new(pc(true, &[None, Some("done")]));
+  let mut served = Served::by(&pc).await;
+  served.ask(1).await;
+  assert_eq!(served.line().await, "1");
+  served.ask(2).await;
+  assert_eq!(served.line().await, format!("2 {}", json!({ "code": "done" })));
+  assert_eq!(pc.sent.load(Ordering::Relaxed), 2);
 }

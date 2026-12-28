@@ -618,9 +618,13 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   process, handed to the program, and no TCP port is opened, so nothing else on the machine can reach what
   answers there. The agent advertises such a port beside the configured ones.
 - An installed agent on Windows, or on a Linux under WSL that reaches its Windows, answers port 7575 itself:
-  each stream is carried by a `bmo-control-relay.exe` of its own, of the version the PC's `current.txt` names,
-  and is answered `engine-absent` where the PC holds none (docs/desktop.md, 「A PC without the app」). A relay
-  that Linux refuses to run for want of execute permission is given it and started once more.
+  one `bmo-control-relay.exe` kept up, of the version the PC's `current.txt` names, carries every stream, each
+  as one numbered line each way. The first stream starts it and no idle time ends it. Where `current.txt` names
+  another version, a relay of that one takes the next stream and the one before ends once its streams have.
+  A stream is answered `engine-absent` where the PC holds no engine, `engine-outdated` where its relay ends
+  without saying it is ready (docs/desktop.md, 「A PC without the app」), and closed with no answer where the
+  relay dies under it. A relay that Linux refuses to run for want of execute permission is given it and started
+  once more.
 - Otherwise a stream on the agent's machine is a plain local TCP connection, so the program at the port sees a
   client from `localhost`. sshd authenticates that client as it would any other; Jake adds no
   credential of its own beyond the hub's, and grants nothing the SSH login does not.

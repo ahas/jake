@@ -1,8 +1,10 @@
-// The relay's judgement: one request carried from a caller to whoever holds the PC's pipe, starting the engine
+// The relay's judgement: each request carried from a caller to whoever holds the PC's pipe, starting the engine
 // where nobody does and the person at the screen is the caller's own.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -12,6 +14,7 @@ use tokio::io::{
 };
 use tokio::net::TcpListener;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 
 use crate::platform::Refusal;
@@ -23,6 +26,9 @@ const CALLER_MOST: Duration = Duration::from_secs(60);
 const CLOSE_MOST: Duration = Duration::from_secs(5);
 const REQUEST_MOST: u64 = 1024 * 1024;
 const TOKEN_MOST: u64 = 256;
+/// What a numbered line takes over its request: the number and the space.
+const NUMBER_MOST: u64 = 24;
+const PIPE: usize = 64 * 1024;
 /// How long a leaving engine is given to stop listening before the pipe is opened again.
 const LEAVE_MOST: Duration = Duration::from_millis(500);
 
@@ -119,6 +125,102 @@ pub async fn carry<H: Host>(
   if back.write_all(&answer).await.is_ok() && back.shutdown().await.is_ok() {
     let _ = timeout(CLOSE_MOST, gone(&mut caller)).await;
   }
+}
+
+/// Carry many callers' requests over one input and output, after a line saying `@@ready`. A line in is
+/// `<number> <request>`, or the number alone once that caller has left; a line out is `<number> <answer>`, or
+/// the number alone where there is none. The end of the input is every caller leaving.
+pub async fn serve<H: Host + Send + 'static>(
+  host: Arc<H>,
+  version: &str,
+  mut input: impl AsyncBufRead + Unpin,
+  mut output: impl AsyncWrite + Unpin,
+) -> io::Result<()> {
+  write(&mut output, b"@@ready\n").await?;
+  let version: Arc<str> = version.into();
+  let (told, mut answers) = mpsc::unbounded_channel::<Vec<u8>>();
+  let taken = async move {
+    // Dropping a caller's sender is that caller leaving.
+    let mut staying = HashMap::<u64, oneshot::Sender<()>>::new();
+    loop {
+      let mut line = Vec::new();
+      let mut bounded = (&mut input).take(NUMBER_MOST + REQUEST_MOST);
+      if bounded.read_until(b'\n', &mut line).await.is_err() {
+        break;
+      }
+      let Some((number, request)) = numbered(&line) else {
+        break;
+      };
+      if request.is_empty() {
+        staying.remove(&number);
+        continue;
+      }
+      staying.retain(|_, stays| !stays.is_closed());
+      let (stays, left) = oneshot::channel();
+      staying.insert(number, stays);
+      let (host, version, told) = (Arc::clone(&host), Arc::clone(&version), told.clone());
+      let request = request.to_vec();
+      tokio::spawn(async move {
+        let mut answered = format!("{number} ").into_bytes();
+        match carried(&*host, &version, request, left).await {
+          Some(answer) => answered.extend(answer),
+          None => answered = format!("{number}\n").into_bytes(),
+        }
+        // The receiver stands until every sender is gone.
+        let _ = told.send(answered);
+      });
+    }
+  };
+  let given = async {
+    let mut written = Ok(());
+    // A caller that takes no more still has its requests run to their end.
+    while let Some(line) = answers.recv().await {
+      if written.is_ok() {
+        written = write(&mut output, &line).await;
+      }
+    }
+    written
+  };
+  tokio::join!(taken, given).1
+}
+
+// One numbered request carried as a caller of its own, over a pipe in memory.
+async fn carried<H: Host>(
+  host: &H,
+  version: &str,
+  request: Vec<u8>,
+  left: oneshot::Receiver<()>,
+) -> Option<Vec<u8>> {
+  let (near, far) = tokio::io::duplex(PIPE);
+  let (reader, writer) = tokio::io::split(far);
+  let caller = async move {
+    let (mut from, mut to) = tokio::io::split(near);
+    let talk = async {
+      to.write_all(&request).await.ok()?;
+      let mut answer = Vec::new();
+      from.read_to_end(&mut answer).await.ok()?;
+      (!answer.is_empty()).then_some(answer)
+    };
+    tokio::select! {
+      biased;
+      _ = left => None,
+      answer = talk => answer,
+    }
+  };
+  tokio::join!(caller, carry(host, version, BufReader::new(reader), writer)).0
+}
+
+// A whole line's number and what follows it; none where it is not one.
+fn numbered(line: &[u8]) -> Option<(u64, &[u8])> {
+  let whole = line.strip_suffix(b"\n")?;
+  let space = whole.iter().position(|byte| *byte == b' ');
+  let number = std::str::from_utf8(&whole[..space.unwrap_or(whole.len())]).ok()?.parse().ok()?;
+  Some((number, space.map_or(&[][..], |space| &line[space + 1..])))
+}
+
+async fn write(to: &mut (impl AsyncWrite + Unpin), line: &[u8]) -> io::Result<()> {
+  to.write_all(line).await?;
+  to.flush().await
 }
 
 async fn deliver<H: Host>(
