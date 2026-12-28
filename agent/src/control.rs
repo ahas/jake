@@ -127,7 +127,29 @@ fn start(relay: &Path) -> Result<Child, String> {
     .kill_on_drop(true);
   #[cfg(windows)]
   command.creation_flags(crate::command::CHILD_CREATION_FLAGS);
-  command.spawn().map_err(|error| format!("{}: {error}", relay.display()))
+  let spawned = command.spawn();
+  // A drive mounted with `metadata` keeps Linux modes, and a file sent there carries no execute one.
+  #[cfg(unix)]
+  let spawned = match spawned {
+    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+      allow_execution(relay)?;
+      command.spawn()
+    }
+    spawned => spawned,
+  };
+  spawned.map_err(|error| format!("{}: {error}", relay.display()))
+}
+
+#[cfg(unix)]
+fn allow_execution(relay: &Path) -> Result<(), String> {
+  use std::os::unix::fs::PermissionsExt as _;
+
+  let allowed = std::fs::metadata(relay).and_then(|metadata| {
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(permissions.mode() | 0o111);
+    std::fs::set_permissions(relay, permissions)
+  });
+  allowed.map_err(|error| format!("{} cannot be given execute permission: {error}", relay.display()))
 }
 
 // The relay reads the end of its input as the caller leaving, so it stays open while the stream does.

@@ -604,6 +604,13 @@ describe("the PC's controls on a Linux host under WSL", () => {
     expect(await ask("c2", '{"n":2}\n')).toBe("from the relay\n");
     expect(readFileSync(asked, "utf8")).toBe('{"n":2}\n');
   });
+
+  test("starts a relay that was laid without execute permission", async () => {
+    mkdirSync(join(control, "v3"), { recursive: true });
+    writeFileSync(join(control, "v3", "bmo-control-relay.exe"), "#!/bin/sh\nread -r line\nprintf 'from the unmarked relay\\n'\n", { mode: 0o644 });
+    writeFileSync(join(control, "current.txt"), "v3");
+    expect(await ask("c3", '{"n":3}\n')).toBe("from the unmarked relay\n");
+  });
 });
 
 describe("byte streams", () => {
