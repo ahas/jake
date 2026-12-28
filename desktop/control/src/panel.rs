@@ -91,6 +91,13 @@ const DOT: i32 = 8;
 const BUTTON: i32 = 28;
 const BUTTON_PAD: i32 = 10;
 
+/// The program's name: the Korean one, and the one every other language shows.
+#[derive(Deserialize)]
+struct Name {
+  korean: String,
+  other: String,
+}
+
 /// The words the screen shows.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,7 +110,7 @@ struct Words {
   cut_one: String,
   everybody_cut: String,
   unsaved: String,
-  tray: String,
+  name: Name,
   cut_all: String,
   allow_all: String,
   borrowing: String,
@@ -116,10 +123,16 @@ static WORDS: LazyLock<Words> = LazyLock::new(|| {
   serde_json::from_str(include_str!("../words/panel.json")).expect("words/panel.json reads")
 });
 
+/// The program's name in the system's language.
+pub fn name() -> &'static str {
+  let language = sys_locale::get_locale().unwrap_or_default().to_ascii_lowercase();
+  if language.starts_with("ko") { &WORDS.name.korean } else { &WORDS.name.other }
+}
+
 /// The notification icon's name, and its menu: the same two orders as the app's tray, under the same words.
 pub fn tray() -> (&'static str, [(&'static str, Order); 2]) {
   let items = [(WORDS.cut_all.as_str(), Order::CutAll), (WORDS.allow_all.as_str(), Order::AllowAll)];
-  (WORDS.tray.as_str(), items)
+  (name(), items)
 }
 
 /// The colour of the `at`th controller, each read under white words; written red, green, blue.

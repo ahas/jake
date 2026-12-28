@@ -6,7 +6,7 @@ fn main() {
     return;
   }
   println!("cargo:rerun-if-changed=../icons/icon.ico");
-  for (resource, program) in [("engine.rc", "BMO-PC-Control"), ("link.rc", "BMO-PC-Control-Link")] {
+  for (resource, program) in [("engine.rc", "BMO-Specter"), ("link.rc", "BMO-Specter-Link")] {
     println!("cargo:rerun-if-changed={resource}");
     embed_resource::compile_for(resource, [program], embed_resource::NONE)
       .manifest_required()

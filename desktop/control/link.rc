@@ -14,13 +14,36 @@ BEGIN
   BEGIN
     BLOCK "041204B0"
     BEGIN
-      VALUE "FileDescription", "BMO PC 제어 연결"
-      VALUE "ProductName", "BMO"
-      VALUE "OriginalFilename", "BMO-PC-Control-Link.exe"
+      VALUE "FileDescription", "비모 스펙터 연결"
+      VALUE "ProductName", "비모 스펙터"
+      VALUE "OriginalFilename", "BMO-Specter-Link.exe"
     END
   END
   BLOCK "VarFileInfo"
   BEGIN
     VALUE "Translation", 0x0412, 1200
+  END
+END
+
+LANGUAGE 0x09, 0x01
+
+1 VERSIONINFO
+FILEVERSION 0, 1, 0, 0
+PRODUCTVERSION 0, 1, 0, 0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "BMO Specter Link"
+      VALUE "ProductName", "BMO Specter"
+      VALUE "OriginalFilename", "BMO-Specter-Link.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
   END
 END

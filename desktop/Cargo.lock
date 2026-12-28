@@ -2604,6 +2604,7 @@ dependencies = [
  "platform-windows",
  "serde",
  "serde_json",
+ "sys-locale",
  "tiny-skia",
  "tokio",
  "unicode-normalization",

@@ -261,11 +261,12 @@ impl Window {
     };
     // Registering the class again fails, and the first registration serves.
     unsafe { RegisterClassW(&class) };
+    let title = wide(crate::panel::name());
     let window = unsafe {
       CreateWindowExW(
         style,
         name.as_ptr(),
-        null(),
+        title.as_ptr(),
         WS_POPUP,
         0,
         0,

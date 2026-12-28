@@ -63,7 +63,7 @@ async fn relay(arguments: &[String]) -> io::Result<()> {
   let pc = Pc {
     name: pipe::name()?,
     user,
-    engine: std::env::current_exe()?.with_file_name("BMO-PC-Control.exe"),
+    engine: std::env::current_exe()?.with_file_name("BMO-Specter.exe"),
     folder: shared_folder()?,
   };
   match arguments {
@@ -82,7 +82,7 @@ async fn relay(arguments: &[String]) -> io::Result<()> {
         carry(&pc, &version, caller, back).await;
       }
     }
-    _ => return Err(io::Error::other("usage: BMO-PC-Control-Link [--serve | --listen <port> <token>]")),
+    _ => return Err(io::Error::other("usage: BMO-Specter-Link [--serve | --listen <port> <token>]")),
   }
   Ok(())
 }
@@ -124,7 +124,7 @@ impl Host for Pc {
       _ => {}
     }
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let task = format!("BMO-PC-Control-{}-{stamp}", std::process::id());
+    let task = format!("BMO-Specter-{}-{stamp}", std::process::id());
     let started = match run(&register(&self.engine, &self.user, &task)).await {
       Ok(()) => self.up().await,
       Err(why) => Err(unstarted(why)),

@@ -10,6 +10,6 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-  eprintln!("BMO-PC-Control runs on Windows alone.");
+  eprintln!("BMO-Specter runs on Windows alone.");
   std::process::exit(1);
 }

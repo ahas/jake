@@ -1329,18 +1329,18 @@ describe("the control engine", () => {
     dirs.push(agentBuildDir);
     await Bun.write(join(agentBuildDir, "version.txt"), "0.1.0+gnew1234\n");
     await Bun.write(join(agentBuildDir, "control", "version.txt"), "abc123\n");
-    await Bun.write(join(agentBuildDir, "control", "BMO-PC-Control.exe"), "engine bytes");
+    await Bun.write(join(agentBuildDir, "control", "BMO-Specter.exe"), "engine bytes");
     const hub = await launch({ agentBuildDir, controlKey: "ck" });
     const get = (path: string, token?: string) =>
       fetch(`http://127.0.0.1:${hub.controlPort}${path}`, token ? { headers: { Authorization: `Bearer ${token}` } } : {});
 
     const listed = await (await get("/control-engine", CONTROL)).json();
     const sha256 = new Bun.CryptoHasher("sha256").update("engine bytes").digest("hex");
-    expect(listed).toEqual({ version: "abc123", files: [{ name: "BMO-PC-Control.exe", size: 12, sha256 }] });
-    expect(await (await get("/control-engine/BMO-PC-Control.exe", CONTROL)).text()).toBe("engine bytes");
+    expect(listed).toEqual({ version: "abc123", files: [{ name: "BMO-Specter.exe", size: 12, sha256 }] });
+    expect(await (await get("/control-engine/BMO-Specter.exe", CONTROL)).text()).toBe("engine bytes");
 
     const scoped = await mint(hub, "ck", ["u4"]);
-    for (const path of ["/control-engine", "/control-engine/BMO-PC-Control.exe"]) {
+    for (const path of ["/control-engine", "/control-engine/BMO-Specter.exe"]) {
       expect((await get(path)).status).toBe(401);
       expect((await get(path, scoped)).status).toBe(403);
     }
