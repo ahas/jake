@@ -57,6 +57,18 @@ impl Request {
         _ => {}
       }
     }
+    let spots = || {
+      request.actions.iter().flat_map(|action| match action {
+        Action::Input(input) => input.spots(),
+        _ => Vec::new(),
+      })
+    };
+    // A name is looked for in a new read, which numbers the controls anew.
+    if spots().any(|spot| matches!(spot, Spot::Control(_)))
+      && spots().any(|spot| matches!(spot, Spot::Named { .. }))
+    {
+      return Err("One request names its controls by control or by name, not both.".to_owned());
+    }
     Ok(request)
   }
 }
@@ -99,7 +111,7 @@ pub enum Action {
 }
 
 /// What the mouse and the keyboard are asked to do.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Input {
   Move {
@@ -134,6 +146,25 @@ pub enum Input {
   },
 }
 
+impl Input {
+  /// The places the input names, in the order it names them.
+  pub fn spots(&self) -> Vec<&Spot> {
+    match self {
+      Self::Move { at } | Self::Click { at, .. } | Self::Wheel { at, .. } => vec![at],
+      Self::Drag { from, to } => vec![from, to],
+      Self::Type { .. } | Self::Keys { .. } => Vec::new(),
+    }
+  }
+
+  pub fn spots_mut(&mut self) -> Vec<&mut Spot> {
+    match self {
+      Self::Move { at } | Self::Click { at, .. } | Self::Wheel { at, .. } => vec![at],
+      Self::Drag { from, to } => vec![from, to],
+      Self::Type { .. } | Self::Keys { .. } => Vec::new(),
+    }
+  }
+}
+
 fn once() -> u8 {
   1
 }
@@ -147,29 +178,34 @@ pub enum Button {
   Middle,
 }
 
-/// A place in the chosen window: a control an earlier answer named, or a point of its picture.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(try_from = "Named")]
+/// A place in the chosen window: a control an earlier answer named, the one control that bears a name (and a
+/// role, where given) once the input's turn comes, or a point of its picture.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Place")]
 pub enum Spot {
   Control(String),
+  Named { name: String, role: Option<String> },
   Point { x: i32, y: i32 },
 }
 
 #[derive(Deserialize)]
-struct Named {
+struct Place {
   control: Option<String>,
+  name: Option<String>,
+  role: Option<String>,
   x: Option<i32>,
   y: Option<i32>,
 }
 
-impl TryFrom<Named> for Spot {
+impl TryFrom<Place> for Spot {
   type Error = &'static str;
 
-  fn try_from(named: Named) -> Result<Self, Self::Error> {
-    match (named.control, named.x, named.y) {
-      (Some(control), None, None) => Ok(Self::Control(control)),
-      (None, Some(x), Some(y)) => Ok(Self::Point { x, y }),
-      _ => Err("a place is a control, or x and y"),
+  fn try_from(place: Place) -> Result<Self, Self::Error> {
+    match (place.control, place.name, place.role, place.x, place.y) {
+      (Some(control), None, None, None, None) => Ok(Self::Control(control)),
+      (None, Some(name), role, None, None) => Ok(Self::Named { name, role }),
+      (None, None, None, Some(x), Some(y)) => Ok(Self::Point { x, y }),
+      _ => Err("a place is a control, a name with or without its role, or x and y"),
     }
   }
 }
@@ -257,6 +293,38 @@ pub struct Holder {
   pub controller: Controller,
 }
 
+/// Which mouse and keyboard carried an input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Road {
+  Virtual,
+  /// The real ones, borrowed from the person.
+  Real,
+}
+
+/// One action's time, one that failed too.
+#[derive(Debug, Serialize)]
+pub struct Acted {
+  pub ms: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub input: Option<Road>,
+}
+
+/// The milliseconds each segment of a call took. The controls are read while the screen settles.
+#[derive(Debug, Default, Serialize)]
+pub struct Took {
+  pub actions: Vec<Acted>,
+  /// The list of windows.
+  pub windows: u64,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub controls: Option<u64>,
+  /// The wait for the screen to stand still.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub settle: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub pictures: Option<u64>,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Answer {
   pub ok: bool,
@@ -283,6 +351,9 @@ pub struct Answer {
   #[serde(skip_serializing_if = "Vec::is_empty")]
   pub notes: Vec<String>,
   pub holders: Vec<Holder>,
+  /// None for a request refused before it ran.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub took: Option<Took>,
 }
 
 #[cfg(test)]
@@ -304,6 +375,10 @@ mod tests {
   fn each_action_the_tool_sends_reads_and_one_past_its_bounds_does_not() {
     let point = || Spot::Point { x: 1, y: 2 };
     let named = || Spot::Control("c".into());
+    let called = |role: Option<&str>| Spot::Named {
+      name: "OK".into(),
+      role: role.map(Into::into),
+    };
     let input = |input| format!("{:?}", Action::Input(input));
     let sent = [
       (json!({ "kind": "windows" }), format!("{:?}", Action::Windows)),
@@ -334,6 +409,14 @@ mod tests {
         ),
       ),
       (json!({ "kind": "move", "control": "c" }), input(Input::Move { at: named() })),
+      (json!({ "kind": "move", "name": "OK" }), input(Input::Move { at: called(None) })),
+      (
+        json!({ "kind": "drag", "from": { "name": "OK", "role": "Button" }, "to": { "x": 1, "y": 2 } }),
+        input(Input::Drag {
+          from: called(Some("Button")),
+          to: point(),
+        }),
+      ),
       (
         json!({ "kind": "click", "x": 1, "y": 2 }),
         input(Input::Click {
@@ -387,11 +470,22 @@ mod tests {
       json!({ "kind": "click", "x": 1, "y": 2, "count": 0 }),
       json!({ "kind": "click", "x": 1, "y": 2, "count": 4 }),
       json!({ "kind": "click", "x": 1, "y": 2, "control": "c" }),
+      json!({ "kind": "click", "name": "OK", "control": "c" }),
+      json!({ "kind": "click", "x": 1, "y": 2, "role": "Button" }),
+      json!({ "kind": "drag", "from": { "control": "c" }, "to": { "name": "OK" } }),
       json!({ "kind": "keys", "keys": [] }),
       json!({ "kind": "open" }),
     ] {
       assert!(read(action.clone(), 0).is_err(), "{action}");
     }
     assert!(read(json!({ "kind": "view" }), 600_001).is_err());
+
+    let mixed = json!({
+      "version": 1,
+      "controller": { "key": "a", "label": "A", "role": "worker" },
+      "actions": [{ "kind": "click", "control": "c" }, { "kind": "click", "name": "OK" }],
+      "waitMs": 0,
+    });
+    assert!(Request::read(mixed.to_string().as_bytes()).is_err());
   }
 }

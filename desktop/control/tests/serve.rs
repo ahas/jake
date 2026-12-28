@@ -13,7 +13,7 @@ use jake_control::panel::{Order, Standing};
 use jake_control::platform::{
   Contents, Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
 };
-use jake_control::wire::{Controller, Input, Target, Window, YIELD};
+use jake_control::wire::{Controller, Element, Input, Target, Window, YIELD};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 use tokio::sync::{Notify, mpsc, watch};
@@ -47,6 +47,10 @@ struct Pc {
   /// Whether a read of a window takes a second.
   slow: Arc<AtomicBool>,
   clicked: Arc<Mutex<Option<Instant>>>,
+  /// The controls every window reports.
+  controls: Arc<Mutex<Vec<Element>>>,
+  /// Where each click went.
+  places: Arc<Mutex<Vec<String>>>,
 }
 
 impl Pc {
@@ -129,9 +133,10 @@ impl Desktop for Pc {
   }
 
   async fn contents(&self, _: &str, window: &str) -> Result<Contents, Refusal> {
+    let reading = self.reading(window).await;
     Ok(Contents {
-      controls: Vec::new(),
-      reading: self.reading(window).await,
+      controls: self.controls.lock().unwrap().clone(),
+      reading,
     })
   }
 
@@ -170,7 +175,8 @@ impl Screen for Pc {
 
 impl Hands for Pc {
   async fn perform(&self, key: &str, _: &str, input: &Input) -> Result<(), Unperformed> {
-    if matches!(input, Input::Click { .. }) {
+    if let Input::Click { at, .. } = input {
+      self.places.lock().unwrap().push(format!("{at:?}"));
       self.unseen.store(self.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
       self.note(format!("{key} clicks"));
       *self.clicked.lock().unwrap() = Some(Instant::now());
@@ -727,4 +733,56 @@ async fn a_check_that_appears_between_two_inputs_stops_those_left() {
     );
     assert_eq!(app.pc.did(), ["a types a".into(), "a types raise".into(), format!("a shows {window}")]);
   }
+}
+
+fn button(id: &str, name: &str) -> Element {
+  Element {
+    id: id.into(),
+    role: "Button".into(),
+    name: name.into(),
+    rect: [0, 0, 9, 9],
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_control_is_pressed_by_its_name_once_it_appears_and_only_where_one_bears_it() {
+  let app = app_on(kept("named"));
+  let press = |window: &str| json!([{ "kind": "window", "id": window }, { "kind": "click", "name": "OK" }]);
+  let pc = app.pc.clone();
+  tokio::spawn(async move {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    pc.controls.lock().unwrap().push(button("1.ok", "OK"));
+  });
+  let done = app.ask("a", press("one")).await;
+  assert_eq!((done["ok"].clone(), done["did"].clone()), (json!(true), json!(2)), "{done}");
+  assert_eq!(*app.pc.places.lock().unwrap(), [r#"Control("1.ok")"#]);
+
+  *app.pc.check.lock().unwrap() = Some("page".into());
+  let checked = app.ask("b", press("two")).await;
+  assert_eq!(checked["code"], "human-check", "{checked}");
+
+  app.pc.controls.lock().unwrap().push(button("1.other", "OK"));
+  let twice = app.ask("a", press("one")).await;
+  assert_eq!((twice["ok"].clone(), twice["did"].clone()), (json!(false), json!(1)), "{twice}");
+
+  app.pc.controls.lock().unwrap().clear();
+  let asked = Instant::now();
+  let absent = app.ask("a", press("one")).await;
+  assert_eq!(absent["code"], "stale", "{absent}");
+  assert_eq!(asked.elapsed(), Duration::from_secs(1));
+  assert_eq!(clicks(&app), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_tells_how_long_each_action_took_and_which_borrowed_the_real_hand() {
+  let app = app_on(kept("took"));
+  app.pc.slow.store(true, Ordering::Relaxed);
+  let done = app.ask("a", typing("web", &["a", "real"])).await;
+  let actions = &done["took"]["actions"];
+  assert_eq!(
+    *actions,
+    json!([{ "ms": 0 }, { "ms": 1000, "input": "virtual" }, { "ms": 1000, "input": "real" }]),
+    "{done}"
+  );
+  assert_eq!(done["took"]["controls"], 1000, "{done}");
 }

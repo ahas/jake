@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::level;
 use crate::platform::{Refusal, Unperformed};
-use crate::wire::{Button, Code, Input};
+use crate::wire::{Button, Code, Element, Input, Spot};
 
 /// Why the engine did not do what it was asked: its structured answer and its words.
 #[derive(Debug, Default)]
@@ -66,6 +66,36 @@ pub fn within(
     return Ok(());
   }
   Err(Refusal::plain("The place lies outside the window."))
+}
+
+/// The input with each name it gives turned into the control of `read` that bears it; none while a name is not
+/// there. A name several controls bear is refused, since either could be meant.
+pub fn resolved(input: &Input, read: &[Element]) -> Result<Option<Input>, Refusal> {
+  let mut resolved = input.clone();
+  for spot in resolved.spots_mut() {
+    let Spot::Named { name, role } = spot else {
+      continue;
+    };
+    let found: Vec<&Element> = read
+      .iter()
+      .filter(|element| element.name == *name)
+      .filter(|element| role.as_ref().is_none_or(|role| element.role == *role))
+      .collect();
+    match found[..] {
+      [] => return Ok(None),
+      [one] => *spot = Spot::Control(one.id.clone()),
+      _ => {
+        let roles: Vec<&str> = found.iter().map(|element| element.role.as_str()).collect();
+        let message = format!(
+          "{} controls are named {name:?} ({}): give a role that tells them apart, or name one by control.",
+          found.len(),
+          roles.join(", ")
+        );
+        return Err(Refusal::plain(message));
+      }
+    }
+  }
+  Ok(Some(resolved))
 }
 
 /// A place resolved: the pixel of the window's picture, and the engine's name of the control there.

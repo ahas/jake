@@ -1,6 +1,7 @@
 // Each stream's one request carried out under the rules every platform shares: one controller to a window, the
 // person's cuts and lock, and one borrower of the real mouse and keyboard.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -14,11 +15,13 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::check::{Checks, Shown, Stage, refusal};
 use crate::cuts::Cuts;
+use crate::input;
 use crate::panel::{Order, Standing};
 use crate::platform::{Opened, Platform, Reading, Refusal, Unperformed};
 use crate::registry::{PRESENCE, Registry};
 use crate::wire::{
-  Action, Answer, Button, Code, Controller, Input, Opening, Rect, Request, Role, Spot, yields,
+  Acted, Action, Answer, Button, Code, Controller, Input, Opening, Rect, Request, Road, Role, Spot, Took,
+  yields,
 };
 
 /// The port the app serves through its agent.
@@ -65,12 +68,28 @@ enum Judged {
   At(Rect),
 }
 
+/// The longest an input waits for a control it names to appear.
+const NAMED_MOST: Duration = Duration::from_secs(5);
+/// How often the window is read again while it waits.
+const NAMED_POLL: Duration = Duration::from_millis(200);
+
 /// A window that shows no web page, judged for an input, where the next input need not wait for a read of it:
 /// no check for a person can stand there but one a read running beside the inputs will tell of.
 struct Ahead {
   window: String,
   bare: bool,
   read: Option<JoinHandle<Option<Reading>>>,
+}
+
+impl Ahead {
+  /// What a read just waited for lets the next input do.
+  fn after(window: &str, reading: Option<&Reading>) -> Option<Self> {
+    reading.filter(|reading| !reading.web).map(|reading| Self {
+      window: window.to_owned(),
+      bare: reading.bare,
+      read: None,
+    })
+  }
 }
 
 /// The PC's controls as every caller reaches them.
@@ -329,7 +348,7 @@ impl<P: Platform> Control<P> {
       while self.platform.still_for() < STILL && Instant::now() < until {
         sleep(REFRESH).await;
       }
-      self.press_check(&held.finder, &held.window, id).await
+      self.press_check(&held.finder, &held.window, id, &mut None).await
     };
     let stopped = tokio::select! {
       biased;
@@ -365,7 +384,13 @@ impl<P: Platform> Control<P> {
   }
 
   // The one press a yes gives, on the check and page it was given for.
-  async fn press_check(&self, controller: &Controller, window: &str, id: &str) -> Result<(), Refusal> {
+  async fn press_check(
+    &self,
+    controller: &Controller,
+    window: &str,
+    id: &str,
+    road: &mut Option<Road>,
+  ) -> Result<(), Refusal> {
     let reading = self.platform.reading(window).await;
     let Some(reading) = reading else {
       return Err(Refusal::plain("The window could not be read again, so nothing was pressed."));
@@ -389,7 +414,7 @@ impl<P: Platform> Control<P> {
     // A browser may drop a click from behind and say it was sent, which only the picture tells.
     let sent = AtomicBool::new(false);
     let judged = Judged::At([x, y, width, height]);
-    let pressed = self.input(controller, window, &click, judged, &sent).await;
+    let pressed = self.input(controller, window, &click, judged, &sent, road).await;
     // A click that may have reached the box spends the yes, whatever failed after it.
     if pressed.is_err() && !sent.load(Ordering::Relaxed) {
       pressing.refused();
@@ -577,7 +602,8 @@ impl<P: Platform> Control<P> {
   async fn run(&self, request: &Request, did: &AtomicUsize) -> Answer {
     let mut opened = None;
     let mut acted = None;
-    let done = self.act_all(request, did, &mut opened, &mut acted).await;
+    let mut took = Took::default();
+    let done = self.act_all(request, did, &mut opened, &mut acted, &mut took.actions).await;
     let mut answer = Answer {
       ok: true,
       did: did.load(Ordering::Relaxed),
@@ -585,7 +611,8 @@ impl<P: Platform> Control<P> {
       ..Answer::default()
     };
     // What refused an action is told before what refused the look after it.
-    let seen = self.look(request, acted, &mut answer).await;
+    let seen = self.look(request, acted, &mut answer, &mut took).await;
+    answer.took = Some(took);
     if let Err(refusal) = done.and(seen) {
       answer.ok = false;
       answer.code = refusal.code;
@@ -600,11 +627,18 @@ impl<P: Platform> Control<P> {
     did: &AtomicUsize,
     opened: &mut Option<Opening>,
     acted: &mut Option<Instant>,
+    took: &mut Vec<Acted>,
   ) -> Result<(), Refusal> {
     let mut ahead = None;
     for action in &request.actions {
       self.check(&request.controller.key)?;
-      let done = self.act(request, action, &mut ahead).await;
+      let mut road = None;
+      let began = Instant::now();
+      let done = self.act(request, action, &mut ahead, &mut road).await;
+      took.push(Acted {
+        ms: millis(began.elapsed()),
+        input: road,
+      });
       // Timed as it ends, so nothing that moved while it was readied counts as its effect.
       if matches!(action, Action::Input(_) | Action::Open(_) | Action::Approve { .. }) {
         *acted = Some(Instant::now());
@@ -620,6 +654,7 @@ impl<P: Platform> Control<P> {
     request: &Request,
     action: &Action,
     ahead: &mut Option<Ahead>,
+    road: &mut Option<Road>,
   ) -> Result<Option<Opening>, Refusal> {
     let controller = &request.controller;
     let key = controller.key.as_str();
@@ -653,7 +688,7 @@ impl<P: Platform> Control<P> {
             };
             self.registry.remember(key, opened);
           }
-          self.press_check(controller, &window, check).await
+          self.press_check(controller, &window, check, road).await
         }
         .await;
         // Where nothing was pressed, the yes still stands.
@@ -706,14 +741,49 @@ impl<P: Platform> Control<P> {
       Action::Input(input) => {
         let window = self.chosen(key)?.window;
         self.take(controller, &window, wait).await?;
-        let judged = match self.judge(controller, &window, ahead).await? {
+        let named = input.spots().iter().any(|spot| matches!(spot, Spot::Named { .. }));
+        let (input, bare) = match named {
+          true => {
+            let (found, bare) = self.locate(controller, &window, input, wait, ahead).await?;
+            (Cow::Owned(found), bare)
+          }
+          false => (Cow::Borrowed(input), self.judge(controller, &window, ahead).await?),
+        };
+        let judged = match bare {
           true => Judged::Whole,
           false => Judged::No,
         };
-        self.input(controller, &window, input, judged, &AtomicBool::new(false)).await?;
+        self.input(controller, &window, &input, judged, &AtomicBool::new(false), road).await?;
       }
     }
     Ok(None)
+  }
+
+  // A name is looked for in a read of the controller's own, which is the check for a person too: the input with
+  // the controls it names, and whether the window reports none of its own.
+  async fn locate(
+    &self,
+    controller: &Controller,
+    window: &str,
+    input: &Input,
+    wait: Duration,
+    ahead: &mut Option<Ahead>,
+  ) -> Result<(Input, bool), Refusal> {
+    let deadline = Instant::now() + wait.min(NAMED_MOST);
+    loop {
+      let contents = self.platform.contents(&controller.key, window).await?;
+      let reading = contents.reading.as_ref();
+      self.unchecked(controller, window, reading).await?;
+      if let Some(found) = input::resolved(input, &contents.controls)? {
+        *ahead = Ahead::after(window, reading);
+        return Ok((found, reading.is_some_and(|reading| reading.bare)));
+      }
+      if Instant::now() >= deadline {
+        let message = "No control of that name and role appeared in the window; look at it.";
+        return Err(Refusal::coded(Code::Stale, message));
+      }
+      sleep(NAMED_POLL).await;
+    }
   }
 
   // Refuses an input into a window that shows a check; whether the window reports no controls.
@@ -750,11 +820,7 @@ impl<P: Platform> Control<P> {
     }
     let reading = self.platform.reading(window).await;
     self.unchecked(controller, window, reading.as_ref()).await?;
-    *ahead = reading.as_ref().filter(|reading| !reading.web).map(|reading| Ahead {
-      window: window.to_owned(),
-      bare: reading.bare,
-      read: None,
-    });
+    *ahead = Ahead::after(window, reading.as_ref());
     Ok(reading.is_some_and(|reading| reading.bare))
   }
 
@@ -795,8 +861,10 @@ impl<P: Platform> Control<P> {
     input: &Input,
     judged: Judged,
     sent: &AtomicBool,
+    road: &mut Option<Road>,
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
+    *road = Some(Road::Virtual);
     // A move is the cursor's own and reaches no window.
     let over = match judged {
       Judged::No => None,
@@ -826,7 +894,7 @@ impl<P: Platform> Control<P> {
       let message = "The real mouse and keyboard are lent to another controller.";
       return Err(Refusal::coded(Code::BorrowBusy, message));
     }
-    let done = self.borrowed(controller, window, input, sent).await;
+    let done = self.borrowed(controller, window, input, sent, road).await;
     self.registry.give_back(key);
     done
   }
@@ -837,6 +905,7 @@ impl<P: Platform> Control<P> {
     window: &str,
     input: &Input,
     sent: &AtomicBool,
+    road: &mut Option<Road>,
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     let active = || Refusal::coded(Code::PersonActive, "The person is using the mouse or keyboard.");
@@ -847,6 +916,7 @@ impl<P: Platform> Control<P> {
     }
     self.platform.borrowing(controller).await?;
     sent.store(true, Ordering::Relaxed);
+    *road = Some(Road::Real);
     let done = tokio::select! {
       biased;
       () = &mut touched => {
@@ -865,10 +935,13 @@ impl<P: Platform> Control<P> {
     request: &Request,
     acted: Option<Instant>,
     answer: &mut Answer,
+    took: &mut Took,
   ) -> Result<(), Refusal> {
     let key = request.controller.key.as_str();
     self.check(key)?;
-    answer.windows = self.platform.windows().await?;
+    let (windows, ms) = timed(self.platform.windows()).await;
+    took.windows = ms;
+    answer.windows = windows?;
     answer.holders = self.registry.holders();
     answer.notes = self.platform.notes(key);
     // A caller that only lists the windows is shown none of them.
@@ -884,8 +957,9 @@ impl<P: Platform> Control<P> {
       return Ok(());
     }
     let window = chosen.window.as_str();
-    let (contents, still) =
-      tokio::join!(self.platform.contents(key, window), self.platform.still(window, acted));
+    let ((contents, read), (still, settled)) =
+      tokio::join!(timed(self.platform.contents(key, window)), timed(self.platform.still(window, acted)));
+    (took.controls, took.settle) = (Some(read), Some(settled));
     let contents = contents?;
     answer.controls = contents.controls;
     let shown = Instant::now();
@@ -896,11 +970,23 @@ impl<P: Platform> Control<P> {
       self.platform.still(window, Some(shown)).await?;
     }
     let whole = answer.check.is_some() || request.whole_if_no_controls && answer.controls.is_empty();
-    let pictures = self.platform.pictures(key, window, whole).await?;
+    let (pictures, ms) = timed(self.platform.pictures(key, window, whole)).await;
+    took.pictures = Some(ms);
+    let pictures = pictures?;
     answer.whole = pictures.whole;
     answer.changes = pictures.changes;
     Ok(())
   }
+}
+
+fn millis(time: Duration) -> u64 {
+  u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
+}
+
+async fn timed<T>(segment: impl Future<Output = T>) -> (T, u64) {
+  let began = Instant::now();
+  let done = segment.await;
+  (done, millis(began.elapsed()))
 }
 
 fn cut() -> Refusal {

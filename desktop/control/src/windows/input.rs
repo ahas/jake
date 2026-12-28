@@ -89,17 +89,13 @@ fn place(spot: &Spot, read: &[Element]) -> Result<Place, Refusal> {
         token: parts(id).and_then(|(_, token)| token).map(str::to_owned),
       })
     }
+    Spot::Named { name, .. } => Err(Refusal::plain(format!("No control {name:?} was looked for."))),
   }
 }
 
 /// The places a pointer input names, resolved against the controls the controller was last answered.
 pub fn places(input: &Input, read: &[Element], tokens: bool) -> Result<Vec<Place>, Refusal> {
-  let spots = match input {
-    Input::Move { at } | Input::Click { at, .. } | Input::Wheel { at, .. } => vec![at],
-    Input::Drag { from, to } => vec![from, to],
-    Input::Type { .. } | Input::Keys { .. } => Vec::new(),
-  };
-  let resolved = spots.into_iter().map(|spot| place(spot, read));
+  let resolved = input.spots().into_iter().map(|spot| place(spot, read));
   resolved
     .map(|place| {
       place.map(|place| Place {

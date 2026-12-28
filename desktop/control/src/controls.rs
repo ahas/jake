@@ -1,5 +1,7 @@
 // The window state the engine reads through UI Automation, as the controls a caller is answered with.
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 
 use crate::open::web_address;
@@ -46,7 +48,12 @@ pub fn elements(state: &Value, origin: [i32; 2], generation: u64) -> Vec<Element
   let texts = rows(state, "observations")
     .enumerate()
     .filter_map(|(at, row)| element(row, format!("{generation}.text{at}"), origin));
-  controls.chain(texts).collect()
+  // Nothing a caller is told sets two controls of one role, name and place apart.
+  let mut told = HashSet::new();
+  controls
+    .chain(texts)
+    .filter(|one| told.insert((one.role.clone(), one.name.clone(), one.rect)))
+    .collect()
 }
 
 // Parts every window has or is, none of them a control of what it shows.
@@ -150,6 +157,16 @@ mod tests {
     assert_eq!(found([5, 5]).as_deref(), Some("inner"));
     assert_eq!(found([70, 70]).as_deref(), Some("outer"));
     assert_eq!(found([95, 5]), None);
+  }
+
+  #[test]
+  fn controls_alike_in_role_name_and_place_are_told_once() {
+    let row = |token: &str, role: &str, x: i32| json!({ "element_token": token, "role": role, "label": "OK", "frame": { "x": x, "y": 0, "w": 9, "h": 9 } });
+    let state = json!({ "elements": [
+      row("a", "Button", 0), row("b", "Button", 0), row("c", "Button", 20), row("d", "Text", 0),
+    ] });
+    let told: Vec<_> = elements(&state, [0, 0], 1).into_iter().map(|one| one.id).collect();
+    assert_eq!(told, ["1.a", "1.c", "1.d"]);
   }
 
   #[test]
