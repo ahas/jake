@@ -13,6 +13,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::changes::Sending;
 use crate::input::within;
+use crate::level;
 use crate::platform::{Monitor, Platform, Refusal};
 use crate::serve::{
   Ahead, CLOSE_MOST, Control, REQUEST_MOST, STILL, lent_elsewhere, millis, person_active, refused,
@@ -174,7 +175,11 @@ impl<P: Platform> Control<P> {
       self.platform.halt(key).await;
       Ok(())
     } else {
-      self.lift(key, &watched).await
+      let lifted = self.lift(key, &watched).await;
+      if lifted.is_err() {
+        self.platform.halt(key).await;
+      }
+      lifted
     };
     if watched.noticed.load(Ordering::Relaxed) {
       self.platform.returned();
@@ -620,6 +625,9 @@ impl<P: Platform> Control<P> {
       Input::Type { .. } | Input::Keys { .. } => {
         let front = self.monitor(key).await?.front;
         let front = front.ok_or_else(|| Refusal::plain("No window is in front to type into."))?;
+        if front.elevated {
+          return Err(Refusal::coded(Code::Elevated, level::BLOCKED));
+        }
         windows.push(front.id);
       }
       _ => {

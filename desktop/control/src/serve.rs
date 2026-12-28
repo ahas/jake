@@ -650,7 +650,7 @@ impl<P: Platform> Control<P> {
     }
   }
 
-  pub(crate) fn check(&self, key: &str) -> Result<(), Refusal> {
+  fn check(&self, key: &str) -> Result<(), Refusal> {
     if self.cuts.is_cut(key) {
       return Err(cut());
     }

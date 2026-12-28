@@ -222,7 +222,9 @@ pub trait Hands {
 
   /// Carry `input` out with the real mouse and keyboard at its points of the desktop, whatever window is there,
   /// leaving the mouse where it ends. A held stroke leaves the button down for the next one to go on from, and
-  /// `release` with nothing held does nothing. Dropped part way, it moves and types no further and holds no key.
+  /// `release` with nothing held does nothing. Dropped or failed part way,
+  /// it moves and types no further and lets go of every key and button it pressed, but the button a stroke holds,
+  /// which `release` or `halt` lets go of.
   fn steer(&self, controller: &str, input: &Input) -> impl Future<Output = Result<(), Refusal>> + Send;
 
   /// The window a press at this point of the desktop reaches; refused where nobody may press there.

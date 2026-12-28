@@ -52,7 +52,8 @@ pub enum PcLine {
     #[serde(skip_serializing_if = "Option::is_none")]
     window: Option<Window>,
   },
-  /// What came of an `act`; `code` and `message` where it was refused.
+  /// What came of an `act`; `code` and `message` where it was refused. A `message` with no `code` may also say the
+  /// act was stopped or another took its place.
   Did {
     id: u64,
     ms: u64,
