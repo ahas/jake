@@ -756,7 +756,7 @@ impl Hands for Windows {
         locked(&self.pointed).remove(controller);
         self.press(controller, &open, keys).await.map(|()| Sent::Posted)
       }
-      Input::Stroke { .. } => Err(Unperformed::NeedsRealInput),
+      Input::Stroke { .. } | Input::Release => Err(Unperformed::NeedsRealInput),
       _ => self.point(controller, &open, input, "background").await,
     };
     if done.is_ok() {

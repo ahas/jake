@@ -10,6 +10,9 @@ use crate::check::Shown;
 const VERSION: u32 = 1;
 const WAIT_MOST_MS: u64 = 600_000;
 const STROKE_POINTS: RangeInclusive<usize> = 2..=200;
+const LIVE_MOST_SECONDS: u64 = 600;
+/// What every line of a live call but its last starts with, which is all a relay reads of one.
+pub const LIVE_LINE: &str = "{\"live\":";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +26,100 @@ pub struct Request {
   /// The engine version the caller wants; the app, which has none, does not look.
   #[serde(default)]
   pub engine: Option<String>,
+  /// Asks to watch the screen and act on it over the one connection, after a request of no actions.
+  #[serde(default)]
+  pub live: Option<Live>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct Live {
+  /// The longest the watching lasts.
+  pub seconds: u64,
+  /// The widest a picture of the screen is sent.
+  pub width: u32,
+}
+
+/// A line the PC sends while it is watched.
+#[derive(Debug, Serialize)]
+#[serde(tag = "live", rename_all = "lowercase")]
+pub enum PcLine {
+  Frame {
+    #[serde(flatten)]
+    shot: Shot,
+    /// The mouse, in the picture's pixels.
+    pointer: [i32; 2],
+    /// The window in front.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<Window>,
+  },
+  /// What came of an `act`; `code` and `message` where it was refused.
+  Did {
+    id: u64,
+    ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<Code>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+  },
+}
+
+/// A picture of the screen, numbered from 1: the whole of it, or the places that changed since the last one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Shot {
+  pub n: u64,
+  /// The width and height of the picture, in whose pixels the call names every place.
+  pub size: [u32; 2],
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub whole: Option<String>,
+  #[serde(skip_serializing_if = "Vec::is_empty")]
+  pub changes: Vec<Patch>,
+}
+
+/// One changed place as it now looks, base64 JPEG.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Patch {
+  pub rect: Rect,
+  pub after: String,
+}
+
+/// A line the tool sends while it watches.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "live", rename_all = "lowercase")]
+pub enum ToolLine {
+  /// An input, `front` or `back`, chosen by what the picture numbered `frame` showed. A stroke that comes while
+  /// one is drawn takes the place of the points left.
+  Act {
+    id: u64,
+    frame: u64,
+    action: Action,
+  },
+  /// The last picture that arrived.
+  Seen {
+    frame: u64,
+  },
+  /// Stop the stroke or typing under way and go on watching.
+  Stop,
+  End,
+}
+
+impl ToolLine {
+  pub fn read(line: &[u8]) -> Result<Self, String> {
+    let read: Self =
+      serde_json::from_slice(line).map_err(|error| format!("The line does not read: {error}."))?;
+    if let Self::Act { action, .. } = &read {
+      match action {
+        Action::Input(input) => {
+          input.bounded()?;
+          if !input.spots().iter().all(|spot| matches!(spot, Spot::Point { .. })) {
+            return Err("A live call names its places by x and y.".to_owned());
+          }
+        }
+        Action::Front { .. } | Action::Back { .. } => {}
+        _ => return Err("A live call acts by an input, front or back.".to_owned()),
+      }
+    }
+    Ok(read)
+  }
 }
 
 /// The line that asks a resident engine to leave the pipe to another program.
@@ -49,18 +146,21 @@ impl Request {
     if request.wait_ms > WAIT_MOST_MS {
       return Err(format!("waitMs is at most {WAIT_MOST_MS}."));
     }
+    if let Some(live) = request.live {
+      if !request.actions.is_empty() {
+        return Err("A live request carries no actions.".to_owned());
+      }
+      if !(1..=LIVE_MOST_SECONDS).contains(&live.seconds) || live.width == 0 {
+        return Err(format!("live takes 1 to {LIVE_MOST_SECONDS} seconds and a width above 0."));
+      }
+    }
     for action in &request.actions {
-      match action {
-        Action::Input(Input::Click { count, .. }) if !(1..=3).contains(count) => {
-          return Err("A click's count is 1 to 3.".to_owned());
+      if let Action::Input(input) = action {
+        input.bounded()?;
+        // Outside a live call either would leave the button down, or look for it there.
+        if matches!(input, Input::Release | Input::Stroke { hold: true, .. }) {
+          return Err("release and a held stroke are for a live call alone.".to_owned());
         }
-        Action::Input(Input::Keys { keys }) if keys.is_empty() => {
-          return Err("keys names at least one key.".to_owned());
-        }
-        Action::Input(Input::Stroke { points }) if !STROKE_POINTS.contains(&points.len()) => {
-          return Err("A stroke has 2 to 200 points.".to_owned());
-        }
-        _ => {}
       }
     }
     let spots = || {
@@ -158,7 +258,12 @@ pub enum Input {
   /// The main button held along the points, in their order.
   Stroke {
     points: Vec<Spot>,
+    /// Whether the button stays down at the end, for the next stroke to go on without lifting it.
+    #[serde(default)]
+    hold: bool,
   },
+  /// Let go of the button a held stroke left down.
+  Release,
   Type {
     text: String,
   },
@@ -168,13 +273,24 @@ pub enum Input {
 }
 
 impl Input {
+  fn bounded(&self) -> Result<(), String> {
+    match self {
+      Self::Click { count, .. } if !(1..=3).contains(count) => Err("A click's count is 1 to 3.".to_owned()),
+      Self::Keys { keys } if keys.is_empty() => Err("keys names at least one key.".to_owned()),
+      Self::Stroke { points, .. } if !STROKE_POINTS.contains(&points.len()) => {
+        Err("A stroke has 2 to 200 points.".to_owned())
+      }
+      _ => Ok(()),
+    }
+  }
+
   /// The places the input names, in the order it names them.
   pub fn spots(&self) -> Vec<&Spot> {
     match self {
       Self::Move { at } | Self::Click { at, .. } | Self::Wheel { at, .. } => vec![at],
       Self::Drag { from, to } => vec![from, to],
-      Self::Stroke { points } => points.iter().collect(),
-      Self::Type { .. } | Self::Keys { .. } => Vec::new(),
+      Self::Stroke { points, .. } => points.iter().collect(),
+      Self::Release | Self::Type { .. } | Self::Keys { .. } => Vec::new(),
     }
   }
 
@@ -182,8 +298,8 @@ impl Input {
     match self {
       Self::Move { at } | Self::Click { at, .. } | Self::Wheel { at, .. } => vec![at],
       Self::Drag { from, to } => vec![from, to],
-      Self::Stroke { points } => points.iter_mut().collect(),
-      Self::Type { .. } | Self::Keys { .. } => Vec::new(),
+      Self::Stroke { points, .. } => points.iter_mut().collect(),
+      Self::Release | Self::Type { .. } | Self::Keys { .. } => Vec::new(),
     }
   }
 }
@@ -359,6 +475,16 @@ pub struct Took {
   pub settle: Option<u64>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub pictures: Option<u64>,
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub live: Option<Lived>,
+}
+
+/// What a live call came to: how long it watched, and how many pictures it sent and actions it took.
+#[derive(Debug, Serialize)]
+pub struct Lived {
+  pub ms: u64,
+  pub frames: u64,
+  pub actions: u64,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -427,6 +553,7 @@ mod tests {
         json!({ "kind": "stroke", "points": [{ "x": 1, "y": 2 }, { "control": "c" }] }),
         input(Input::Stroke {
           points: vec![point(), named()],
+          hold: false,
         }),
       ),
       (
@@ -522,6 +649,8 @@ mod tests {
       json!({ "kind": "stroke", "points": [{ "x": 1, "y": 2 }] }),
       json!({ "kind": "stroke", "points": vec![json!({ "x": 1, "y": 2 }); 201] }),
       json!({ "kind": "open" }),
+      json!({ "kind": "release" }),
+      json!({ "kind": "stroke", "points": vec![json!({ "x": 1, "y": 2 }); 2], "hold": true }),
     ] {
       assert!(read(action.clone(), 0).is_err(), "{action}");
     }
@@ -534,5 +663,104 @@ mod tests {
       "waitMs": 0,
     });
     assert!(Request::read(mixed.to_string().as_bytes()).is_err());
+  }
+
+  #[test]
+  fn a_live_request_carries_no_actions_and_a_live_line_acts_only_within_bounds() {
+    let request = |actions: Value, seconds: u64, width: u32| {
+      let request = json!({
+        "version": 1,
+        "controller": { "key": "a", "label": "A", "role": "worker" },
+        "actions": actions,
+        "waitMs": 0,
+        "live": { "seconds": seconds, "width": width },
+      });
+      Request::read(request.to_string().as_bytes())
+    };
+    let live = request(json!([]), 600, 1280).unwrap().live;
+    assert_eq!(
+      live,
+      Some(Live {
+        seconds: 600,
+        width: 1280
+      })
+    );
+    assert!(request(json!([{ "kind": "view" }]), 600, 1280).is_err());
+    assert!(request(json!([]), 0, 1280).is_err());
+    assert!(request(json!([]), 601, 1280).is_err());
+    assert!(request(json!([]), 600, 0).is_err());
+
+    let act = |action: Value| json!({ "live": "act", "id": 1, "frame": 2, "action": action }).to_string();
+    let held = json!({ "kind": "stroke", "points": vec![json!({ "x": 1, "y": 2 }); 2], "hold": true });
+    for action in [held, json!({ "kind": "release" }), json!({ "kind": "front", "id": "w" })] {
+      let line = act(action);
+      let read = ToolLine::read(line.as_bytes());
+      assert!(
+        matches!(
+          read,
+          Ok(ToolLine::Act {
+            id: 1,
+            frame: 2,
+            ..
+          })
+        ),
+        "{line}"
+      );
+    }
+    for action in [
+      json!({ "kind": "view" }),
+      json!({ "kind": "click", "control": "c" }),
+      json!({ "kind": "click", "x": 1, "y": 2, "count": 4 }),
+      json!({ "kind": "stroke", "points": [{ "x": 1, "y": 2 }] }),
+    ] {
+      let line = act(action);
+      assert!(ToolLine::read(line.as_bytes()).is_err(), "{line}");
+    }
+    assert!(matches!(
+      ToolLine::read(br#"{"live":"seen","frame":3}"#),
+      Ok(ToolLine::Seen { frame: 3 })
+    ));
+    assert!(matches!(ToolLine::read(br#"{"live":"stop"}"#), Ok(ToolLine::Stop)));
+    assert!(matches!(ToolLine::read(br#"{"live":"end"}"#), Ok(ToolLine::End)));
+  }
+
+  #[test]
+  fn every_line_of_a_live_call_starts_as_one_and_its_last_answer_does_not() {
+    let shot = Shot {
+      n: 1,
+      size: [1280, 720],
+      whole: Some("picture".into()),
+      changes: Vec::new(),
+    };
+    let frame = PcLine::Frame {
+      shot,
+      pointer: [1, 2],
+      window: None,
+    };
+    let did = PcLine::Did {
+      id: 1,
+      ms: 2,
+      code: Some(Code::Stale),
+      message: None,
+    };
+    for line in [frame, did] {
+      let line = serde_json::to_string(&line).unwrap();
+      assert!(line.starts_with(LIVE_LINE), "{line}");
+    }
+    let lived = Lived {
+      ms: 1,
+      frames: 2,
+      actions: 3,
+    };
+    let answer = Answer {
+      ok: true,
+      took: Some(Took {
+        live: Some(lived),
+        ..Took::default()
+      }),
+      ..Answer::default()
+    };
+    let last = serde_json::to_string(&answer).unwrap();
+    assert!(!last.starts_with(LIVE_LINE), "{last}");
   }
 }
