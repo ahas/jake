@@ -1,6 +1,6 @@
 // Who is attached, who works which window and in what order the others wait, and the one borrower.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -31,6 +31,8 @@ struct State {
   lanes: HashMap<String, Arc<Lane<()>>>,
   tickets: u64,
   borrower: Option<String>,
+  // The controller and window of each pointer input only the real mouse carried.
+  real: HashSet<(String, String)>,
 }
 
 struct Remembered {
@@ -64,6 +66,11 @@ impl State {
 
   fn release(&mut self, key: &str) {
     self.turns.retain(|_, turn| turn.controller.key != key);
+  }
+
+  fn detach(&mut self, key: &str) {
+    self.present.remove(key);
+    self.real.retain(|(controller, _)| controller != key);
   }
 }
 
@@ -173,7 +180,7 @@ impl Registry {
   pub fn release(&self, key: &str) {
     let mut state = self.state();
     state.release(key);
-    state.present.remove(key);
+    state.detach(key);
     drop(state);
     self.changed.notify_waiters();
   }
@@ -190,7 +197,7 @@ impl Registry {
       .map(|(key, _)| key.clone())
       .collect();
     for key in &gone {
-      state.present.remove(key);
+      state.detach(key);
     }
     gone
   }
@@ -306,6 +313,20 @@ impl Registry {
       .is_some_and(|remembered| std::mem::take(&mut remembered.returned))
   }
 
+  /// Keep that the controller's pointer reaches the window with the real mouse alone, while it stays attached.
+  pub fn needs_real(&self, key: &str, window: &str) {
+    self.state().real.insert((key.to_owned(), window.to_owned()));
+  }
+
+  pub fn takes_real(&self, key: &str, window: &str) -> bool {
+    self.state().real.contains(&(key.to_owned(), window.to_owned()))
+  }
+
+  /// Forget the windows no longer among `open`.
+  pub fn keep_open(&self, open: &[Window]) {
+    self.state().real.retain(|(_, window)| open.iter().any(|one| one.id == *window));
+  }
+
   /// Take the real mouse and keyboard for the controller; never waited for.
   pub fn borrow(&self, key: &str) -> bool {
     let mut state = self.state();
@@ -343,7 +364,7 @@ impl Drop for Call<'_> {
       present.calls = present.calls.saturating_sub(1);
       present.until = Some(now + PRESENCE);
       if present.calls == 0 && present.done {
-        state.present.remove(&self.key);
+        state.detach(&self.key);
       }
     }
     drop(state);

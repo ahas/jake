@@ -110,6 +110,15 @@ fn at_a_point(input: &Input) -> bool {
   input.spots().iter().any(|spot| matches!(spot, Spot::Point { .. }))
 }
 
+// Whether the input is the pointer's at a place of the picture: a click or wheel at a point, or any drag.
+fn placed(input: &Input) -> bool {
+  match input {
+    Input::Drag { .. } => true,
+    Input::Click { .. } | Input::Wheel { .. } => at_a_point(input),
+    _ => false,
+  }
+}
+
 /// What one action's input came to.
 #[derive(Default)]
 struct Told {
@@ -962,10 +971,10 @@ impl<P: Platform> Control<P> {
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     told.road = Some(Road::Virtual);
-    // A covering window takes a place pressed or dragged to from the real mouse alone.
-    let real = matches!(input, Input::Click { .. } | Input::Drag { .. })
-      && at_a_point(input)
-      && self.registry.lies_over(key, window);
+    // A covering window takes a place pressed or dragged to from the real mouse alone, and so does a window
+    // whose pointer input once did.
+    let covering = !matches!(input, Input::Wheel { .. }) && self.registry.lies_over(key, window);
+    let real = placed(input) && (covering || self.registry.takes_real(key, window));
     if !real {
       let watch = self.watched(key, window, input, judged).await;
       match self.platform.perform(key, window, input).await {
@@ -996,6 +1005,10 @@ impl<P: Platform> Control<P> {
       return Err(Refusal::coded(Code::BorrowBusy, message));
     }
     let done = self.borrowed(controller, window, input, judged, sent, told).await;
+    let worked = done.is_ok() && told.effect != Some(Effect::Nothing);
+    if worked && placed(input) && matches!(judged, Judged::Whole(_)) {
+      self.registry.needs_real(key, window);
+    }
     self.registry.give_back(key);
     done
   }
@@ -1027,6 +1040,10 @@ impl<P: Platform> Control<P> {
       return Err(active());
     }
     self.platform.borrowing(controller).await?;
+    if let Err(refusal) = self.platform.front(key, window).await {
+      self.platform.returned();
+      return Err(refusal);
+    }
     let watch = self.watched(key, window, input, judged).await;
     sent.store(true, Ordering::Relaxed);
     told.road = Some(Road::Real);
@@ -1063,6 +1080,7 @@ impl<P: Platform> Control<P> {
       let (windows, ms) = timed(self.platform.windows()).await;
       took.windows = ms;
       answer.windows = windows?;
+      self.registry.keep_open(&answer.windows);
       self.registry.go_back(key, &answer.windows);
       answer.holders = self.registry.holders();
       answer.notes.extend(self.platform.notes(key));

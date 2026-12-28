@@ -178,6 +178,10 @@ pub trait Hands {
     input: &Input,
   ) -> impl Future<Output = Result<Sent, Unperformed>> + Send;
 
+  /// Bring the window to the front, where the real mouse and keyboard reach it. It stays there until the
+  /// controller leaves, and a halt leaves the front as it is.
+  fn front(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+
   /// Carry `input` out with the real mouse and keyboard.
   fn borrow(
     &self,
@@ -319,6 +323,10 @@ impl Screen for Unsupported {
 impl Hands for Unsupported {
   async fn perform(&self, _: &str, _: &str, _: &Input) -> Result<Sent, Unperformed> {
     Err(Unperformed::Refused(unsupported()))
+  }
+
+  async fn front(&self, _: &str, _: &str) -> Result<(), Refusal> {
+    Err(unsupported())
   }
 
   async fn borrow(&self, _: &str, _: &str, _: &Input) -> Result<(), Refusal> {

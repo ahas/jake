@@ -510,6 +510,11 @@ implements and the rules every system shares; Windows is the one implemented, an
   from the first. No caller asks for borrowing. It is one controller's at a time,
   after three still seconds, with the notice on screen, stopping at the person's first own input. Nothing is
   borrowed where the notice cannot be shown, a full-screen program among the reasons.
+  The window is brought to the front first and stays there until the controller leaves, when the window the
+  person had there comes back, unless another has been put in front since, another controller has taken the
+  window over or the person has used the mouse or keyboard since; one that will not come to the front is refused as `covered`. A window where a place pressed,
+  dragged or scrolled took the real mouse takes it from the first for that controller, until it leaves or the
+  window closes.
   The real pointer travels to the place along a visible path and back the same way; a person who takes it
   keeps it where they put it.
 - **What the window cannot tell:** an input that was taken without showing anything within the second is sent a

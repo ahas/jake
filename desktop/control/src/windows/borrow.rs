@@ -1,9 +1,10 @@
-// The real mouse and keyboard lent: hearing the person's own input apart from made input, and putting back
-// what was held and where the person was.
+// The real mouse and keyboard lent: hearing the person's own input apart from made input, bringing a window to
+// the front for them, and putting back what was held and where the person was.
 
+use std::collections::HashMap;
 use std::ptr::null_mut;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -36,6 +37,9 @@ const TOUCH_MARK: usize = 0xff51_5700;
 // The path of the real pointer while it is lent.
 const STEPS: i32 = 20;
 const STEP: Duration = Duration::from_millis(12);
+// How often, and how many times, a window asked to the front is looked for there.
+const FRONT_POLL: Duration = Duration::from_millis(50);
+const FRONT_LOOKS: u32 = 10;
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static DRAGGING: AtomicBool = AtomicBool::new(false);
@@ -177,6 +181,32 @@ fn key_up(key: u16) {
   });
 }
 
+fn key_down(key: u16) {
+  send(INPUT {
+    r#type: INPUT_KEYBOARD,
+    Anonymous: INPUT_0 {
+      ki: KEYBDINPUT {
+        wVk: key,
+        wScan: 0,
+        dwFlags: 0,
+        time: 0,
+        dwExtraInfo: 0,
+      },
+    },
+  });
+}
+
+fn foreground() -> u64 {
+  unsafe { GetForegroundWindow() as usize as u64 }
+}
+
+// Windows lets only a program whose input came last move the front, so alt is held while it is asked.
+fn ask_front(window: u64) {
+  key_down(VK_MENU);
+  unsafe { SetForegroundWindow(window as usize as HWND) };
+  key_up(VK_MENU);
+}
+
 fn button_up(flags: u32) {
   send(INPUT {
     r#type: INPUT_MOUSE,
@@ -263,20 +293,84 @@ impl Drop for Front {
   }
 }
 
-/// One borrowing. Dropped, however it ended, it lets go of what the input may have left held and gives the
-/// front back to the window the person had there.
+/// The window brought to the front for a controller, and the one the person had there.
+struct Brought {
+  window: u64,
+  person: u64,
+  at: Instant,
+}
+
+/// The windows brought to the front, by controller.
+#[derive(Default)]
+pub struct Fronts(Mutex<HashMap<String, Brought>>);
+
+impl Fronts {
+  fn brought(&self) -> MutexGuard<'_, HashMap<String, Brought>> {
+    self.0.lock().unwrap_or_else(PoisonError::into_inner)
+  }
+
+  pub async fn bring(&self, controller: &str, window: u64) -> Result<(), Refusal> {
+    let front = foreground();
+    // What stands in front is the person's own choice unless a controller brought it, or it came up while the
+    // person touched nothing.
+    let earlier = {
+      let brought = self.brought();
+      let of_front = brought.values().find(|one| one.window == front).map(|one| one.person);
+      let untouched = brought.get(controller).filter(|one| *heard().borrow() < one.at);
+      of_front.or(untouched.map(|one| one.person))
+    };
+    if front != window {
+      ask_front(window);
+      let mut looks = 0;
+      while foreground() != window {
+        if looks == FRONT_LOOKS {
+          let message = "The window could not be brought to the front.";
+          return Err(Refusal::coded(Code::Covered, message));
+        }
+        looks += 1;
+        sleep(FRONT_POLL).await;
+      }
+    } else if earlier.is_none() {
+      return Ok(());
+    }
+    let brought = Brought {
+      window,
+      person: earlier.unwrap_or(front),
+      at: Instant::now(),
+    };
+    self.brought().insert(controller.to_owned(), brought);
+    Ok(())
+  }
+
+  /// Give the person their window back, where the one brought is still in front, no other controller has taken
+  /// it over and the person has touched nothing since.
+  pub fn give_back(&self, controller: &str) {
+    let mut fronts = self.brought();
+    let Some(brought) = fronts.remove(controller) else {
+      return;
+    };
+    let shared = fronts.values().any(|other| other.window == brought.window);
+    drop(fronts);
+    let touched = *heard().borrow() >= brought.at;
+    if brought.person != 0 && !shared && !touched && foreground() == brought.window {
+      ask_front(brought.person);
+    }
+  }
+
+  /// Leave the front as it is: the person has taken over.
+  pub fn forget(&self, controller: &str) {
+    self.brought().remove(controller);
+  }
+}
+
+/// One borrowing. Dropped, however it ended, it lets go of what the input may have left held.
 pub struct Lent {
-  person: HWND,
-  borrowed: HWND,
   keys: Vec<u16>,
   button: Option<(u16, u32)>,
 }
 
-// A window handle is a name the system reads, usable from any thread.
-unsafe impl Send for Lent {}
-
 impl Lent {
-  pub fn new(window: u64, input: &Input) -> Self {
+  pub fn new(input: &Input) -> Self {
     let button = match input {
       Input::Click {
         button: Button::Right,
@@ -301,12 +395,7 @@ impl Lent {
         .collect(),
       _ => Vec::new(),
     };
-    Self {
-      person: unsafe { GetForegroundWindow() },
-      borrowed: window as usize as HWND,
-      keys,
-      button,
-    }
+    Self { keys, button }
   }
 }
 
@@ -315,10 +404,6 @@ impl Drop for Lent {
     self.keys.iter().copied().filter(|key| down(*key)).for_each(key_up);
     if let Some((_, up)) = self.button.filter(|(key, _)| down(*key)) {
       button_up(up);
-    }
-    // A person who has since gone to another window stays there.
-    if unsafe { GetForegroundWindow() } == self.borrowed && !self.person.is_null() {
-      unsafe { SetForegroundWindow(self.person) };
     }
   }
 }

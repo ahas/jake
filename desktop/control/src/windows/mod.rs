@@ -74,6 +74,7 @@ pub struct Windows {
   streams: capture::Streams,
   browsers: browser::Browsers,
   screen: screen::Screen,
+  fronts: borrow::Fronts,
   /// The last read of a window by each controller, keyed by the two, reused while the window looks as it did.
   kept: Mutex<HashMap<(String, String), Kept<Read>>>,
   /// The window and controls each controller was last answered: an input names a control by its id.
@@ -721,11 +722,16 @@ impl Hands for Windows {
     done
   }
 
+  async fn front(&self, controller: &str, window: &str) -> Result<(), Refusal> {
+    let open = input::target(window)?;
+    self.fronts.bring(controller, open.hwnd).await
+  }
+
   async fn borrow(&self, controller: &str, window: &str, input: &Input) -> Result<(), Refusal> {
     let open = input::target(window)?;
     self.drop_kept(window);
     // Dropped last, after the engine that types for it.
-    let _lent = borrow::Lent::new(open.hwnd, input);
+    let _lent = borrow::Lent::new(input);
     let home = borrow::pointer();
     let done = match input {
       Input::Type { text } => self.type_real(controller, &open, text).await,
@@ -748,6 +754,7 @@ impl Hands for Windows {
   }
 
   async fn halt(&self, controller: &str) {
+    self.fronts.forget(controller);
     self.forget(controller);
   }
 }
@@ -784,6 +791,7 @@ impl Cursors for Windows {
   }
 
   fn leave(&self, controller: &str) {
+    self.fronts.give_back(controller);
     self.forget(controller);
     if self.screen.started() {
       let key = controller.to_owned();

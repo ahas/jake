@@ -14,7 +14,7 @@ use jake_control::platform::{
   Contents, Cursors, Desktop, Effect, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Sent,
   Unperformed,
 };
-use jake_control::wire::{Controller, Element, Input, Target, Window, YIELD};
+use jake_control::wire::{Code, Controller, Element, Input, Target, Window, YIELD};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 use tokio::sync::{Notify, mpsc, watch};
@@ -40,6 +40,8 @@ struct Pc {
   /// Whether the real mouse and keyboard show nothing either, and whether no window can tell.
   deaf: Arc<AtomicBool>,
   hidden: Arc<AtomicBool>,
+  /// Whether no window comes to the front.
+  stuck: Arc<AtomicBool>,
   /// Whether an input from behind works a control itself.
   acts: Arc<AtomicBool>,
   /// Lets typed `held` end.
@@ -233,6 +235,13 @@ impl Hands for Pc {
       std::future::pending::<()>().await;
     }
     Ok(by)
+  }
+
+  async fn front(&self, _: &str, _: &str) -> Result<(), Refusal> {
+    match self.stuck.load(Ordering::Relaxed) {
+      true => Err(Refusal::coded(Code::Covered, "stuck")),
+      false => Ok(()),
+    }
   }
 
   async fn borrow(&self, key: &str, _: &str, input: &Input) -> Result<(), Refusal> {
@@ -500,6 +509,7 @@ async fn an_input_that_shows_nothing_is_borrowed_for_where_sending_it_twice_does
     let (answer, did) = tried(&app, window, action.clone()).await;
     assert_eq!((&answer["ok"], &answer["took"]["actions"][1]["effect"]), (&json!(true), &json!(true)));
     assert_eq!(did[1..], ["a borrows", "returned"], "{window} {action}");
+    app.ask("a", json!([{ "kind": "done" }])).await;
   }
 
   for (window, action, acts) in [
@@ -527,6 +537,7 @@ async fn an_input_that_shows_nothing_is_borrowed_for_where_sending_it_twice_does
   assert_eq!(app.pc.did().last().unwrap(), "a types after");
 
   // What cannot be told is noted and never sent twice.
+  app.ask("a", json!([{ "kind": "done" }])).await;
   app.pc.hidden.store(true, Ordering::Relaxed);
   let (answer, did) = tried(&app, "one", click.clone()).await;
   assert_eq!(
@@ -541,6 +552,36 @@ async fn an_input_that_shows_nothing_is_borrowed_for_where_sending_it_twice_does
   app.pc.covered.store(true, Ordering::Relaxed);
   let (_, did) = tried(&app, "cover", click).await;
   assert_eq!(did, ["a borrows", "returned"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_the_real_mouse_was_needed_for_takes_it_from_the_first_until_the_controller_leaves() {
+  let app = app_on(kept("real"));
+  app.pc.dropped.store(true, Ordering::Relaxed);
+  app.pc.started.store(true, Ordering::Relaxed);
+  let drag = json!({ "kind": "drag", "from": { "x": 1, "y": 1 }, "to": { "x": 9, "y": 9 } });
+  let from_behind = ["a drags", "a borrows", "returned"];
+  let at_once = ["a borrows", "returned"];
+  assert_eq!(tried(&app, "three", drag.clone()).await.1, from_behind);
+  assert_eq!(tried(&app, "three", drag.clone()).await.1, at_once);
+
+  // The person's hand stops it as it stops any borrowing.
+  *app.pc.moved.lock().unwrap() = Some(Instant::now());
+  let (answer, did) = tried(&app, "three", drag.clone()).await;
+  assert_eq!((&answer["code"], did.len()), (&json!("person-active"), 0), "{answer}");
+  *app.pc.moved.lock().unwrap() = None;
+
+  app.ask("a", json!([{ "kind": "done" }])).await;
+  assert_eq!(tried(&app, "three", drag.clone()).await.1, from_behind);
+  app.pc.started.store(false, Ordering::Relaxed);
+  app.ask("a", json!([{ "kind": "windows" }])).await;
+  app.pc.started.store(true, Ordering::Relaxed);
+  assert_eq!(tried(&app, "three", drag.clone()).await.1, from_behind);
+
+  // A window that will not come to the front is not borrowed for.
+  app.pc.stuck.store(true, Ordering::Relaxed);
+  let (answer, did) = tried(&app, "three", drag).await;
+  assert_eq!((&answer["code"], did), (&json!("covered"), vec!["returned".to_owned()]), "{answer}");
 }
 
 fn clicks(app: &App) -> usize {
