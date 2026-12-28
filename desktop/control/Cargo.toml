@@ -6,12 +6,12 @@ publish = false
 
 # The engine a PC with no desktop app runs, and the relay a connection to it starts.
 [[bin]]
-name = "bmo-control"
+name = "BMO-PC-Control"
 path = "src/main.rs"
 
 [[bin]]
-name = "bmo-control-relay"
-path = "src/bin/bmo-control-relay.rs"
+name = "BMO-PC-Control-Link"
+path = "src/bin/link.rs"
 
 [dependencies]
 base64 = "0.22"
@@ -54,6 +54,9 @@ windows-sys = { version = "0.61", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

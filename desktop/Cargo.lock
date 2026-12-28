@@ -2599,6 +2599,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "cua-driver-core",
+ "embed-resource",
  "image",
  "platform-windows",
  "serde",

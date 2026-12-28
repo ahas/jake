@@ -91,12 +91,15 @@ function place(relSource: string, destName: string): void {
 /** The folder of the layout that holds the control engine the hub hands to PCs without the desktop app. */
 const ENGINE_DIR = "control";
 const ENGINE_TARGET = "x86_64-pc-windows-gnu";
-const ENGINE_BINARIES = ["bmo-control.exe", "bmo-control-relay.exe"];
+const ENGINE_LINK = "BMO-PC-Control-Link.exe";
+const ENGINE_BINARIES = ["BMO-PC-Control.exe", ENGINE_LINK];
+/** The link program's former name, laid as a copy so an agent not yet updated still finds it. */
+const ENGINE_LINK_COPY = "bmo-control-relay.exe";
 const ENGINE_NOTICES = "desktop/THIRD_PARTY_NOTICES.md";
 
 /** The last commit that changed what the engine is built from, so a PC is laid again only when that changes. */
 function engineVersion(): string {
-  const hash = git(["log", "-1", "--abbrev=12", "--format=%h", "--", "desktop/control", "desktop/icons/32x32.png", "desktop/Cargo.toml", "desktop/Cargo.lock"]);
+  const hash = git(["log", "-1", "--abbrev=12", "--format=%h", "--", "desktop/control", "desktop/icons/32x32.png", "desktop/icons/icon.ico", "desktop/Cargo.toml", "desktop/Cargo.lock"]);
   if (!hash) {
     throw new Error("the engine's version is read from git, which names no commit of its sources");
   }
@@ -118,6 +121,7 @@ function compileEngine(): void {
   mkdirSync(out, { recursive: true });
   const built = join(cargoTargetDir(desktop), ENGINE_TARGET, "release");
   for (const name of ENGINE_BINARIES) cpSync(join(built, name), join(out, name));
+  cpSync(join(built, ENGINE_LINK), join(out, ENGINE_LINK_COPY));
   place(ENGINE_NOTICES, join(ENGINE_DIR, "THIRD_PARTY_NOTICES.md"));
   writeFileSync(join(out, VERSION_FILE), `${engineVersion()}\n`);
 }
@@ -159,7 +163,7 @@ async function main(): Promise<void> {
   for (const { outName } of BINARIES) {
     console.log(`  ${outName}  ${sizeOf(join(layoutDir, outName))}`);
   }
-  for (const name of ENGINE_BINARIES) {
+  for (const name of [...ENGINE_BINARIES, ENGINE_LINK_COPY]) {
     console.log(`  ${ENGINE_DIR}/${name}  ${sizeOf(join(layoutDir, ENGINE_DIR, name))}`);
   }
   console.log(`  agent.env.example, install.ps1, uninstall.ps1, install.sh, uninstall.sh, jake-agent.service, INSTALL.md, ${VERSION_FILE}`);

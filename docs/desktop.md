@@ -546,8 +546,10 @@ implements and the rules every system shares; Windows is the one implemented, an
 ### A PC without the app
 
 `bmo/pc` also works a Windows PC with no desktop app on it and nobody signed in to one. What answers is
-`bmo-control.exe`, a program with no window that runs the same rules as the app, and `bmo-control-relay.exe`,
-which carries requests to it.
+`BMO-PC-Control.exe`, a program with no window that runs the same rules as the app, and
+`BMO-PC-Control-Link.exe`, which carries requests to it. Task Manager shows them as BMO PC 제어 and
+BMO PC 제어 연결. A copy of the latter is laid as `bmo-control-relay.exe`, the only name an agent not yet updated
+looks for.
 
 - **The tool lays both** under `%LOCALAPPDATA%\bmo\control\<version>\`, `current.txt` naming the version in
   use, over the SSH login or the Jake connection (bmo-node's `docs/tools.md`, 「The PC tool」). Nothing is

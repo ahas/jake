@@ -631,7 +631,7 @@ done
 wait
 echo "${version} ended" >> '${log}'
 `;
-    writeFileSync(join(control, version, "bmo-control-relay.exe"), script, { mode });
+    writeFileSync(join(control, version, "BMO-PC-Control-Link.exe"), script, { mode });
   }
 
   const logged = () => readFileSync(log, "utf8").split("\n").slice(0, -1);
@@ -691,7 +691,7 @@ echo "${version} ended" >> '${log}'
 
   test("answers that a relay which cannot serve is outdated", async () => {
     mkdirSync(join(control, "v1"), { recursive: true });
-    writeFileSync(join(control, "v1", "bmo-control-relay.exe"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    writeFileSync(join(control, "v1", "BMO-PC-Control-Link.exe"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
     use("v1");
     expect(JSON.parse(await ask("c9", "nine\n"))).toMatchObject({ ok: false, code: "engine-outdated", did: 0 });
   });

@@ -618,7 +618,7 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   process, handed to the program, and no TCP port is opened, so nothing else on the machine can reach what
   answers there. The agent advertises such a port beside the configured ones.
 - An installed agent on Windows, or on a Linux under WSL that reaches its Windows, answers port 7575 itself:
-  one `bmo-control-relay.exe` kept up, of the version the PC's `current.txt` names, carries every stream, each
+  one `BMO-PC-Control-Link.exe` kept up, of the version the PC's `current.txt` names, carries every stream, each
   as one numbered line each way. The first stream starts it and no idle time ends it. Where `current.txt` names
   another version, a relay of that one takes the next stream and the one before ends once its streams have.
   A stream is answered `engine-absent` where the PC holds no engine, `engine-outdated` where its relay ends
@@ -707,7 +707,9 @@ after a fault, and returns at sign-in only where the person turned that on (docs
   config, the install scripts for both platforms, and the install guide. Nothing else is bundled into the agent,
   which needs nothing beyond the shells already on the machine.
 - The layout's `control/` folder holds the control engine for PCs without the desktop app: the Windows
-  `bmo-control.exe` and `bmo-control-relay.exe`, cross-compiled from the desktop workspace, their notices, and
+  `BMO-PC-Control.exe` and `BMO-PC-Control-Link.exe`, cross-compiled from the desktop workspace (which takes
+  mingw-w64's `windres` for the names and icon they show), the latter also as `bmo-control-relay.exe` for an
+  agent not yet updated, which looks for that name alone, their notices, and
   a `version.txt` naming the last commit that changed what they are built from. It is not published for
   download: the hub hands it to the control token alone, as `GET /control-engine` (the version, and each file's
   name, size and SHA-256) and `GET /control-engine/<name>`, both 404 without a build.

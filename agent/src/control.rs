@@ -130,7 +130,7 @@ impl Relays {
       Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
       Err(error) => return Err(format!("current.txt cannot be read: {error}")),
     };
-    let relay = root.join(version.trim()).join("bmo-control-relay.exe");
+    let relay = root.join(version.trim()).join("BMO-PC-Control-Link.exe");
     let stands = tokio::fs::try_exists(&relay).await.map_err(|error| error.to_string())?;
     Ok(stands.then_some(relay))
   }

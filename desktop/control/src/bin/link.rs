@@ -8,6 +8,6 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-  eprintln!("bmo-control-relay runs on Windows alone.");
+  eprintln!("BMO-PC-Control-Link runs on Windows alone.");
   std::process::exit(1);
 }
