@@ -9,6 +9,7 @@ pub mod former;
 pub mod input;
 pub mod level;
 pub mod listed;
+mod live;
 pub mod open;
 pub mod panel;
 pub mod place;

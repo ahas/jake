@@ -523,6 +523,18 @@ implements and the rules every system shares; Windows is the one implemented, an
   front under the same terms as a borrowing and leaves it chosen; the person's window comes back as after any
   borrowing. `back` sends a window behind the others without taking the keyboard, and is refused `person-active`
   for the window in front while the person's hand moved within three seconds.
+- **A live call** (`live`, on a request of no actions) keeps its connection: the chosen window's turn, a
+  borrowing under the notice and the window in front come first, then pictures of the whole monitor, at most two
+  unacknowledged, while the caller sends inputs, `front` and `back`, their places in the picture's pixels. It
+  ends at the person's first input, a cut, a lock, `end`, its seconds running out, the connection closing, or no
+  `seen` or `act` for 5 seconds after the first picture and 10 after that. The button comes up, the notice goes
+  and, where the caller is still there, the last line answers with the screen as it stands.
+  - A press is refused `stale` where the screen around it changed after the picture it was chosen by; a stroke
+    that goes on from a held one is not judged so.
+  - The window under a press, or in front for typing, is taken beside the chosen one and refused `window-busy`
+    where another has it. A check for a person in it ends the call with nothing pressed.
+  - A stroke is drawn segment by segment, so a newer one takes the place of the points left. `stop` drops what
+    is under way and what waits.
 - **What the window cannot tell:** an input that was taken without showing anything within the second is sent a
   second time where it is borrowed for, and is answered `no-effect` where it is not, a copy to the clipboard
   among those.

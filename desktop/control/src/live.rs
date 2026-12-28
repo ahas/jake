@@ -1,0 +1,678 @@
+// A watched screen: its pictures go out while the tool acts on what they show, over the one connection.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use tokio::io::{
+  AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::{Instant, sleep, timeout};
+
+use crate::changes::Sending;
+use crate::input::within;
+use crate::platform::{Monitor, Platform, Refusal};
+use crate::serve::{
+  Ahead, CLOSE_MOST, Control, REQUEST_MOST, STILL, lent_elsewhere, millis, person_active, refused,
+};
+use crate::wire::{
+  Action, Answer, Code, Controller, Input, Live, Lived, PcLine, Request, Spot, Took, ToolLine,
+};
+
+/// How often the screen is looked at for a picture to send.
+const TICK: Duration = Duration::from_millis(100);
+/// How long the caller is given to be heard from after the first picture, and after each word of its own.
+const FIRST_WORD_MOST: Duration = Duration::from_secs(5);
+const SILENCE_MOST: Duration = Duration::from_secs(10);
+
+/// An input, `front` or `back` to carry out, its places on the desktop.
+struct Act {
+  id: u64,
+  action: Action,
+  /// How many stops had come when it arrived.
+  stops: u64,
+}
+
+/// The monitor the last picture sent was of.
+#[derive(Clone, Copy)]
+struct Shown {
+  number: u32,
+  origin: [i32; 2],
+  size: [u32; 2],
+  sent: [u32; 2],
+  /// The first picture of it at this size.
+  since: u64,
+}
+
+struct View {
+  sending: Sending,
+  shown: Option<Shown>,
+}
+
+/// What the parts of one live call share.
+struct Watched {
+  out: mpsc::UnboundedSender<Option<PcLine>>,
+  view: Arc<Mutex<View>>,
+  /// Where the pen is while a stroke holds the button.
+  down: Mutex<Option<[i32; 2]>>,
+  /// The act being carried out, and since when.
+  under: Mutex<Option<(u64, Instant)>>,
+  stops: watch::Sender<u64>,
+  started: Notify,
+  news: Notify,
+  /// Whether the borrowing notice was asked for.
+  noticed: AtomicBool,
+  frames: AtomicU64,
+  acted: AtomicU64,
+}
+
+/// Why a live call ended.
+enum End {
+  /// The caller closed the connection.
+  Gone,
+  /// The person, a cut or the lock.
+  Barred(Refusal),
+  /// The caller said so, or what refused the watching.
+  Done(Result<(), Refusal>),
+  Silent,
+  TimedOut,
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Watched {
+  fn did(&self, id: u64, began: Instant, refusal: Option<Refusal>) {
+    let (code, message) = refusal.map_or((None, None), |refusal| (refusal.code, Some(refusal.message)));
+    let line = PcLine::Did {
+      id,
+      ms: millis(began.elapsed()),
+      code,
+      message,
+    };
+    // The writer outlives every part that tells it something.
+    let _ = self.out.send(Some(line));
+  }
+}
+
+impl<P: Platform> Control<P> {
+  /// Watch the screen for the caller until something ends it, and answer with the screen as it then stands;
+  /// none where the caller left.
+  pub(crate) async fn watch<R, W>(
+    &self,
+    request: &Request,
+    live: Live,
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+  ) -> Option<Answer>
+  where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+  {
+    let began = Instant::now();
+    let key = request.controller.key.as_str();
+    let (out, mut lines) = mpsc::unbounded_channel::<Option<PcLine>>();
+    let (acts, taken) = mpsc::unbounded_channel();
+    let watched = Watched {
+      out,
+      view: Arc::new(Mutex::new(View {
+        sending: Sending::new(live.width),
+        shown: None,
+      })),
+      down: Mutex::default(),
+      under: Mutex::default(),
+      stops: watch::Sender::default(),
+      started: Notify::new(),
+      news: Notify::new(),
+      noticed: AtomicBool::new(false),
+      frames: AtomicU64::new(0),
+      acted: AtomicU64::new(0),
+    };
+    let listening = self.listen(request, &watched, reader, acts);
+    tokio::pin!(listening);
+    let lane = self.registry.lane(key);
+    let _lane = tokio::select! {
+      biased;
+      _ = &mut listening => return None,
+      refusal = self.barred(key) => return Some(refused(refusal, 0)),
+      held = lane.lock() => held,
+    };
+    let _call = self.registry.enter(key);
+    self.registry.name(key, &request.controller.label);
+
+    let writing = async {
+      while let Some(Some(line)) = lines.recv().await {
+        let Ok(mut bytes) = serde_json::to_vec(&line) else {
+          return false;
+        };
+        bytes.push(b'\n');
+        if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+          return false;
+        }
+      }
+      true
+    };
+    tokio::pin!(writing);
+    let end = {
+      let touched = self.platform.touched();
+      tokio::select! {
+        biased;
+        () = touched => End::Barred(person_active()),
+        refusal = self.barred(key) => End::Barred(refusal),
+        end = &mut listening => end,
+        _ = &mut writing => End::Gone,
+        end = quiet(&watched, live) => end,
+        end = self.session(request, &watched, taken) => end,
+      }
+    };
+
+    // A halt leaves the front as it is, so only the person, a cut, a lock or a caller that left takes one.
+    let lifted = if matches!(end, End::Gone | End::Barred(_)) {
+      self.platform.halt(key).await;
+      Ok(())
+    } else {
+      self.lift(key, &watched).await
+    };
+    if watched.noticed.load(Ordering::Relaxed) {
+      self.platform.returned();
+    }
+    self.registry.give_back(key);
+    if matches!(end, End::Gone) {
+      return None;
+    }
+    let _ = watched.out.send(None);
+    // A caller that takes no more lines would leave the last answer after half of one.
+    if !matches!(timeout(CLOSE_MOST, &mut writing).await, Ok(true)) {
+      return None;
+    }
+
+    let mut answer = Answer {
+      ok: true,
+      ..Answer::default()
+    };
+    let ended = match end {
+      End::Barred(refusal) => Err(refusal),
+      End::Done(done) => done,
+      End::Silent => {
+        let note = "Nothing was heard from the caller, so the watching ended.";
+        answer.notes.push(note.to_owned());
+        Ok(())
+      }
+      End::TimedOut | End::Gone => {
+        answer.notes.push("The watching ran out its seconds.".to_owned());
+        Ok(())
+      }
+    };
+    let mut took = Took {
+      live: Some(Lived {
+        ms: millis(began.elapsed()),
+        frames: watched.frames.load(Ordering::Relaxed),
+        actions: watched.acted.load(Ordering::Relaxed),
+      }),
+      ..Took::default()
+    };
+    let seen = tokio::select! {
+      biased;
+      refusal = self.barred(key) => Err(refusal),
+      seen = self.look(request, Some(Instant::now()), &mut answer, &mut took) => seen,
+    };
+    answer.took = Some(took);
+    if let Err(refusal) = ended.and(lifted).and(seen) {
+      answer.ok = false;
+      answer.code = refusal.code;
+      answer.message = Some(refusal.message);
+    }
+    Some(answer)
+  }
+
+  async fn session(&self, request: &Request, watched: &Watched, acts: mpsc::UnboundedReceiver<Act>) -> End {
+    if let Err(refusal) = self.start(request, watched).await {
+      return End::Done(Err(refusal));
+    }
+    let screen = async {
+      loop {
+        sleep(TICK).await;
+        if let Err(refusal) = self.frame(request, watched).await {
+          return refusal;
+        }
+      }
+    };
+    tokio::select! {
+      refusal = screen => End::Done(Err(refusal)),
+      refusal = self.hands(request, watched, acts) => End::Done(Err(refusal)),
+    }
+  }
+
+  // The turn, the borrowing under its notice, the window in front and the first picture, in that order.
+  async fn start(&self, request: &Request, watched: &Watched) -> Result<(), Refusal> {
+    let controller = &request.controller;
+    let key = controller.key.as_str();
+    let window = self.chosen(key).await?.window;
+    self.take(controller, &window, Duration::from_millis(request.wait_ms)).await?;
+    if !self.registry.borrow(key) {
+      return Err(lent_elsewhere());
+    }
+    if self.platform.still_for() < STILL {
+      return Err(person_active());
+    }
+    watched.noticed.store(true, Ordering::Relaxed);
+    if let Err(refusal) = self.platform.borrowing(controller, true).await {
+      watched.noticed.store(false, Ordering::Relaxed);
+      return Err(refusal);
+    }
+    self.platform.unminimize(&window).await?;
+    self.platform.front(key, &window).await?;
+    self.frame(request, watched).await?;
+    watched.started.notify_one();
+    Ok(())
+  }
+
+  // The window chosen is the one whose monitor is shown where none is in front.
+  async fn monitor(&self, key: &str) -> Result<Monitor, Refusal> {
+    let window = self.registry.remembered(key).map(|opened| opened.window).unwrap_or_default();
+    self.platform.desk(key, &window).await
+  }
+
+  async fn frame(&self, request: &Request, watched: &Watched) -> Result<(), Refusal> {
+    let monitor = self.monitor(&request.controller.key).await?;
+    let view = Arc::clone(&watched.view);
+    let line = tokio::task::spawn_blocking(move || {
+      let mut view = locked(&view);
+      let (width, height) = monitor.picture.dimensions();
+      let same = view
+        .shown
+        .filter(|shown| shown.number == monitor.number && shown.size == [width, height]);
+      if same.is_none() {
+        view.sending.restart();
+      }
+      let Some(shot) = view.sending.next(&monitor.picture)? else {
+        return Ok::<_, Refusal>(None);
+      };
+      let shown = Shown {
+        number: monitor.number,
+        origin: monitor.origin,
+        size: [width, height],
+        sent: shot.size,
+        since: same.map_or(shot.n, |shown| shown.since),
+      };
+      view.shown = Some(shown);
+      let pointer = [0, 1].map(|axis| {
+        let from = i64::from(monitor.pointer[axis] - monitor.origin[axis]);
+        (from * i64::from(shown.sent[axis]) / i64::from(shown.size[axis].max(1))) as i32
+      });
+      Ok(Some(PcLine::Frame {
+        shot,
+        pointer,
+        window: monitor.front,
+      }))
+    })
+    .await
+    .map_err(|error| Refusal::plain(format!("The picture could not be made: {error}.")))??;
+    if let Some(line) = line {
+      watched.frames.fetch_add(1, Ordering::Relaxed);
+      let _ = watched.out.send(Some(line));
+    }
+    Ok(())
+  }
+
+  async fn listen<R: AsyncRead + Unpin>(
+    &self,
+    request: &Request,
+    watched: &Watched,
+    reader: &mut BufReader<R>,
+    acts: mpsc::UnboundedSender<Act>,
+  ) -> End {
+    loop {
+      let mut line = Vec::new();
+      let read = (&mut *reader).take(REQUEST_MOST).read_until(b'\n', &mut line).await;
+      if read.is_err() || !line.ends_with(b"\n") {
+        return End::Gone;
+      }
+      match ToolLine::read(&line) {
+        Err(why) => return End::Done(Err(Refusal::plain(why))),
+        Ok(ToolLine::End) => return End::Done(Ok(())),
+        Ok(ToolLine::Stop) => watched.stops.send_modify(|stops| *stops += 1),
+        Ok(ToolLine::Seen { frame }) => {
+          locked(&watched.view).sending.seen(frame);
+          watched.news.notify_one();
+        }
+        Ok(ToolLine::Act { id, frame, action }) => {
+          watched.news.notify_one();
+          let arrived = Instant::now();
+          let stops = *watched.stops.borrow();
+          match self.placed(&request.controller.key, watched, frame, action).await {
+            // The hands stop taking acts only as the call ends.
+            Ok(action) => drop(acts.send(Act { id, action, stops })),
+            Err(refusal) => watched.did(id, arrived, Some(refusal)),
+          }
+        }
+      }
+    }
+  }
+
+  // The action with its places on the desktop. It is judged as it arrives, before the mouse moves for it: a
+  // button that lights under the pointer would else count as changed.
+  async fn placed(
+    &self,
+    key: &str,
+    watched: &Watched,
+    frame: u64,
+    mut action: Action,
+  ) -> Result<Action, Refusal> {
+    let Action::Input(input) = &mut action else {
+      return Ok(action);
+    };
+    let point = |spot: &Spot| match spot {
+      Spot::Point { x, y } => Some([*x, *y]),
+      Spot::Control(_) | Spot::Named { .. } => None,
+    };
+    let places: Vec<[i32; 2]> = input.spots().into_iter().filter_map(point).collect();
+    if places.is_empty() {
+      return Ok(action);
+    }
+    // A stroke that goes on from a held one presses nothing, and its own ink changes what lies there.
+    let pressed = match input {
+      Input::Click { .. } | Input::Wheel { .. } | Input::Drag { .. } => places.first(),
+      Input::Stroke { .. } if locked(&watched.down).is_none() => places.first(),
+      _ => None,
+    };
+    let stale = || Refusal::coded(Code::Stale, "The screen changed there since that picture.");
+    let shown = locked(&watched.view).shown.filter(|shown| frame >= shown.since).ok_or_else(stale)?;
+    let [width, height] = shown.sent.map(|length| length as i32);
+    within(places.iter().copied(), [width, height])?;
+    if let Some(&at) = pressed {
+      let monitor = self.monitor(key).await?;
+      if monitor.number != shown.number || locked(&watched.view).sending.stale(&monitor.picture, at, frame)
+      {
+        return Err(stale());
+      }
+    }
+    for spot in input.spots_mut() {
+      if let Spot::Point { x, y } = spot {
+        // The middle of the sent pixel, among the monitor's.
+        let desktop = |at: i32, axis: usize| {
+          let (size, sent) = (i64::from(shown.size[axis]), i64::from(shown.sent[axis]));
+          shown.origin[axis] + ((2 * i64::from(at) + 1) * size / (2 * sent)) as i32
+        };
+        (*x, *y) = (desktop(*x, 0), desktop(*y, 1));
+      }
+    }
+    Ok(action)
+  }
+
+  // Carry the acts out one after another; what ends the watching is answered.
+  async fn hands(
+    &self,
+    request: &Request,
+    watched: &Watched,
+    mut acts: mpsc::UnboundedReceiver<Act>,
+  ) -> Refusal {
+    let key = request.controller.key.as_str();
+    let mut stops = watched.stops.subscribe();
+    let mut waiting = VecDeque::new();
+    let mut ahead = None;
+    loop {
+      let act = match waiting.pop_front() {
+        Some(act) => act,
+        None => tokio::select! {
+          biased;
+          // A stop with nothing under way still lifts a held button.
+          Ok(()) = stops.changed() => {
+            if let Err(refusal) = self.lift(key, watched).await {
+              return refusal;
+            }
+            continue;
+          }
+          Some(act) = acts.recv() => act,
+        },
+      };
+      *locked(&watched.under) = Some((act.id, Instant::now()));
+      let came = act.stops;
+      let stopped = async {
+        let _ = stops.wait_for(|stops| *stops > came).await;
+      };
+      let done = tokio::select! {
+        biased;
+        () = stopped => None,
+        done = self.work(request, watched, act, &mut acts, &mut waiting, &mut ahead) => Some(done),
+      };
+      let Some((id, began)) = locked(&watched.under).take() else {
+        continue;
+      };
+      match done {
+        None => {
+          let lifted = self.lift(key, watched).await;
+          watched.did(id, began, Some(Refusal::plain("Stopped before its end.")));
+          if let Err(refusal) = lifted {
+            return refusal;
+          }
+        }
+        Some(Ok(())) => {
+          watched.acted.fetch_add(1, Ordering::Relaxed);
+          watched.did(id, began, None);
+        }
+        Some(Err(refusal)) => {
+          let lifted = self.lift(key, watched).await;
+          watched.did(id, began, Some(refusal.clone()));
+          // A check is the person's to answer, so the watching ends at it.
+          if refusal.code == Some(Code::HumanCheck) {
+            return refusal;
+          }
+          if let Err(refusal) = lifted {
+            return refusal;
+          }
+        }
+      }
+    }
+  }
+
+  async fn work(
+    &self,
+    request: &Request,
+    watched: &Watched,
+    act: Act,
+    acts: &mut mpsc::UnboundedReceiver<Act>,
+    waiting: &mut VecDeque<Act>,
+    ahead: &mut Option<Ahead>,
+  ) -> Result<(), Refusal> {
+    let controller = &request.controller;
+    let key = controller.key.as_str();
+    match act.action {
+      Action::Input(Input::Stroke { .. }) => self.draw(request, watched, act, acts, waiting, ahead).await,
+      Action::Input(Input::Release) => self.lift(key, watched).await,
+      Action::Input(input) => {
+        self.lift(key, watched).await?;
+        self.admit(controller, &input, ahead).await?;
+        self.platform.steer(key, &input).await
+      }
+      Action::Front { id } => {
+        self.lift(key, watched).await?;
+        *ahead = None;
+        let covers = self.open_window(&id).await?;
+        self.hold(controller, &id)?;
+        self.platform.unminimize(&id).await?;
+        self.platform.front(key, &id).await?;
+        self.choose(key, &id, covers);
+        Ok(())
+      }
+      Action::Back { id } => {
+        self.lift(key, watched).await?;
+        *ahead = None;
+        self.open_window(&id).await?;
+        self.hold(controller, &id)?;
+        self.platform.back(key, &id).await
+      }
+      _ => Err(Refusal::plain("A live call acts by an input, front or back.")),
+    }
+  }
+
+  // Segment by segment, so that a newer stroke takes the place of the points left.
+  async fn draw(
+    &self,
+    request: &Request,
+    watched: &Watched,
+    act: Act,
+    acts: &mut mpsc::UnboundedReceiver<Act>,
+    waiting: &mut VecDeque<Act>,
+    ahead: &mut Option<Ahead>,
+  ) -> Result<(), Refusal> {
+    let controller = &request.controller;
+    let key = controller.key.as_str();
+    let came = act.stops;
+    let Action::Input(stroke @ Input::Stroke { .. }) = act.action else {
+      return Ok(());
+    };
+    self.admit(controller, &stroke, ahead).await?;
+    let (mut points, mut hold) = course(stroke);
+    let mut at = *locked(&watched.down);
+    while let Some(next) = points.pop_front() {
+      let from = at.replace(next);
+      // The first point of a stroke that finds the button up is where it is pressed.
+      let Some(from) = from else {
+        continue;
+      };
+      *locked(&watched.down) = Some(next);
+      let segment = Input::Stroke {
+        points: [from, next].map(|[x, y]| Spot::Point { x, y }).to_vec(),
+        hold: true,
+      };
+      self.platform.steer(key, &segment).await?;
+      while let Ok(act) = acts.try_recv() {
+        waiting.push_back(act);
+      }
+      while let Some(Act {
+        action: Action::Input(Input::Stroke { .. }),
+        stops,
+        ..
+      }) = waiting.front()
+        && *stops == came
+      {
+        let Some(Act {
+          id,
+          action: Action::Input(newer),
+          ..
+        }) = waiting.pop_front()
+        else {
+          break;
+        };
+        let began = Instant::now();
+        let admitted = self.admit(controller, &newer, ahead).await;
+        match admitted {
+          Err(refusal) if refusal.code != Some(Code::HumanCheck) => watched.did(id, began, Some(refusal)),
+          admitted => {
+            if let Some((replaced, since)) = locked(&watched.under).replace((id, began)) {
+              watched.acted.fetch_add(1, Ordering::Relaxed);
+              watched.did(replaced, since, Some(Refusal::plain("Another stroke took its place.")));
+            }
+            admitted?;
+            (points, hold) = course(newer);
+          }
+        }
+      }
+    }
+    if !hold {
+      self.lift(key, watched).await?;
+    }
+    Ok(())
+  }
+
+  // Let go of the button a stroke holds.
+  async fn lift(&self, key: &str, watched: &Watched) -> Result<(), Refusal> {
+    if locked(&watched.down).is_none() {
+      return Ok(());
+    }
+    self.platform.steer(key, &Input::Release).await?;
+    *locked(&watched.down) = None;
+    Ok(())
+  }
+
+  // Whether the window, open now, lies over a monitor.
+  async fn open_window(&self, id: &str) -> Result<bool, Refusal> {
+    let open = self.platform.windows().await?;
+    let covers = open.iter().find(|window| window.id == id).map(|window| window.overlay);
+    covers.ok_or_else(|| Refusal::coded(Code::Stale, format!("No window {id} is open now.")))
+  }
+
+  // The window taken beside those held: a turn would let the others go.
+  fn hold(&self, controller: &Controller, window: &str) -> Result<(), Refusal> {
+    self.registry.also(controller, window).map_err(|holder| {
+      let holder = holder.map_or_else(|| "another controller".to_owned(), |holder| holder.label);
+      let message = format!("The window {window} is worked by {holder}. Wait for it, or ask again.");
+      Refusal::coded(Code::WindowBusy, message)
+    })
+  }
+
+  // Whether the input may reach what it would: the windows under its places, or the one in front for keys, are
+  // nobody else's and show no check for a person. A move presses nothing.
+  async fn admit(
+    &self,
+    controller: &Controller,
+    input: &Input,
+    ahead: &mut Option<Ahead>,
+  ) -> Result<(), Refusal> {
+    let key = controller.key.as_str();
+    let mut windows: Vec<String> = Vec::new();
+    match input {
+      Input::Move { .. } | Input::Release => {}
+      Input::Type { .. } | Input::Keys { .. } => {
+        let front = self.monitor(key).await?.front;
+        let front = front.ok_or_else(|| Refusal::plain("No window is in front to type into."))?;
+        windows.push(front.id);
+      }
+      _ => {
+        for spot in input.spots() {
+          if let Spot::Point { x, y } = *spot {
+            let window = self.platform.under([x, y]).await?;
+            if !windows.contains(&window) {
+              windows.push(window);
+            }
+          }
+        }
+      }
+    }
+    for window in windows {
+      self.hold(controller, &window)?;
+      if let Err(refusal) = self.judge(controller, &window, ahead).await {
+        // The last answer tells the check of the chosen window.
+        if refusal.code == Some(Code::HumanCheck) {
+          self.choose(key, &window, false);
+        }
+        return Err(refusal);
+      }
+    }
+    Ok(())
+  }
+}
+
+// The points of a stroke on the desktop, and whether the button stays down after them.
+fn course(stroke: Input) -> (VecDeque<[i32; 2]>, bool) {
+  let Input::Stroke { points, hold } = stroke else {
+    return (VecDeque::new(), false);
+  };
+  let points = points.into_iter().filter_map(|spot| match spot {
+    Spot::Point { x, y } => Some([x, y]),
+    Spot::Control(_) | Spot::Named { .. } => None,
+  });
+  (points.collect(), hold)
+}
+
+// Resolves once the watching has run its time, or the caller has not been heard from: counted from the first
+// picture on.
+async fn quiet(watched: &Watched, live: Live) -> End {
+  watched.started.notified().await;
+  let out = sleep(Duration::from_secs(live.seconds));
+  tokio::pin!(out);
+  let mut most = FIRST_WORD_MOST;
+  loop {
+    tokio::select! {
+      () = &mut out => return End::TimedOut,
+      heard = timeout(most, watched.news.notified()) => match heard {
+        Ok(()) => most = SILENCE_MOST,
+        Err(_) => return End::Silent,
+      },
+    }
+  }
+}

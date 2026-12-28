@@ -27,10 +27,10 @@ use crate::wire::{
 /// The port the app serves through its agent.
 pub const PORT: u16 = 7575;
 
-const REQUEST_MOST: u64 = 1024 * 1024;
+pub(crate) const REQUEST_MOST: u64 = 1024 * 1024;
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// How long the person's mouse and keyboard are still before they are borrowed.
-const STILL: Duration = Duration::from_secs(3);
+pub(crate) const STILL: Duration = Duration::from_secs(3);
 /// How often the panel is brought up to what stands.
 const REFRESH: Duration = Duration::from_millis(300);
 /// How often a check nobody is reading is read again, so one the person answered leaves the panel.
@@ -38,7 +38,7 @@ const RECHECK: Duration = Duration::from_secs(3);
 /// How long a yes given on the panel is held for the person's hand to rest.
 const STILL_MOST: Duration = Duration::from_secs(30);
 /// How long a caller is given to close once its answer is written.
-const CLOSE_MOST: Duration = Duration::from_secs(10);
+pub(crate) const CLOSE_MOST: Duration = Duration::from_secs(10);
 /// How often an engine looks whether it is still.
 const IDLE_POLL: Duration = Duration::from_secs(10);
 
@@ -60,7 +60,7 @@ impl Drop for Busy {
 
 /// What a read window is, as far as an input's effect is judged by it.
 #[derive(Clone, Copy)]
-struct Sees {
+pub(crate) struct Sees {
   bare: bool,
   web: bool,
 }
@@ -133,7 +133,7 @@ const NAMED_POLL: Duration = Duration::from_millis(200);
 
 /// A window that shows no web page, judged for an input, where the next input need not wait for a read of it:
 /// no check for a person can stand there but one a read running beside the inputs will tell of.
-struct Ahead {
+pub(crate) struct Ahead {
   window: String,
   bare: bool,
   read: Option<JoinHandle<Option<Reading>>>,
@@ -152,8 +152,8 @@ impl Ahead {
 
 /// The PC's controls as every caller reaches them.
 pub struct Control<P> {
-  platform: Arc<P>,
-  registry: Registry,
+  pub(crate) platform: Arc<P>,
+  pub(crate) registry: Registry,
   cuts: Cuts,
   checks: Checks,
   locked: watch::Receiver<bool>,
@@ -561,7 +561,7 @@ impl<P: Platform> Control<P> {
   }
 
   async fn answer<S: AsyncRead + AsyncWrite + Send>(self: Arc<Self>, stream: S) {
-    let (reader, writer) = tokio::io::split(stream);
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
     let mut line = Vec::new();
     let mut bounded = (&mut reader).take(REQUEST_MOST);
@@ -573,14 +573,17 @@ impl<P: Platform> Control<P> {
       _ if yields(&line) => Some(self.yield_asked()),
       Ok(request) if self.outdated(request.engine.as_deref()) => Some(refused(outdated(), 0)),
       Ok(request) => {
-        let answer = self.carry_out(&request, gone(&mut reader)).await;
+        let answer = match request.live {
+          Some(live) => self.watch(&request, live, &mut reader, &mut writer).await,
+          None => self.carry_out(&request, gone(&mut reader)).await,
+        };
         self.tidy(&request.controller.key);
         answer
       }
       Err(why) => Some(refused(Refusal::plain(why), 0)),
     };
     if let Some(answer) = answer {
-      send(writer, &answer).await;
+      send(&mut writer, &answer).await;
       // A pipe's write is not flushed: the program must not end before the caller has read it.
       let _ = timeout(CLOSE_MOST, gone(&mut reader)).await;
     }
@@ -634,7 +637,7 @@ impl<P: Platform> Control<P> {
   }
 
   // Resolves once the controller may do nothing on the PC.
-  async fn barred(&self, key: &str) -> Refusal {
+  pub(crate) async fn barred(&self, key: &str) -> Refusal {
     let mut locked = self.locked.clone();
     let lock = async {
       if locked.wait_for(|locked| *locked).await.is_err() {
@@ -647,7 +650,7 @@ impl<P: Platform> Control<P> {
     }
   }
 
-  fn check(&self, key: &str) -> Result<(), Refusal> {
+  pub(crate) fn check(&self, key: &str) -> Result<(), Refusal> {
     if self.cuts.is_cut(key) {
       return Err(cut());
     }
@@ -871,7 +874,7 @@ impl<P: Platform> Control<P> {
   }
 
   // The window chosen again keeps the tab it was left on.
-  fn choose(&self, key: &str, id: &str, covers: bool) {
+  pub(crate) fn choose(&self, key: &str, id: &str, covers: bool) {
     if self.registry.remembered(key).is_none_or(|last| last.window != id) {
       let opened = Opened {
         window: id.to_owned(),
@@ -899,7 +902,7 @@ impl<P: Platform> Control<P> {
     if self.platform.still_for() < STILL {
       return Err(person_active());
     }
-    self.platform.borrowing(controller).await?;
+    self.platform.borrowing(controller, false).await?;
     let brought = async {
       self.platform.unminimize(window).await?;
       self.platform.front(key, window).await
@@ -947,7 +950,7 @@ impl<P: Platform> Control<P> {
   }
 
   // Refuses an input into a window that shows a check; what the window is, none where it does not read.
-  async fn judge(
+  pub(crate) async fn judge(
     &self,
     controller: &Controller,
     window: &str,
@@ -997,7 +1000,7 @@ impl<P: Platform> Control<P> {
   }
 
   // The window the controller works: a covering one that has gone gives way to the one worked before it.
-  async fn chosen(&self, key: &str) -> Result<Opened, Refusal> {
+  pub(crate) async fn chosen(&self, key: &str) -> Result<Opened, Refusal> {
     self.uncovered(key).await?;
     self
       .registry
@@ -1014,7 +1017,12 @@ impl<P: Platform> Control<P> {
     Ok(self.registry.go_back(key, &open))
   }
 
-  async fn take(&self, controller: &Controller, window: &str, wait: Duration) -> Result<(), Refusal> {
+  pub(crate) async fn take(
+    &self,
+    controller: &Controller,
+    window: &str,
+    wait: Duration,
+  ) -> Result<(), Refusal> {
     self.registry.turn(controller, window, wait).await.map_err(|holder| {
       let holder = holder.map_or_else(|| "another controller".to_owned(), |holder| holder.label);
       let message = format!("The window {window} is worked by {holder}. Wait for it, or ask again.");
@@ -1104,7 +1112,7 @@ impl<P: Platform> Control<P> {
     if self.platform.still_for() < STILL {
       return Err(person_active());
     }
-    self.platform.borrowing(controller).await?;
+    self.platform.borrowing(controller, false).await?;
     if let Err(refusal) = self.platform.front(key, window).await {
       self.platform.returned();
       return Err(refusal);
@@ -1132,7 +1140,7 @@ impl<P: Platform> Control<P> {
   }
 
   // The screen as it stands after the actions; `acted` is when the last one that reaches a window ended.
-  async fn look(
+  pub(crate) async fn look(
     &self,
     request: &Request,
     acted: Option<Instant>,
@@ -1216,7 +1224,7 @@ fn numbered(actions: &[usize]) -> String {
   format!("{word} {}", numbers.join(", "))
 }
 
-fn millis(time: Duration) -> u64 {
+pub(crate) fn millis(time: Duration) -> u64 {
   u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -1226,11 +1234,11 @@ async fn timed<T>(segment: impl Future<Output = T>) -> (T, u64) {
   (done, millis(began.elapsed()))
 }
 
-fn person_active() -> Refusal {
+pub(crate) fn person_active() -> Refusal {
   Refusal::coded(Code::PersonActive, "The person is using the mouse or keyboard.")
 }
 
-fn lent_elsewhere() -> Refusal {
+pub(crate) fn lent_elsewhere() -> Refusal {
   Refusal::coded(Code::BorrowBusy, "The real mouse and keyboard are lent to another controller.")
 }
 
@@ -1249,7 +1257,7 @@ fn outdated() -> Refusal {
   )
 }
 
-fn refused(refusal: Refusal, did: usize) -> Answer {
+pub(crate) fn refused(refusal: Refusal, did: usize) -> Answer {
   Answer {
     code: refusal.code,
     message: Some(refusal.message),

@@ -286,6 +286,11 @@ impl Sending {
     self.seen = self.seen.max(frame.min(self.frames));
   }
 
+  /// Send the whole next, as of another monitor than the one seen so far.
+  pub fn restart(&mut self) {
+    self.sent = None;
+  }
+
   /// The next picture to send of the screen as it stands; none where nothing changed, or as many are on their
   /// way as may be.
   pub fn next(&mut self, screen: &RgbImage) -> Result<Option<Shot>, Refusal> {

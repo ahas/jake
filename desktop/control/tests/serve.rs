@@ -6,15 +6,16 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use image::{Rgb, RgbImage};
 use jake_control::Control;
 use jake_control::check::{Found, Kind};
 use jake_control::cuts::Cuts;
 use jake_control::panel::{Order, Standing};
 use jake_control::platform::{
-  Contents, Cursors, Desktop, Effect, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Sent,
-  Unperformed,
+  Contents, Cursors, Desktop, Effect, Hands, Monitor, Opened, Person, Pictures, Reading, Refusal, Screen,
+  Sent, Unperformed,
 };
-use jake_control::wire::{Code, Controller, Element, Input, Target, Window, YIELD};
+use jake_control::wire::{Code, Controller, Element, Input, Spot, Target, Window, YIELD};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, DuplexStream};
 use tokio::sync::{Notify, mpsc, watch};
@@ -44,6 +45,13 @@ struct Pc {
   /// Whether the real mouse and keyboard show nothing either, and whether no window can tell.
   deaf: Arc<AtomicBool>,
   hidden: Arc<AtomicBool>,
+  /// The places of the watched screen painted over.
+  painted: Arc<Mutex<Vec<[u32; 2]>>>,
+  /// Whether the pen is down, and whether each segment of a stroke takes a second.
+  down: Arc<AtomicBool>,
+  paced: Arc<AtomicBool>,
+  /// Whether the borrowing notice cannot be shown.
+  blind: Arc<AtomicBool>,
   /// Whether no window comes to the front.
   stuck: Arc<AtomicBool>,
   /// Whether an input from behind works a control itself.
@@ -199,6 +207,21 @@ impl Screen for Pc {
     Ok(())
   }
 
+  // A monitor 100 pixels in from the desktop's left edge.
+  async fn desk(&self, _: &str, _: &str) -> Result<Monitor, Refusal> {
+    let mut picture = RgbImage::new(640, 480);
+    for &[x, y] in self.painted.lock().unwrap().iter() {
+      picture.put_pixel(x, y, Rgb([255, 0, 0]));
+    }
+    Ok(Monitor {
+      number: 0,
+      picture: Arc::new(picture),
+      origin: [100, 0],
+      pointer: [100, 0],
+      front: self.windows().await?.into_iter().next(),
+    })
+  }
+
   async fn pictures(&self, _: &str, _: &str, whole: bool) -> Result<Pictures, Refusal> {
     Ok(Pictures {
       whole: whole.then(|| "picture".into()),
@@ -275,7 +298,43 @@ impl Hands for Pc {
     Ok(())
   }
 
+  async fn steer(&self, key: &str, input: &Input) -> Result<(), Refusal> {
+    let at = |spot: &Spot| match spot {
+      Spot::Point { x, y } => format!("{x},{y}"),
+      other => format!("{other:?}"),
+    };
+    match input {
+      Input::Stroke { points, hold } => {
+        self.down.store(true, Ordering::Relaxed);
+        let along: Vec<String> = points.iter().map(at).collect();
+        self.note(format!("{key} draws {}", along.join("-")));
+        if self.paced.load(Ordering::Relaxed) {
+          tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        self.down.store(*hold, Ordering::Relaxed);
+      }
+      Input::Release => {
+        self.down.store(false, Ordering::Relaxed);
+        self.note(format!("{key} lifts"));
+      }
+      Input::Click { at: place, .. } => self.note(format!("{key} presses {}", at(place))),
+      other => self.note(format!("{key} steers {other:?}")),
+    }
+    Ok(())
+  }
+
+  // Window `two` lies right of 600 and `game` below 400; `one` is everywhere else.
+  async fn under(&self, [x, y]: [i32; 2]) -> Result<String, Refusal> {
+    let window = match () {
+      () if y >= 400 => "game",
+      () if x >= 600 => "two",
+      () => "one",
+    };
+    Ok(window.into())
+  }
+
   async fn halt(&self, key: &str) {
+    self.down.store(false, Ordering::Relaxed);
     self.note(format!("{key} halted"));
   }
 }
@@ -289,8 +348,11 @@ impl Cursors for Pc {
 
   fn leave(&self, _: &str) {}
 
-  async fn borrowing(&self, _: &Controller) -> Result<(), Refusal> {
-    Ok(())
+  async fn borrowing(&self, _: &Controller, _: bool) -> Result<(), Refusal> {
+    match self.blind.load(Ordering::Relaxed) {
+      true => Err(Refusal::coded(Code::NoticeNotShown, "no notice")),
+      false => Ok(()),
+    }
   }
 
   fn returned(&self) {
@@ -1000,4 +1062,170 @@ async fn an_answer_tells_how_long_each_action_took_and_which_borrowed_the_real_h
     "{done}"
   );
   assert_eq!(done["took"]["controls"], 1000, "{done}");
+}
+
+// A live call of `key` on window `one`, its first picture not read yet.
+async fn watch(app: &App, key: &str) -> BufReader<DuplexStream> {
+  app.ask(key, json!([{ "kind": "window", "id": "one" }])).await;
+  let mut live = request(key, json!([]));
+  live["live"] = json!({ "seconds": 60, "width": 1280 });
+  app.send(live).await
+}
+
+async fn heard(stream: &mut BufReader<DuplexStream>) -> Value {
+  let mut line = String::new();
+  stream.read_line(&mut line).await.unwrap();
+  serde_json::from_str(&line).unwrap()
+}
+
+async fn say(stream: &mut BufReader<DuplexStream>, line: Value) {
+  stream.get_mut().write_all(format!("{line}\n").as_bytes()).await.unwrap();
+}
+
+async fn act(stream: &mut BufReader<DuplexStream>, id: u64, action: Value) {
+  say(stream, json!({ "live": "act", "id": id, "frame": 1, "action": action })).await;
+}
+
+// The next `did`, pictures aside.
+async fn did(stream: &mut BufReader<DuplexStream>) -> Value {
+  loop {
+    let line = heard(stream).await;
+    if line["live"] == "did" {
+      return line;
+    }
+  }
+}
+
+// The answer that ends the call.
+async fn last(stream: &mut BufReader<DuplexStream>) -> Value {
+  loop {
+    let line = heard(stream).await;
+    if line["live"].is_null() {
+      return line;
+    }
+  }
+}
+
+fn stroke(points: &[[i32; 2]], hold: bool) -> Value {
+  let points: Vec<Value> = points.iter().map(|[x, y]| json!({ "x": x, "y": y })).collect();
+  json!({ "kind": "stroke", "points": points, "hold": hold })
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_of_the_screen_is_sent_where_the_notice_cannot_show() {
+  let app = app_on(kept("blind"));
+  app.pc.blind.store(true, Ordering::Relaxed);
+  let mut stream = watch(&app, "a").await;
+  let first = heard(&mut stream).await;
+  assert!(first["live"].is_null(), "{first}");
+  assert_eq!(
+    (&first["code"], &first["took"]["live"]["frames"]),
+    (&json!("notice-not-shown"), &json!(0))
+  );
+  assert!(app.pc.moved_windows.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn however_a_watching_ends_the_button_comes_up_and_the_real_hand_goes_back() {
+  for way in ["touch", "gone", "silence", "end"] {
+    let app = app_on(kept(&format!("live-{way}")));
+    let mut stream = watch(&app, "a").await;
+    let first = heard(&mut stream).await;
+    assert_eq!((&first["live"], &first["n"]), (&json!("frame"), &json!(1)), "{first}");
+    act(&mut stream, 1, stroke(&[[10, 10], [20, 10]], true)).await;
+    assert!(did(&mut stream).await["code"].is_null());
+    assert!(app.pc.down.load(Ordering::Relaxed));
+
+    let began = Instant::now();
+    match way {
+      "touch" => {
+        app.pc.person.notify_waiters();
+        assert_eq!(last(&mut stream).await["code"], "person-active");
+      }
+      "gone" => {
+        drop(stream);
+        app.pc.until("returned").await;
+      }
+      "silence" => {
+        assert_eq!(last(&mut stream).await["ok"], true);
+        assert_eq!(began.elapsed(), Duration::from_secs(10), "{way}");
+      }
+      _ => {
+        say(&mut stream, json!({ "live": "end" })).await;
+        let ended = last(&mut stream).await;
+        assert_eq!((&ended["ok"], &ended["took"]["live"]["actions"]), (&json!(true), &json!(1)), "{ended}");
+      }
+    }
+    assert!(!app.pc.down.load(Ordering::Relaxed), "{way}");
+    assert!(app.pc.did().contains(&"returned".to_owned()), "{way}");
+    app.pc.person.notify_waiters();
+    let other = app.ask("b", typing("game", &["real next"])).await;
+    assert_eq!(other["ok"], true, "{way}: {other}");
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_leaves_the_watching_on_and_a_newer_stroke_takes_the_points_left() {
+  let app = app_on(kept("live-stop"));
+  app.pc.paced.store(true, Ordering::Relaxed);
+  let mut stream = watch(&app, "a").await;
+  heard(&mut stream).await;
+  let long = stroke(&[[10, 10], [20, 10], [30, 10], [40, 10]], false);
+
+  act(&mut stream, 1, long.clone()).await;
+  app.pc.until("a draws 110,10-120,10").await;
+  say(&mut stream, json!({ "live": "stop" })).await;
+  let stopped = did(&mut stream).await;
+  assert_eq!((&stopped["id"], stopped["message"].is_string()), (&json!(1), true), "{stopped}");
+  assert!(!app.pc.down.load(Ordering::Relaxed));
+  act(&mut stream, 2, json!({ "kind": "click", "x": 10, "y": 20 })).await;
+  let clicked = did(&mut stream).await;
+  assert_eq!((&clicked["id"], clicked["message"].is_null()), (&json!(2), true), "{clicked}");
+
+  let before = app.pc.did().len();
+  act(&mut stream, 3, long).await;
+  app.pc.until("a draws 110,10-120,10").await;
+  while app.pc.did().len() == before {
+    tokio::task::yield_now().await;
+  }
+  act(&mut stream, 4, stroke(&[[50, 50], [60, 50]], false)).await;
+  assert_eq!(did(&mut stream).await["id"], 3);
+  let newer = did(&mut stream).await;
+  assert_eq!((&newer["id"], newer["message"].is_null()), (&json!(4), true), "{newer}");
+  assert_eq!(
+    app.pc.did()[before..],
+    ["a draws 110,10-120,10", "a draws 120,10-150,50", "a draws 150,50-160,50", "a lifts",]
+  );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_live_press_reaches_no_window_of_anothers_none_that_changed_and_none_with_a_check() {
+  let app = app_on(kept("live-gates"));
+  assert_eq!(app.ask("b", typing("game", &["theirs"])).await["ok"], true);
+  let mut stream = watch(&app, "a").await;
+  heard(&mut stream).await;
+
+  act(&mut stream, 1, json!({ "kind": "click", "x": 10, "y": 450 })).await;
+  assert_eq!(did(&mut stream).await["code"], "window-busy");
+
+  act(&mut stream, 2, stroke(&[[10, 10], [200, 10]], true)).await;
+  assert!(did(&mut stream).await["code"].is_null());
+  app.pc.painted.lock().unwrap().push([200, 10]);
+  // The stroke that goes on presses nothing, and draws over what changed.
+  act(&mut stream, 3, stroke(&[[200, 10], [220, 10]], false)).await;
+  assert!(did(&mut stream).await["code"].is_null());
+  act(&mut stream, 4, json!({ "kind": "click", "x": 200, "y": 10 })).await;
+  assert_eq!(did(&mut stream).await["code"], "stale");
+
+  *app.pc.check.lock().unwrap() = Some("page".into());
+  act(&mut stream, 5, json!({ "kind": "click", "x": 550, "y": 100 })).await;
+  assert_eq!(did(&mut stream).await["code"], "human-check");
+  let ended = last(&mut stream).await;
+  assert_eq!(
+    (&ended["code"], &ended["window"]["id"]),
+    (&json!("human-check"), &json!("two")),
+    "{ended}"
+  );
+  assert!(ended["check"].is_object(), "{ended}");
+  assert!(!app.pc.did().iter().any(|done| done.contains("presses")), "{:?}", app.pc.did());
 }

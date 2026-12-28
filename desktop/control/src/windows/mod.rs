@@ -43,8 +43,8 @@ use crate::input::{Place, pointer_calls, sent, unperformed, within};
 use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
 use crate::platform::{
-  Contents, Cursors, Desktop, Effect, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Sent,
-  Unperformed,
+  Contents, Cursors, Desktop, Effect, Hands, Monitor, Opened, Person, Pictures, Reading, Refusal, Screen,
+  Sent, Unperformed, unsupported,
 };
 use crate::tabs;
 use crate::wire::{Button, Code, Controller, Element, Input, Rect, Spot, Target, Window};
@@ -734,6 +734,10 @@ impl Screen for Windows {
     self.feed(window, hwnd).await?.still(since).await
   }
 
+  async fn desk(&self, _: &str, _: &str) -> Result<Monitor, Refusal> {
+    Err(unsupported())
+  }
+
   async fn pictures(&self, controller: &str, window: &str, whole: bool) -> Result<Pictures, Refusal> {
     windows::refuse_on_secure_desktop()?;
     let (hwnd, _) = windows::parse(window)?;
@@ -816,6 +820,14 @@ impl Hands for Windows {
     })
   }
 
+  async fn steer(&self, _: &str, _: &Input) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  async fn under(&self, _: [i32; 2]) -> Result<String, Refusal> {
+    Err(unsupported())
+  }
+
   async fn halt(&self, controller: &str) {
     self.fronts.forget(controller);
     self.forget(controller);
@@ -863,7 +875,7 @@ impl Cursors for Windows {
   }
 
   // Nothing is borrowed before the person can see that it is.
-  async fn borrowing(&self, controller: &Controller) -> Result<(), Refusal> {
+  async fn borrowing(&self, controller: &Controller, _: bool) -> Result<(), Refusal> {
     borrow::refuse_on_full_screen()?;
     let (shown, on_screen) = oneshot::channel();
     let label = controller.label.clone();

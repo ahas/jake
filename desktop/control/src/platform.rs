@@ -2,7 +2,10 @@
 // person's own input. Everything only one system has stands behind these.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
+
+use image::RgbImage;
 
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -94,6 +97,20 @@ pub struct Contents {
   pub reading: Option<Reading>,
 }
 
+/// The monitor a watched screen shows, as it stands.
+#[derive(Clone, Debug)]
+pub struct Monitor {
+  pub number: u32,
+  /// The monitor's every pixel.
+  pub picture: Arc<RgbImage>,
+  /// Where its top left corner lies on the desktop.
+  pub origin: [i32; 2],
+  /// The mouse, on the desktop.
+  pub pointer: [i32; 2],
+  /// The window in front.
+  pub front: Option<Window>,
+}
+
 pub trait Desktop {
   /// The window read anew, leaving what controllers were answered as it was; none where it does not read, and
   /// then nothing is concluded about it.
@@ -163,6 +180,10 @@ pub trait Screen {
   fn still(&self, window: &str, since: Option<Instant>)
   -> impl Future<Output = Result<(), Refusal>> + Send;
 
+  /// The monitor the window in front is on, or `window`'s where none is in front. It is captured from the first
+  /// call until the controller leaves.
+  fn desk(&self, controller: &str, window: &str) -> impl Future<Output = Result<Monitor, Refusal>> + Send;
+
   /// What `controller` has not seen of the window as it stands, the whole of it too where `whole` asks.
   fn pictures(
     &self,
@@ -199,6 +220,14 @@ pub trait Hands {
     input: &Input,
   ) -> impl Future<Output = Result<(), Refusal>> + Send;
 
+  /// Carry `input` out with the real mouse and keyboard at its points of the desktop, whatever window is there,
+  /// leaving the mouse where it ends. A held stroke leaves the button down for the next one to go on from, and
+  /// `release` with nothing held does nothing. Dropped part way, it moves and types no further and holds no key.
+  fn steer(&self, controller: &str, input: &Input) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// The window a press at this point of the desktop reaches; refused where nobody may press there.
+  fn under(&self, at: [i32; 2]) -> impl Future<Output = Result<String, Refusal>> + Send;
+
   /// Stop whatever is under way for the controller and let go of every button and key it holds down.
   fn halt(&self, controller: &str) -> impl Future<Output = ()> + Send;
 }
@@ -215,8 +244,13 @@ pub trait Cursors {
   /// The controller detached: its cursor goes, and whatever the platform keeps for it.
   fn leave(&self, controller: &str);
 
-  /// Show that the real mouse and keyboard are borrowed; answers once the notice is on the screen.
-  fn borrowing(&self, controller: &Controller) -> impl Future<Output = Result<(), Refusal>> + Send;
+  /// Show that the real mouse and keyboard are borrowed, and where `watching` that the screen is seen too;
+  /// answers once the notice is on the screen.
+  fn borrowing(
+    &self,
+    controller: &Controller,
+    watching: bool,
+  ) -> impl Future<Output = Result<(), Refusal>> + Send;
 
   /// Take the borrowing notice down.
   fn returned(&self);
@@ -275,7 +309,7 @@ pub fn native() -> Native {
 /// A system nothing of the PC can be seen or worked on.
 pub struct Unsupported;
 
-fn unsupported() -> Refusal {
+pub(crate) fn unsupported() -> Refusal {
   Refusal::coded(Code::UnsupportedPlatform, "This app cannot see or work the PC on this system.")
 }
 
@@ -328,6 +362,10 @@ impl Screen for Unsupported {
     Err(unsupported())
   }
 
+  async fn desk(&self, _: &str, _: &str) -> Result<Monitor, Refusal> {
+    Err(unsupported())
+  }
+
   async fn pictures(&self, _: &str, _: &str, _: bool) -> Result<Pictures, Refusal> {
     Err(unsupported())
   }
@@ -354,6 +392,14 @@ impl Hands for Unsupported {
     Err(unsupported())
   }
 
+  async fn steer(&self, _: &str, _: &Input) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  async fn under(&self, _: [i32; 2]) -> Result<String, Refusal> {
+    Err(unsupported())
+  }
+
   async fn halt(&self, _: &str) {}
 }
 
@@ -364,7 +410,7 @@ impl Cursors for Unsupported {
 
   fn leave(&self, _: &str) {}
 
-  async fn borrowing(&self, _: &Controller) -> Result<(), Refusal> {
+  async fn borrowing(&self, _: &Controller, _: bool) -> Result<(), Refusal> {
     Err(unsupported())
   }
 

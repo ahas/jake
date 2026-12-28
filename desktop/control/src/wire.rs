@@ -93,7 +93,8 @@ pub enum ToolLine {
     frame: u64,
     action: Action,
   },
-  /// The last picture that arrived.
+  /// The last picture that arrived. Said again it shows the tool still watches, which a still screen leaves it
+  /// no other way to show.
   Seen {
     frame: u64,
   },
