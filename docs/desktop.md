@@ -507,7 +507,7 @@ implements and the rules every system shares; Windows is the one implemented, an
   input that showed nothing is safe to send twice: a click, drag or wheel in a window that reads and shows no web
   page, unless it named a control the engine worked itself, and text or a shortcut in a window that reports no
   controls, as a game's does. A click or drag at a point of a window that covers a monitor goes to the real mouse
-  from the first. No caller asks for borrowing. It is one controller's at a time,
+  from the first, as every `stroke` does. It is one controller's at a time,
   after three still seconds, with the notice on screen, stopping at the person's first own input. Nothing is
   borrowed where the notice cannot be shown, a full-screen program among the reasons.
   The window is brought to the front first and stays there until the controller leaves, when the window the
@@ -517,6 +517,12 @@ implements and the rules every system shares; Windows is the one implemented, an
   window closes.
   The real pointer travels to the place along a visible path and back the same way; a person who takes it
   keeps it where they put it.
+- **A stroke** holds the main button along 2 to 200 places, `{"kind": "stroke", "points": [{"x", "y"}, …]}`, none
+  outside the window. The button comes up however the stroke ends.
+- **`front` and `back`** take a window's id and its turn. `front` restores a minimized window, brings it to the
+  front under the same terms as a borrowing and leaves it chosen; the person's window comes back as after any
+  borrowing. `back` sends a window behind the others without taking the keyboard, and is refused `person-active`
+  for the window in front while the person's hand moved within three seconds.
 - **What the window cannot tell:** an input that was taken without showing anything within the second is sent a
   second time where it is borrowed for, and is answered `no-effect` where it is not, a copy to the clipboard
   among those.

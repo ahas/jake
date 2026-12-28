@@ -519,6 +519,8 @@ mod tests {
       json!({ "kind": "click", "name": "" }),
       json!({ "kind": "drag", "from": { "control": "c" }, "to": { "name": "OK" } }),
       json!({ "kind": "keys", "keys": [] }),
+      json!({ "kind": "stroke", "points": [{ "x": 1, "y": 2 }] }),
+      json!({ "kind": "stroke", "points": vec![json!({ "x": 1, "y": 2 }); 201] }),
       json!({ "kind": "open" }),
     ] {
       assert!(read(action.clone(), 0).is_err(), "{action}");
