@@ -64,6 +64,17 @@ impl State {
     self.turns.retain(|_, turn| turn.until.is_none_or(|until| until > now));
   }
 
+  fn take(&mut self, controller: &Controller, window: &str) {
+    let turn = Turn {
+      controller: controller.clone(),
+      until: None,
+    };
+    self.turns.insert(window.to_owned(), turn);
+    if let Some(present) = self.present.get_mut(&controller.key) {
+      present.done = false;
+    }
+  }
+
   fn release(&mut self, key: &str) {
     self.turns.retain(|_, turn| turn.controller.key != key);
   }
@@ -102,7 +113,7 @@ impl Registry {
   }
 
   /// Take the window for the controller, waiting in the order of asking for up to `wait`; the holder where it
-  /// stayed held. A controller holds one window, so the one it held before is let go first.
+  /// stayed held. Every other window the controller holds, one taken by `also` too, is let go first.
   pub async fn turn(
     &self,
     controller: &Controller,
@@ -125,14 +136,7 @@ impl Registry {
             return Ok(());
           }
           None if first => {
-            let turn = Turn {
-              controller: controller.clone(),
-              until: None,
-            };
-            state.turns.insert(window.to_owned(), turn);
-            if let Some(present) = state.present.get_mut(&controller.key) {
-              present.done = false;
-            }
+            state.take(controller, window);
             return Ok(());
           }
           held => {
@@ -148,6 +152,24 @@ impl Registry {
         () = sleep_until(again) => {}
       }
     }
+  }
+
+  /// Take the window beside those the controller holds, never waiting: the holder where another has it, and
+  /// none where others wait for it.
+  pub fn also(&self, controller: &Controller, window: &str) -> Result<(), Option<Controller>> {
+    let mut state = self.state();
+    state.expire_turns(Instant::now());
+    match state.turns.get_mut(window) {
+      Some(turn) if turn.controller.key == controller.key => turn.until = None,
+      Some(turn) => return Err(Some(turn.controller.clone())),
+      None => {
+        if state.queues.contains_key(window) {
+          return Err(None);
+        }
+        state.take(controller, window);
+      }
+    }
+    Ok(())
   }
 
   fn queue<'a>(&'a self, controller: &Controller, window: &'a str) -> Ticket<'a> {
@@ -461,6 +483,28 @@ mod tests {
     tokio::time::sleep(TURN * 2).await;
     let _other = registry.enter("b");
     assert_eq!(registry.turn(&controller("b"), "w", Duration::ZERO).await, Err(Some(controller("a"))));
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_window_taken_beside_the_first_keeps_both_from_others_and_passes_no_waiter() {
+    let registry = Registry::default();
+    let _call = registry.enter("a");
+    registry.turn(&controller("a"), "one", Duration::ZERO).await.unwrap();
+    registry.also(&controller("a"), "two").unwrap();
+    for window in ["one", "two"] {
+      assert_eq!(registry.also(&controller("b"), window), Err(Some(controller("a"))));
+      assert_eq!(
+        registry.turn(&controller("b"), window, Duration::ZERO).await,
+        Err(Some(controller("a")))
+      );
+    }
+
+    // One who queued for a window that has just come free is ahead.
+    let ticket = registry.queue(&controller("b"), "three");
+    assert_eq!(registry.also(&controller("a"), "three"), Err(None));
+    drop(ticket);
+    assert_eq!(registry.also(&controller("a"), "three"), Ok(()));
+    assert_eq!(registry.holders().len(), 3);
   }
 
   #[test]
