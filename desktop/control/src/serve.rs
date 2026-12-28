@@ -17,7 +17,7 @@ use crate::check::{Checks, Shown, Stage, refusal};
 use crate::cuts::Cuts;
 use crate::input;
 use crate::panel::{Order, Standing};
-use crate::platform::{Opened, Platform, Reading, Refusal, Unperformed};
+use crate::platform::{Effect, Opened, Platform, Reading, Refusal, Sent, Unperformed};
 use crate::registry::{PRESENCE, Registry};
 use crate::wire::{
   Acted, Action, Answer, Button, Code, Controller, Input, Opening, Rect, Request, Road, Role, Spot, Took,
@@ -58,14 +58,63 @@ impl Drop for Busy {
   }
 }
 
-/// How an input the engine reports as sent is checked against the picture.
+/// What a read window is, as far as an input's effect is judged by it.
+#[derive(Clone, Copy)]
+struct Sees {
+  bare: bool,
+  web: bool,
+}
+
+impl From<&Reading> for Sees {
+  fn from(reading: &Reading) -> Self {
+    Self {
+      bare: reading.bare,
+      web: reading.web,
+    }
+  }
+}
+
+/// How an input the engine reports as sent is judged.
 #[derive(Clone, Copy)]
 enum Judged {
-  No,
-  /// By the whole window, as one that reports no controls is.
-  Whole,
+  /// By the whole window; none where it does not read.
+  Whole(Option<Sees>),
   /// By one place of it, whatever else moves.
   At(Rect),
+}
+
+impl Judged {
+  /// Whether an input that went as `by` and showed `effect` is sent again with the real mouse and keyboard. What
+  /// may have been taken unseen is not, since a payment or a message would go twice.
+  fn again(self, input: &Input, by: Sent, effect: Effect) -> bool {
+    let sees = match self {
+      // A browser may drop a click from behind, behind other windows too.
+      Self::At(_) => return effect != Effect::Shown,
+      Self::Whole(sees) => sees,
+    };
+    let Some(sees) = sees.filter(|_| effect == Effect::Nothing) else {
+      return false;
+    };
+    match input {
+      Input::Type { .. } | Input::Keys { .. } => sees.bare,
+      Input::Move { .. } => false,
+      _ => {
+        let worked = by == Sent::Acted && !at_a_point(input);
+        !sees.web && !worked
+      }
+    }
+  }
+}
+
+fn at_a_point(input: &Input) -> bool {
+  input.spots().iter().any(|spot| matches!(spot, Spot::Point { .. }))
+}
+
+/// What one action's input came to.
+#[derive(Default)]
+struct Told {
+  road: Option<Road>,
+  effect: Option<Effect>,
 }
 
 /// The longest an input waits for a control it names to appear.
@@ -348,7 +397,7 @@ impl<P: Platform> Control<P> {
       while self.platform.still_for() < STILL && Instant::now() < until {
         sleep(REFRESH).await;
       }
-      self.press_check(&held.finder, &held.window, id, &mut None).await
+      self.press_check(&held.finder, &held.window, id, &mut Told::default()).await
     };
     let stopped = tokio::select! {
       biased;
@@ -389,7 +438,7 @@ impl<P: Platform> Control<P> {
     controller: &Controller,
     window: &str,
     id: &str,
-    road: &mut Option<Road>,
+    told: &mut Told,
   ) -> Result<(), Refusal> {
     let reading = self.platform.reading(window).await;
     let Some(reading) = reading else {
@@ -414,7 +463,7 @@ impl<P: Platform> Control<P> {
     // A browser may drop a click from behind and say it was sent, which only the picture tells.
     let sent = AtomicBool::new(false);
     let judged = Judged::At([x, y, width, height]);
-    let pressed = self.input(controller, window, &click, judged, &sent, road).await;
+    let pressed = self.input(controller, window, &click, judged, &sent, told).await;
     // A click that may have reached the box spends the yes, whatever failed after it.
     if pressed.is_err() && !sent.load(Ordering::Relaxed) {
       pressing.refused();
@@ -603,13 +652,27 @@ impl<P: Platform> Control<P> {
     let mut opened = None;
     let mut acted = None;
     let mut took = Took::default();
-    let done = self.act_all(request, did, &mut opened, &mut acted, &mut took.actions).await;
+    let mut unclear = Vec::new();
+    let done = self
+      .act_all(request, did, &mut opened, &mut acted, &mut took.actions, &mut unclear)
+      .await;
     let mut answer = Answer {
       ok: true,
       did: did.load(Ordering::Relaxed),
       opened,
       ..Answer::default()
     };
+    if !unclear.is_empty() {
+      let note = format!(
+        "Whether the window took {} cannot be told from what it shows: look before going on.",
+        numbered(&unclear)
+      );
+      answer.notes.push(note);
+    }
+    let missed: Vec<usize> = (1..)
+      .zip(&took.actions)
+      .filter_map(|(number, action)| (action.effect == Some(false)).then_some(number))
+      .collect();
     // What refused an action is told before what refused the look after it.
     let seen = self.look(request, acted, &mut answer, &mut took).await;
     answer.took = Some(took);
@@ -617,6 +680,13 @@ impl<P: Platform> Control<P> {
       answer.ok = false;
       answer.code = refusal.code;
       answer.message = Some(refusal.message);
+    } else if !missed.is_empty() {
+      answer.ok = false;
+      answer.code = Some(Code::NoEffect);
+      answer.message = Some(format!(
+        "The window showed nothing of {}, which was sent: look before sending it again.",
+        numbered(&missed)
+      ));
     }
     answer
   }
@@ -628,16 +698,25 @@ impl<P: Platform> Control<P> {
     opened: &mut Option<Opening>,
     acted: &mut Option<Instant>,
     took: &mut Vec<Acted>,
+    unclear: &mut Vec<usize>,
   ) -> Result<(), Refusal> {
     let mut ahead = None;
-    for action in &request.actions {
+    for (number, action) in (1..).zip(&request.actions) {
       self.check(&request.controller.key)?;
-      let mut road = None;
+      let mut told = Told::default();
       let began = Instant::now();
-      let done = self.act(request, action, &mut ahead, &mut road).await;
+      let done = self.act(request, action, *acted, &mut ahead, &mut told).await;
+      if told.effect == Some(Effect::Unknown) {
+        unclear.push(number);
+      }
       took.push(Acted {
         ms: millis(began.elapsed()),
-        input: road,
+        input: told.road,
+        effect: match told.effect {
+          Some(Effect::Shown) => Some(true),
+          Some(Effect::Nothing) => Some(false),
+          Some(Effect::Unknown) | None => None,
+        },
       });
       // Timed as it ends, so nothing that moved while it was readied counts as its effect.
       if matches!(action, Action::Input(_) | Action::Open(_) | Action::Approve { .. }) {
@@ -653,8 +732,9 @@ impl<P: Platform> Control<P> {
     &self,
     request: &Request,
     action: &Action,
+    acted: Option<Instant>,
     ahead: &mut Option<Ahead>,
-    road: &mut Option<Road>,
+    told: &mut Told,
   ) -> Result<Option<Opening>, Refusal> {
     let controller = &request.controller;
     let key = controller.key.as_str();
@@ -688,7 +768,7 @@ impl<P: Platform> Control<P> {
             };
             self.registry.remember(key, opened, false);
           }
-          self.press_check(controller, &window, check, road).await
+          self.press_check(controller, &window, check, told).await
         }
         .await;
         // Where nothing was pressed, the yes still stands.
@@ -701,7 +781,7 @@ impl<P: Platform> Control<P> {
         let window = self.chosen(key).await?.window;
         // A screen that stays as it was is waited for no longer than asked, and is no failure. Nor is a covering
         // window that goes while it is waited on.
-        if let Ok(Err(refusal)) = timeout(wait, self.platform.settled(key, &window)).await
+        if let Ok(Err(refusal)) = timeout(wait, self.platform.settled(key, &window, acted)).await
           && !self.uncovered(key).await?
         {
           return Err(refusal);
@@ -748,25 +828,22 @@ impl<P: Platform> Control<P> {
         let window = self.chosen(key).await?.window;
         self.take(controller, &window, wait).await?;
         let named = input.spots().iter().any(|spot| matches!(spot, Spot::Named { .. }));
-        let (input, bare) = match named {
+        let (input, sees) = match named {
           true => {
-            let (found, bare) = self.locate(controller, &window, input, wait, ahead).await?;
-            (Cow::Owned(found), bare)
+            let (found, sees) = self.locate(controller, &window, input, wait, ahead).await?;
+            (Cow::Owned(found), sees)
           }
           false => (Cow::Borrowed(input), self.judge(controller, &window, ahead).await?),
         };
-        let judged = match bare {
-          true => Judged::Whole,
-          false => Judged::No,
-        };
-        self.input(controller, &window, &input, judged, &AtomicBool::new(false), road).await?;
+        let judged = Judged::Whole(sees);
+        self.input(controller, &window, &input, judged, &AtomicBool::new(false), told).await?;
       }
     }
     Ok(None)
   }
 
   // A name is looked for in a read of the controller's own, which is the check for a person too: the input with
-  // the controls it names, and whether the window reports none of its own.
+  // the controls it names, and what the window is.
   async fn locate(
     &self,
     controller: &Controller,
@@ -774,7 +851,7 @@ impl<P: Platform> Control<P> {
     input: &Input,
     wait: Duration,
     ahead: &mut Option<Ahead>,
-  ) -> Result<(Input, bool), Refusal> {
+  ) -> Result<(Input, Option<Sees>), Refusal> {
     let deadline = Instant::now() + wait.min(NAMED_MOST);
     // A read kept of a picture that stands still would miss a control the window reports only later.
     let mut fresh = false;
@@ -785,7 +862,7 @@ impl<P: Platform> Control<P> {
       self.unchecked(controller, window, reading).await?;
       if let Some(found) = input::resolved(input, &contents.controls)? {
         *ahead = Ahead::after(window, reading);
-        return Ok((found, reading.is_some_and(|reading| reading.bare)));
+        return Ok((found, reading.map(Sees::from)));
       }
       if Instant::now() >= deadline {
         let message = "No control of that name and role appeared in the window; look at it.";
@@ -795,13 +872,13 @@ impl<P: Platform> Control<P> {
     }
   }
 
-  // Refuses an input into a window that shows a check; whether the window reports no controls.
+  // Refuses an input into a window that shows a check; what the window is, none where it does not read.
   async fn judge(
     &self,
     controller: &Controller,
     window: &str,
     ahead: &mut Option<Ahead>,
-  ) -> Result<bool, Refusal> {
+  ) -> Result<Option<Sees>, Refusal> {
     let mut known = ahead.take().filter(|known| known.window == window);
     if let Some(mut standing) = known.take() {
       known = match standing.read.take() {
@@ -825,12 +902,12 @@ impl<P: Platform> Control<P> {
       });
       let bare = standing.bare;
       *ahead = Some(standing);
-      return Ok(bare);
+      return Ok(Some(Sees { bare, web: false }));
     }
     let reading = self.platform.reading(window).await;
     self.unchecked(controller, window, reading.as_ref()).await?;
     *ahead = Ahead::after(window, reading.as_ref());
-    Ok(reading.is_some_and(|reading| reading.bare))
+    Ok(reading.as_ref().map(Sees::from))
   }
 
   async fn unchecked(
@@ -856,7 +933,7 @@ impl<P: Platform> Control<P> {
 
   // Whether the controller's covering window was found gone just now. The windows are listed only for one.
   async fn uncovered(&self, key: &str) -> Result<bool, Refusal> {
-    if !self.registry.covers(key) {
+    if !self.registry.has_before(key) {
       return Ok(false);
     }
     let open = self.platform.windows().await?;
@@ -881,42 +958,56 @@ impl<P: Platform> Control<P> {
     input: &Input,
     judged: Judged,
     sent: &AtomicBool,
-    road: &mut Option<Road>,
+    told: &mut Told,
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
-    *road = Some(Road::Virtual);
-    // A move is the cursor's own and reaches no window.
-    let over = match judged {
-      Judged::No => None,
-      _ if matches!(input, Input::Move { .. }) => None,
-      Judged::Whole => Some(None),
-      Judged::At(place) => Some(Some(place)),
-    };
-    let watch = match over {
-      Some(over) => self.platform.watch(key, window, over).await,
-      None => None,
-    };
-    match self.platform.perform(key, window, input).await {
-      Ok(()) => {
-        sent.store(true, Ordering::Relaxed);
-        // A game answers a background input as sent and takes nothing of it, which only its picture tells.
-        let Some(watch) = watch else {
-          return Ok(());
-        };
-        if self.platform.answered(watch).await {
-          return Ok(());
+    told.road = Some(Road::Virtual);
+    // A covering window takes a place pressed or dragged to from the real mouse alone.
+    let real = matches!(input, Input::Click { .. } | Input::Drag { .. })
+      && at_a_point(input)
+      && self.registry.lies_over(key, window);
+    if !real {
+      let watch = self.watched(key, window, input, judged).await;
+      match self.platform.perform(key, window, input).await {
+        Ok(by) => {
+          sent.store(true, Ordering::Relaxed);
+          // A move is the cursor's own and reaches no window.
+          if matches!(input, Input::Move { .. }) {
+            return Ok(());
+          }
+          let Some(watch) = watch else {
+            told.effect = Some(Effect::Unknown);
+            return Ok(());
+          };
+          // A window answers a background input as sent and takes nothing of it, which only what it shows tells.
+          let effect = self.platform.answered(watch).await;
+          told.effect = Some(effect);
+          if !judged.again(input, by, effect) {
+            return Ok(());
+          }
         }
+        Err(Unperformed::Refused(refusal)) => return Err(refusal),
+        Err(Unperformed::NeedsRealInput) => {}
       }
-      Err(Unperformed::Refused(refusal)) => return Err(refusal),
-      Err(Unperformed::NeedsRealInput) => {}
     }
+    told.effect = None;
     if !self.registry.borrow(key) {
       let message = "The real mouse and keyboard are lent to another controller.";
       return Err(Refusal::coded(Code::BorrowBusy, message));
     }
-    let done = self.borrowed(controller, window, input, sent, road).await;
+    let done = self.borrowed(controller, window, input, judged, sent, told).await;
     self.registry.give_back(key);
     done
+  }
+
+  // The window watched ahead of an input, where the input reaches it.
+  async fn watched(&self, key: &str, window: &str, input: &Input, judged: Judged) -> Option<P::Watch> {
+    let over = match judged {
+      _ if matches!(input, Input::Move { .. }) => return None,
+      Judged::Whole(_) => None,
+      Judged::At(place) => Some(place),
+    };
+    self.platform.watch(key, window, over).await
   }
 
   async fn borrowed(
@@ -924,8 +1015,9 @@ impl<P: Platform> Control<P> {
     controller: &Controller,
     window: &str,
     input: &Input,
+    judged: Judged,
     sent: &AtomicBool,
-    road: &mut Option<Road>,
+    told: &mut Told,
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     let active = || Refusal::coded(Code::PersonActive, "The person is using the mouse or keyboard.");
@@ -935,8 +1027,9 @@ impl<P: Platform> Control<P> {
       return Err(active());
     }
     self.platform.borrowing(controller).await?;
+    let watch = self.watched(key, window, input, judged).await;
     sent.store(true, Ordering::Relaxed);
-    *road = Some(Road::Real);
+    told.road = Some(Road::Real);
     let done = tokio::select! {
       biased;
       () = &mut touched => {
@@ -946,7 +1039,14 @@ impl<P: Platform> Control<P> {
       done = self.platform.borrow(key, window, input) => done,
     };
     self.platform.returned();
-    done
+    done?;
+    if !matches!(input, Input::Move { .. }) {
+      told.effect = Some(match watch {
+        Some(watch) => self.platform.answered(watch).await,
+        None => Effect::Unknown,
+      });
+    }
+    Ok(())
   }
 
   // The screen as it stands after the actions; `acted` is when the last one that reaches a window ended.
@@ -1024,6 +1124,13 @@ impl<P: Platform> Control<P> {
     answer.changes = pictures.changes;
     Ok(())
   }
+}
+
+// The actions of these numbers, as a message names them.
+fn numbered(actions: &[usize]) -> String {
+  let numbers: Vec<String> = actions.iter().map(ToString::to_string).collect();
+  let word = if numbers.len() == 1 { "action" } else { "actions" };
+  format!("{word} {}", numbers.join(", "))
 }
 
 fn millis(time: Duration) -> u64 {

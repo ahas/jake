@@ -1,6 +1,6 @@
 // The open windows as Win32 reports them, read without asking any program that could hang.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
@@ -43,6 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
+use crate::changes::Desk;
 use crate::level;
 use crate::listed::{Listed, Seen, listed};
 use crate::platform::Refusal;
@@ -409,6 +410,28 @@ fn file_description(path: &str) -> Option<String> {
 
 pub fn overlap(a: [i32; 4], b: [i32; 4]) -> bool {
   a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// What an input into the window may change beside its picture, and whether another window lies over it.
+pub fn desk(hwnd: u64) -> (Desk, bool) {
+  let mut handles: Vec<u64> = Vec::new();
+  unsafe { EnumWindows(Some(collect_window), (&raw mut handles) as LPARAM) };
+  let pid = process_of(hwnd);
+  let own: BTreeSet<(u64, String)> = handles
+    .into_iter()
+    .filter(|&window| process_of(window) == pid && shown(handle(window)))
+    .map(|window| (window, title(handle(window))))
+    .collect();
+  // A list that cannot be read, as under a secure desktop, names nothing.
+  let open = list().unwrap_or_default();
+  let covered = open.iter().any(|one| one.hwnd == hwnd && one.window.covered);
+  let listed = open.into_iter().map(|one| one.window.id).collect();
+  (Desk { own, listed }, covered)
+}
+
+fn shown(window: HWND) -> bool {
+  let visible = unsafe { IsWindowVisible(window) } != 0;
+  visible && !cloaked(window)
 }
 
 /// The person's windows from the front one back. The app's own are left out, so that no controller reaches the

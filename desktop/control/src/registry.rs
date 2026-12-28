@@ -35,6 +35,8 @@ struct State {
 
 struct Remembered {
   opened: Opened,
+  /// Whether the window lies over a monitor.
+  covers: bool,
   /// Where the window covers a monitor, the one worked before it.
   before: Option<Opened>,
   /// Whether that one was gone back to and the controller not yet told.
@@ -254,6 +256,7 @@ impl Registry {
     });
     let remembered = Remembered {
       opened,
+      covers,
       before,
       returned: false,
     };
@@ -264,8 +267,17 @@ impl Registry {
     self.state().remembered.get(key).map(|remembered| remembered.opened.clone())
   }
 
+  /// Whether the controller's window is `window` and lies over a monitor.
+  pub fn lies_over(&self, key: &str, window: &str) -> bool {
+    let state = self.state();
+    state
+      .remembered
+      .get(key)
+      .is_some_and(|remembered| remembered.covers && remembered.opened.window == window)
+  }
+
   /// Whether the controller works a covering window with another to go back to.
-  pub fn covers(&self, key: &str) -> bool {
+  pub fn has_before(&self, key: &str) -> bool {
     self.state().remembered.get(key).is_some_and(|remembered| remembered.before.is_some())
   }
 
@@ -280,6 +292,7 @@ impl Registry {
       return false;
     };
     remembered.opened = before;
+    remembered.covers = false;
     remembered.returned = true;
     true
   }

@@ -11,7 +11,8 @@ use jake_control::check::{Found, Kind};
 use jake_control::cuts::Cuts;
 use jake_control::panel::{Order, Standing};
 use jake_control::platform::{
-  Contents, Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
+  Contents, Cursors, Desktop, Effect, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Sent,
+  Unperformed,
 };
 use jake_control::wire::{Controller, Element, Input, Target, Window, YIELD};
 use serde_json::{Value, json};
@@ -20,7 +21,8 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-/// Window `game` reports no controls and `dead` does not read; no window's picture shows typed `unseen`.
+/// Window `game` reports no controls and `dead` does not read; no window shows typed `unseen` until the real
+/// keyboard types it.
 /// Typed text `hang` never ends, `held` ends once released, `real` asks for the real keyboard and `real-hang` never gives it back.
 #[derive(Clone, Default)]
 struct Pc {
@@ -33,8 +35,13 @@ struct Pc {
   check: Arc<Mutex<Option<String>>>,
   /// Whether a read of a window never ends.
   hung: Arc<AtomicBool>,
-  /// Whether a click shows nothing, as one a browser dropped.
+  /// Whether a click or a drag from behind shows nothing, as one a browser dropped.
   dropped: Arc<AtomicBool>,
+  /// Whether the real mouse and keyboard show nothing either, and whether no window can tell.
+  deaf: Arc<AtomicBool>,
+  hidden: Arc<AtomicBool>,
+  /// Whether an input from behind works a control itself.
+  acts: Arc<AtomicBool>,
   /// Lets typed `held` end.
   release: Arc<Notify>,
   /// When the person's hand last moved; long ago where it never did.
@@ -161,11 +168,15 @@ impl Screen for Pc {
     Some(())
   }
 
-  async fn answered(&self, (): ()) -> bool {
-    !self.unseen.load(Ordering::Relaxed)
+  async fn answered(&self, (): ()) -> Effect {
+    match self.unseen.load(Ordering::Relaxed) {
+      _ if self.hidden.load(Ordering::Relaxed) => Effect::Unknown,
+      true => Effect::Nothing,
+      false => Effect::Shown,
+    }
   }
 
-  async fn settled(&self, _: &str, _: &str) -> Result<(), Refusal> {
+  async fn settled(&self, _: &str, _: &str, _: Option<Instant>) -> Result<(), Refusal> {
     Ok(())
   }
 
@@ -187,7 +198,15 @@ impl Screen for Pc {
 }
 
 impl Hands for Pc {
-  async fn perform(&self, key: &str, _: &str, input: &Input) -> Result<(), Unperformed> {
+  async fn perform(&self, key: &str, _: &str, input: &Input) -> Result<Sent, Unperformed> {
+    let by = match self.acts.load(Ordering::Relaxed) {
+      true => Sent::Acted,
+      false => Sent::Posted,
+    };
+    if let Input::Drag { .. } = input {
+      self.unseen.store(self.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
+      self.note(format!("{key} drags"));
+    }
     if let Input::Click { at, .. } = input {
       self.places.lock().unwrap().push(format!("{at:?}"));
       self.unseen.store(self.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -195,7 +214,7 @@ impl Hands for Pc {
       *self.clicked.lock().unwrap() = Some(Instant::now());
     }
     let Input::Type { text } = input else {
-      return Ok(());
+      return Ok(by);
     };
     if text.starts_with("real") {
       return Err(Unperformed::NeedsRealInput);
@@ -213,7 +232,7 @@ impl Hands for Pc {
     if text == "hang" {
       std::future::pending::<()>().await;
     }
-    Ok(())
+    Ok(by)
   }
 
   async fn borrow(&self, key: &str, _: &str, input: &Input) -> Result<(), Refusal> {
@@ -221,6 +240,7 @@ impl Hands for Pc {
     if matches!(input, Input::Type { text } if text == "real-hang") {
       std::future::pending::<()>().await;
     }
+    self.unseen.store(self.deaf.load(Ordering::Relaxed), Ordering::Relaxed);
     Ok(())
   }
 
@@ -458,17 +478,69 @@ async fn the_real_keyboard_goes_to_one_controller_and_back_at_the_persons_touch(
   assert_eq!(app.ask("b", typing("two", &["real"])).await["ok"], true);
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_window_without_controls_that_shows_nothing_of_an_input_is_borrowed_for() {
-  let app = app_on(kept("unseen"));
-  for window in ["one", "dead"] {
-    assert_eq!(app.ask("a", typing(window, &["unseen"])).await["ok"], true);
-  }
-  assert_eq!(app.ask("a", typing("game", &["seen"])).await["ok"], true);
-  assert_eq!(app.pc.did(), ["a types unseen", "a types unseen", "a types seen"]);
+// What window `window` answers to `action`, and what was done for it.
+async fn tried(app: &App, window: &str, action: Value) -> (Value, Vec<String>) {
+  let before = app.pc.did().len();
+  let answer = app.ask("a", json!([{ "kind": "window", "id": window }, action])).await;
+  (answer, app.pc.did().split_off(before))
+}
 
-  assert_eq!(app.ask("a", typing("game", &["unseen"])).await["ok"], true);
-  assert_eq!(app.pc.did()[3..], ["a types unseen", "a borrows", "returned"]);
+#[tokio::test(start_paused = true)]
+async fn an_input_that_shows_nothing_is_borrowed_for_where_sending_it_twice_does_no_harm() {
+  let app = app_on(kept("unseen"));
+  app.pc.dropped.store(true, Ordering::Relaxed);
+  app.pc.controls.lock().unwrap().push(button("1.ok", "OK"));
+  let drag = json!({ "kind": "drag", "from": { "x": 1, "y": 1 }, "to": { "x": 9, "y": 9 } });
+  let click = json!({ "kind": "click", "x": 1, "y": 1 });
+  let named = json!({ "kind": "click", "name": "OK" });
+  let unseen = json!({ "kind": "type", "text": "unseen" });
+
+  for (window, action, acts) in [("one", &drag, false), ("one", &click, true), ("game", &unseen, false)] {
+    app.pc.acts.store(acts, Ordering::Relaxed);
+    let (answer, did) = tried(&app, window, action.clone()).await;
+    assert_eq!((&answer["ok"], &answer["took"]["actions"][1]["effect"]), (&json!(true), &json!(true)));
+    assert_eq!(did[1..], ["a borrows", "returned"], "{window} {action}");
+  }
+
+  for (window, action, acts) in [
+    ("one", &unseen, false),
+    ("dead", &click, false),
+    ("web", &click, false),
+    ("one", &named, true),
+  ] {
+    app.pc.acts.store(acts, Ordering::Relaxed);
+    let (answer, did) = tried(&app, window, action.clone()).await;
+    assert_eq!(
+      (&answer["ok"], &answer["code"]),
+      (&json!(false), &json!("no-effect")),
+      "{window} {action}"
+    );
+    assert_eq!(did.len(), 1, "{window} {action} {did:?}");
+  }
+
+  // The real mouse may show nothing either, and what follows is still done.
+  app.pc.acts.store(false, Ordering::Relaxed);
+  app.pc.deaf.store(true, Ordering::Relaxed);
+  let both = json!([{ "kind": "window", "id": "one" }, drag, { "kind": "type", "text": "after" }]);
+  let answer = app.ask("a", both).await;
+  assert_eq!((&answer["code"], &answer["did"]), (&json!("no-effect"), &json!(3)), "{answer}");
+  assert_eq!(app.pc.did().last().unwrap(), "a types after");
+
+  // What cannot be told is noted and never sent twice.
+  app.pc.hidden.store(true, Ordering::Relaxed);
+  let (answer, did) = tried(&app, "one", click.clone()).await;
+  assert_eq!(
+    (&answer["ok"], answer["notes"].as_array().map(Vec::len)),
+    (&json!(true), Some(1)),
+    "{answer}"
+  );
+  assert_eq!(did, ["a clicks"]);
+
+  // A place in a covering window is pressed with the real mouse from the first.
+  app.pc.hidden.store(false, Ordering::Relaxed);
+  app.pc.covered.store(true, Ordering::Relaxed);
+  let (_, did) = tried(&app, "cover", click).await;
+  assert_eq!(did, ["a borrows", "returned"]);
 }
 
 fn clicks(app: &App) -> usize {
@@ -820,7 +892,11 @@ async fn an_answer_tells_how_long_each_action_took_and_which_borrowed_the_real_h
   let actions = &done["took"]["actions"];
   assert_eq!(
     *actions,
-    json!([{ "ms": 0 }, { "ms": 1000, "input": "virtual" }, { "ms": 1000, "input": "real" }]),
+    json!([
+      { "ms": 0 },
+      { "ms": 1000, "input": "virtual", "effect": true },
+      { "ms": 1000, "input": "real", "effect": true },
+    ]),
     "{done}"
   );
   assert_eq!(done["took"]["controls"], 1000, "{done}");

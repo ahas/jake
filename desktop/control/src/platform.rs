@@ -42,6 +42,24 @@ pub enum Unperformed {
   NeedsRealInput,
 }
 
+/// How an input sent from behind reached its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+  /// The system's interface for programs worked the control itself.
+  Acted,
+  /// Posted as the window's own input is, which it may drop.
+  Posted,
+}
+
+/// What came of an input, as far as the window shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effect {
+  Shown,
+  Nothing,
+  /// The window cannot tell.
+  Unknown,
+}
+
 /// A window, and the tab in it where it holds tabs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Opened {
@@ -116,8 +134,8 @@ pub trait Screen {
   /// The window's picture watched from before an input.
   type Watch: Send;
 
-  /// Watch the picture ahead of an input, all of it or what lies `over` one place; none where a later change
-  /// could not be laid to the input, which is noted for `controller` where the whole was asked.
+  /// Watch the window ahead of an input, its picture as a whole or what lies `over` one place; none where a later
+  /// change could not be laid to the input.
   fn watch(
     &self,
     controller: &str,
@@ -125,11 +143,17 @@ pub trait Screen {
     over: Option<Rect>,
   ) -> impl Future<Output = Option<Self::Watch>> + Send;
 
-  /// Whether the picture showed anything of the input within a moment.
-  fn answered(&self, watch: Self::Watch) -> impl Future<Output = bool> + Send;
+  /// What the window showed of the input within a moment.
+  fn answered(&self, watch: Self::Watch) -> impl Future<Output = Effect> + Send;
 
-  /// Resolves once the window's picture differs from what `controller` last saw and has settled.
-  fn settled(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+  /// Resolves once the window's picture has settled: one that differs from what `controller` last saw as it
+  /// stands, and one that does not at once, or where something was done at `since` once that had its moment.
+  fn settled(
+    &self,
+    controller: &str,
+    window: &str,
+    since: Option<Instant>,
+  ) -> impl Future<Output = Result<(), Refusal>> + Send;
 
   /// Resolves once the window's picture can be taken: at once where nothing was done, else once what was done
   /// from `since` on has had its moment to show.
@@ -152,7 +176,7 @@ pub trait Hands {
     controller: &str,
     window: &str,
     input: &Input,
-  ) -> impl Future<Output = Result<(), Unperformed>> + Send;
+  ) -> impl Future<Output = Result<Sent, Unperformed>> + Send;
 
   /// Carry `input` out with the real mouse and keyboard.
   fn borrow(
@@ -275,11 +299,11 @@ impl Screen for Unsupported {
     None
   }
 
-  async fn answered(&self, (): ()) -> bool {
-    true
+  async fn answered(&self, (): ()) -> Effect {
+    Effect::Unknown
   }
 
-  async fn settled(&self, _: &str, _: &str) -> Result<(), Refusal> {
+  async fn settled(&self, _: &str, _: &str, _: Option<Instant>) -> Result<(), Refusal> {
     Err(unsupported())
   }
 
@@ -293,7 +317,7 @@ impl Screen for Unsupported {
 }
 
 impl Hands for Unsupported {
-  async fn perform(&self, _: &str, _: &str, _: &Input) -> Result<(), Unperformed> {
+  async fn perform(&self, _: &str, _: &str, _: &Input) -> Result<Sent, Unperformed> {
     Err(Unperformed::Refused(unsupported()))
   }
 

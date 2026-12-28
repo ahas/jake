@@ -36,13 +36,6 @@ impl Windows {
       return Ok(());
     }
     let tab = self.tab(controller, open).await.map_err(Unperformed::Refused)?;
-    // A browser's page reports what it took; a window typed into from behind reports nothing, so its picture is
-    // watched.
-    let watched = match &tab {
-      Some(_) => None,
-      None => self.feed(&open.window.id, open.hwnd).await.ok(),
-    };
-    let before = watched.as_ref().and_then(|feed| feed.current());
     for (at, piece) in pieces(text).into_iter().enumerate() {
       if let Some(tab) = &tab {
         let params = json!({ "text": piece });
@@ -67,14 +60,6 @@ impl Windows {
           other => other,
         });
       }
-    }
-    if let Some(feed) = watched
-      && !feed.moved_from(before.as_ref()).await
-    {
-      self.note(
-        controller,
-        "The text was sent and the window's picture did not change: look before going on.",
-      );
     }
     Ok(())
   }

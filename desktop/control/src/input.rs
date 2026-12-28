@@ -4,7 +4,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::level;
-use crate::platform::{Refusal, Unperformed};
+use crate::platform::{Refusal, Sent, Unperformed};
 use crate::wire::{Button, Code, Element, Input, Spot};
 
 /// Why the engine did not do what it was asked: its structured answer and its words.
@@ -53,6 +53,15 @@ pub fn unperformed(failure: Failure) -> Unperformed {
     Unperformed::NeedsRealInput
   } else {
     Unperformed::Refused(failure.into())
+  }
+}
+
+/// How the engine says an input went: the paths of the system's interfaces for programs work a control, and
+/// every other one, or none named, posts the input to the window.
+pub fn sent(path: Option<&str>) -> Sent {
+  match path {
+    Some("ax" | "uia" | "msaa") => Sent::Acted,
+    _ => Sent::Posted,
   }
 }
 
@@ -228,6 +237,16 @@ mod tests {
     assert_eq!(found("Width: 33"), on("field"));
     assert_eq!(found("Done"), on("note"));
     assert_eq!(found("Height"), None);
+  }
+
+  #[test]
+  fn only_the_interfaces_for_programs_work_a_control_themselves() {
+    for path in ["ax", "uia", "msaa"] {
+      assert_eq!(sent(Some(path)), Sent::Acted, "{path}");
+    }
+    for path in [Some("post_message"), Some("pixel"), None] {
+      assert_eq!(sent(path), Sent::Posted, "{path:?}");
+    }
   }
 
   #[test]

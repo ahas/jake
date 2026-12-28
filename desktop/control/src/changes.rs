@@ -1,7 +1,7 @@
 // One window's picture as its stream delivers it, shared by every controller: what each has not seen of it, and
 // whether a read of the window still holds beside it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -12,7 +12,7 @@ use image::{RgbImage, imageops};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
-use crate::platform::{Pictures, Refusal};
+use crate::platform::{Effect, Pictures, Refusal};
 use crate::wire::{Change, Code, Rect};
 
 /// How long a picture stays the same before a wait for it counts it as settled.
@@ -25,7 +25,7 @@ const ACTED_QUIET: Duration = Duration::from_millis(200);
 const ACTED_MOST: Duration = Duration::from_secs(1);
 /// How long a read of a window with a web document holds, whose picture may stand still behind other windows.
 const WEB_MOST: Duration = Duration::from_secs(5);
-/// How long typed text is given to show.
+/// How long an input is given to show.
 const MOVE_MOST: Duration = Duration::from_secs(1);
 /// How long a picture is watched ahead of an input, to learn what moves in it by itself.
 const AMBIENT: Duration = Duration::from_millis(500);
@@ -124,13 +124,6 @@ impl Feed {
     if self.closed() { Err(gone()) } else { Ok(()) }
   }
 
-  /// Whether the picture stops being `before` within a moment: how typing that reports nothing is checked.
-  pub async fn moved_from(&self, before: Option<&Arc<RgbImage>>) -> bool {
-    let mut latest = self.latest.subscribe();
-    let moved = latest.wait_for(|latest| latest.closed || latest.picture.as_ref() != before);
-    matches!(timeout(MOVE_MOST, moved).await, Ok(Ok(_)))
-  }
-
   /// Whether, within a moment, `rect` shows more change from `before` than a caret's blinking: how a field
   /// set from behind is checked.
   pub async fn filled(&self, before: &RgbImage, rect: Rect) -> bool {
@@ -150,16 +143,32 @@ impl Feed {
   }
 
   /// The picture watched ahead of an input, all of it or what lies `over` one place; none where it has no
-  /// picture, or so much of what is watched moves by itself that no change could be laid to the input.
+  /// picture, or so much of what is watched moves by itself that no change could be laid to the input. A picture
+  /// that stands still, or comes to stand, moves nowhere by itself.
   pub async fn watch(&self, over: Option<Rect>) -> Option<Watch> {
     let first = self.first().await?;
     let mut latest = self.latest.subscribe();
     let mut ambient = HashSet::new();
     let until = Instant::now() + AMBIENT;
     latest.mark_unchanged();
-    while let Ok(Ok(())) = timeout_at(until, latest.changed()).await {
-      let now = latest.borrow_and_update().picture.clone()?;
-      ambient.extend(changed_tiles(&first, &now)?.filter(|&at| lies(at, over)));
+    loop {
+      let changed = latest.borrow().changed?;
+      let still = changed + ACTED_QUIET;
+      if Instant::now() >= still {
+        ambient.clear();
+        break;
+      }
+      if Instant::now() >= until {
+        break;
+      }
+      match timeout_at(still.min(until), latest.changed()).await {
+        Ok(Ok(())) => {
+          let now = latest.borrow_and_update().picture.clone()?;
+          ambient.extend(changed_tiles(&first, &now)?.filter(|&at| lies(at, over)));
+        }
+        Ok(Err(_)) => break,
+        Err(_) => {}
+      }
     }
     let (width, height) = first.dimensions();
     let watched = (0..height.div_ceil(TILE))
@@ -190,17 +199,21 @@ impl Feed {
     matches!(timeout(MOVE_MOST, answered).await, Ok(Ok(_)))
   }
 
-  /// Resolves once the picture differs from what the controller last saw and has settled. A change that came
-  /// before the call counts.
-  pub async fn settled(&self, controller: &str) -> Result<(), Refusal> {
+  /// Resolves once the picture has settled. A picture that differs from what the controller last saw only has to
+  /// stand still; one that does not is taken as it stands, unless something was done at `since`, whose change is
+  /// waited for a moment from then.
+  pub async fn settled(&self, controller: &str, since: Option<Instant>) -> Result<(), Refusal> {
     let seen = self.seen().get(controller).cloned();
     let before = seen.or_else(|| self.latest.borrow().picture.clone());
+    // A new stream's first picture has stood no while yet; a window that delivers none is not waited on for it.
+    self.first().await;
     let mut latest = self.latest.subscribe();
     let differs = |latest: &Latest| latest.closed || latest.picture != before;
-    if latest.wait_for(differs).await.is_err() {
-      return Err(gone());
+    let until = since.map_or_else(Instant::now, |since| since + ACTED_MOST);
+    let came = timeout_at(until, latest.wait_for(differs)).await.is_ok();
+    if came || since.is_none() {
+      self.quiet(QUIET, SETTLE_MOST).await;
     }
-    self.quiet(QUIET, SETTLE_MOST).await;
     if self.closed() { Err(gone()) } else { Ok(()) }
   }
 
@@ -235,6 +248,25 @@ impl Feed {
     tokio::task::spawn_blocking(move || compare(before.as_deref(), &after, whole))
       .await
       .map_err(|error| Refusal::plain(format!("The pictures could not be made: {error}.")))?
+  }
+}
+
+/// What an input may change beside a window's picture.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Desk {
+  /// The visible windows of the window's program, its untitled menus too, each with its title.
+  pub own: BTreeSet<(u64, String)>,
+  /// The ids the list of windows names.
+  pub listed: BTreeSet<String>,
+}
+
+/// What came of an input: `pictured` is whether the picture changed, and `hidden` whether the window is one whose
+/// picture may stand still though the input was taken, as a browser's behind other windows.
+pub fn effect(pictured: bool, before: &Desk, now: &Desk, hidden: bool) -> Effect {
+  match pictured || before != now {
+    true => Effect::Shown,
+    false if hidden => Effect::Unknown,
+    false => Effect::Nothing,
   }
 }
 
@@ -487,8 +519,16 @@ mod tests {
     // A change that came before the wait counts, once the picture has been still.
     let pushed = Instant::now();
     feed.push(painted(0, 0, 10, 10));
-    feed.settled("a").await.unwrap();
+    feed.settled("a", None).await.unwrap();
     assert_eq!(Instant::now() - pushed, QUIET);
+
+    // A picture that stands as it was last seen is waited for no longer, unless something was just done.
+    feed.pictures("a", false).await.unwrap();
+    let asked = Instant::now();
+    feed.settled("a", None).await.unwrap();
+    assert_eq!(Instant::now(), asked);
+    feed.settled("a", Some(asked)).await.unwrap();
+    assert_eq!(Instant::now() - asked, ACTED_MOST);
 
     // A look where nothing was done waits for nothing.
     let asked = Instant::now();
@@ -512,13 +552,6 @@ mod tests {
     feed.still(Some(done)).await.unwrap();
     assert_eq!(Instant::now() - done, GRACE);
 
-    let before = feed.current();
-    let typed = Instant::now();
-    assert!(!feed.moved_from(before.as_ref()).await);
-    assert_eq!(Instant::now() - typed, MOVE_MOST);
-    feed.push(painted(400, 400, 10, 10));
-    assert!(feed.moved_from(before.as_ref()).await);
-
     let video = Arc::clone(&feed);
     let playing = tokio::spawn(async move {
       for frame in (1..600).cycle() {
@@ -534,7 +567,7 @@ mod tests {
     let waited = Instant::now() - asked;
     assert!((ACTED_MOST..=GRACE + ACTED_MOST).contains(&waited), "{waited:?}");
     let asked = Instant::now();
-    feed.settled("a").await.unwrap();
+    feed.settled("a", None).await.unwrap();
     assert_eq!(Instant::now() - asked, SETTLE_MOST);
     playing.abort();
 
@@ -546,6 +579,35 @@ mod tests {
     feed.push(painted(100, 100, 40, 20));
     assert!(feed.filled(&blank(), [90, 90, 100, 40]).await);
     assert!(!feed.filled(&blank(), [300, 300, 100, 40]).await);
+
+    // A new stream's first picture is waited for, and then has to stand.
+    let feed = Arc::new(Feed::default());
+    let late = Arc::clone(&feed);
+    let asked = Instant::now();
+    tokio::spawn(async move {
+      tokio::time::sleep(GRACE).await;
+      late.push(blank());
+    });
+    feed.settled("a", None).await.unwrap();
+    assert_eq!(Instant::now() - asked, GRACE + QUIET);
+
+    // A still picture is watched without a wait, and what an earlier input left moving hides no later effect.
+    let feed = Arc::new(Feed::default());
+    feed.push(blank());
+    tokio::time::sleep(ACTED_QUIET).await;
+    let asked = Instant::now();
+    feed.watch(None).await.unwrap();
+    assert_eq!(Instant::now(), asked);
+    feed.push(painted(0, 0, 10, 10));
+    let trailing = Arc::clone(&feed);
+    tokio::spawn(async move {
+      tokio::time::sleep(ACTED_QUIET / 2).await;
+      trailing.push(painted(2, 2, 10, 10));
+    });
+    let watch = feed.watch(None).await.unwrap();
+    assert_eq!(Instant::now() - asked, ACTED_QUIET / 2 + ACTED_QUIET);
+    feed.push(painted(4, 4, 10, 10));
+    assert!(feed.answered(&watch).await);
 
     // What moves by itself is no answer to an input; a change elsewhere is.
     let feed = Arc::new(Feed::default());
@@ -587,6 +649,19 @@ mod tests {
 
     feed.close();
     assert_eq!(feed.pictures("a", false).await.unwrap_err().code, Some(Code::Stale));
+  }
+
+  #[test]
+  fn a_menu_that_opens_is_an_effect_though_the_picture_stands() {
+    let desk = |own: &[(u64, &str)]| Desk {
+      own: own.iter().map(|&(window, title)| (window, title.to_owned())).collect(),
+      listed: BTreeSet::new(),
+    };
+    let before = desk(&[(1, "Untitled")]);
+    let menu = desk(&[(1, "Untitled"), (2, "")]);
+    assert_eq!(effect(false, &before, &menu, false), Effect::Shown);
+    assert_eq!(effect(false, &before, &before, false), Effect::Nothing);
+    assert_eq!(effect(false, &before, &before, true), Effect::Unknown);
   }
 
   #[tokio::test(start_paused = true)]

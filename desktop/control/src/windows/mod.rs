@@ -35,14 +35,15 @@ pub use folder::shared_folder;
 pub use host::relay_main;
 pub use resident::engine_main;
 
-use crate::changes::{Feed, Kept, Watch};
+use crate::changes::{Desk, Feed, Kept, Watch, effect};
 use crate::check;
 use crate::controls::{address_bar, bare, elements, web_document};
-use crate::input::{Place, pointer_calls, unperformed, within};
+use crate::input::{Place, pointer_calls, sent, unperformed, within};
 use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
 use crate::platform::{
-  Contents, Cursors, Desktop, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Unperformed,
+  Contents, Cursors, Desktop, Effect, Hands, Opened, Person, Pictures, Reading, Refusal, Screen, Sent,
+  Unperformed,
 };
 use crate::tabs;
 use crate::wire::{Button, Code, Controller, Element, Input, Rect, Spot, Target, Window};
@@ -52,6 +53,8 @@ const WINDOW_MOST: Duration = Duration::from_secs(15);
 /// How long a browser handed an address is watched for the window that takes it.
 const TAB_MOST: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(200);
+/// How often the windows are looked at while an input's effect is waited for.
+const DESK_POLL: Duration = Duration::from_millis(100);
 /// How long a minimized window is given to come back.
 const RESTORE_MOST: Duration = Duration::from_secs(2);
 /// How long a cursor's move and the borrowing notice are waited for.
@@ -180,7 +183,7 @@ impl Windows {
     open: &windows::Open,
     input: &Input,
     mode: &str,
-  ) -> Result<(), Unperformed> {
+  ) -> Result<Sent, Unperformed> {
     let (window, read) = locked(&self.read).get(controller).cloned().unwrap_or_default();
     // Without its own window's controls, an input resolves only where it names none.
     if window != open.window.id && input::places(input, &[], false).is_err() {
@@ -243,6 +246,7 @@ impl Windows {
     let mut target = input::named(open);
     target.insert("delivery_mode".to_owned(), json!(mode));
     let mut dragging = matches!(input, Input::Drag { .. }).then(|| input::Dragging::new(open.hwnd));
+    let mut by = Sent::Posted;
     for (at, (tool, args)) in pointer_calls(input, &target, &framed).into_iter().enumerate() {
       let args = Value::Object(args);
       let mut done =
@@ -259,7 +263,10 @@ impl Windows {
         let message = "The window stopped taking the wheel part way through.";
         return Err(Unperformed::Refused(Refusal::plain(message)));
       }
-      done?;
+      // One call that worked a control is enough to keep the input from being sent again.
+      if sent(done?.1["path"].as_str()) == Sent::Acted {
+        by = Sent::Acted;
+      }
     }
     if let Some(dragging) = &mut dragging {
       dragging.done = true;
@@ -279,7 +286,7 @@ impl Windows {
       let focus = (open.window.id.clone(), generation, token);
       locked(&self.focus).insert(controller.to_owned(), focus);
     }
-    Ok(())
+    Ok(by)
   }
 
   // The cursor gets there before anything is done there; a cursor that cannot be drawn holds nothing up.
@@ -614,30 +621,65 @@ impl Desktop for Windows {
   }
 }
 
-impl Screen for Windows {
-  type Watch = (Arc<Feed>, Watch);
+/// A window watched ahead of an input.
+pub struct Watched {
+  hwnd: u64,
+  feed: Arc<Feed>,
+  picture: Watch,
+  /// None where one place of the picture is watched, which alone then answers.
+  desk: Option<Desk>,
+  /// A browser's window behind another, which may stop drawing.
+  hidden: bool,
+}
 
-  async fn watch(&self, controller: &str, window: &str, over: Option<Rect>) -> Option<Self::Watch> {
+impl Screen for Windows {
+  type Watch = Watched;
+
+  async fn watch(&self, _: &str, window: &str, over: Option<Rect>) -> Option<Watched> {
     let (hwnd, _) = windows::parse(window).ok()?;
     let feed = self.feed(window, hwnd).await.ok()?;
-    let watch = feed.watch(over).await;
-    if watch.is_none() && over.is_none() {
-      self.note(
-        controller,
-        "The window reports no controls and its picture cannot show whether an input was taken, so the real \
-         mouse and keyboard were not tried: look before going on.",
-      );
+    let picture = feed.watch(over).await?;
+    let (desk, covered) = windows::desk(hwnd);
+    let desk = over.is_none().then_some(desk);
+    let program = windows::program_path(hwnd);
+    let program = program.rsplit('\\').next().unwrap_or_default();
+    Some(Watched {
+      hwnd,
+      feed,
+      picture,
+      desk,
+      hidden: covered && (open::is_browser(program) || windows::holds_browser(hwnd)),
+    })
+  }
+
+  async fn answered(&self, watched: Watched) -> Effect {
+    let Watched {
+      hwnd,
+      feed,
+      picture,
+      desk,
+      hidden,
+    } = watched;
+    let pictured = feed.answered(&picture);
+    tokio::pin!(pictured);
+    let Some(desk) = desk else {
+      return effect(pictured.await, &Desk::default(), &Desk::default(), hidden);
+    };
+    loop {
+      tokio::select! {
+        pictured = &mut pictured => return effect(pictured, &desk, &windows::desk(hwnd).0, hidden),
+        () = sleep(DESK_POLL) => {
+          if windows::desk(hwnd).0 != desk {
+            return Effect::Shown;
+          }
+        }
+      }
     }
-    Some((feed, watch?))
   }
 
-  async fn answered(&self, (feed, watch): Self::Watch) -> bool {
-    feed.answered(&watch).await
-  }
-
-  async fn settled(&self, controller: &str, window: &str) -> Result<(), Refusal> {
+  async fn settled(&self, controller: &str, window: &str, since: Option<Instant>) -> Result<(), Refusal> {
     let (hwnd, _) = windows::parse(window)?;
-    self.feed(window, hwnd).await?.settled(controller).await
+    self.feed(window, hwnd).await?.settled(controller, since).await
   }
 
   async fn still(&self, window: &str, since: Option<Instant>) -> Result<(), Refusal> {
@@ -661,15 +703,15 @@ impl Screen for Windows {
 }
 
 impl Hands for Windows {
-  async fn perform(&self, controller: &str, window: &str, input: &Input) -> Result<(), Unperformed> {
+  async fn perform(&self, controller: &str, window: &str, input: &Input) -> Result<Sent, Unperformed> {
     let open = input::target(window).map_err(Unperformed::Refused)?;
     self.drop_kept(window);
     let done = match input {
-      Input::Type { text } => self.enter(controller, &open, text).await,
+      Input::Type { text } => self.enter(controller, &open, text).await.map(|()| Sent::Posted),
       Input::Keys { keys } => {
         locked(&self.focus).remove(controller);
         locked(&self.pointed).remove(controller);
-        self.press(controller, &open, keys).await
+        self.press(controller, &open, keys).await.map(|()| Sent::Posted)
       }
       _ => self.point(controller, &open, input, "background").await,
     };
@@ -688,7 +730,7 @@ impl Hands for Windows {
     let done = match input {
       Input::Type { text } => self.type_real(controller, &open, text).await,
       Input::Keys { keys } => self.press_real(controller, &open, keys).await,
-      _ => self.point(controller, &open, input, "foreground").await,
+      _ => self.point(controller, &open, input, "foreground").await.map(drop),
     };
     if done.is_ok() {
       input::taken(open.hwnd).await;

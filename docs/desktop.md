@@ -472,7 +472,9 @@ implements and the rules every system shares; Windows is the one implemented, an
 - **A call is answered with the screen as it stands.** The chosen window is read once, for its controls and for
   what an input is judged by, and a call that only lists the windows reads none. The picture is waited for only
   after something was done, an input, an `open` or an `approve`: a moment for it to show, then until it has stood
-  200 ms, a second at most; the `wait` action waits for a change and longer. A read is reused while its window
+  200 ms, a second at most. The `wait` action lets a picture that differs from the one last answered settle; one
+  that does not has stood 400 ms already or is waited for that long, and after something done in the same request
+  its change is waited for until a second has passed since. A read is reused while its window
   stands where it was and looks as it did, a text caret aside; a web document's only for 5 seconds and uncovered,
   since a browser behind other windows may stop drawing. An input drops what was read of its window.
 - **A place is named by a control's id, its name or a point.** A name, with a role where given, is looked for in
@@ -495,17 +497,24 @@ implements and the rules every system shares; Windows is the one implemented, an
   driver starts programs below that level.
 - **Input goes in from behind.** The engine tries UI Automation, window messages and touch or pen without taking
   the keyboard or the person's cursor, raising a covered window only where one must be seen.
-- **The real mouse and keyboard are borrowed** where the engine answers `background_unavailable`, and where a
-  window that reports no controls, as a game's does, took an input as sent and its picture showed nothing of it.
-  What moves in that picture by itself is told apart by watching it before the input; a window that moves all over
-  cannot be judged, so nothing is borrowed for it and the answer says so. A window with controls, or one that does
-  not read, is never borrowed for by its picture. No caller asks for borrowing. It is one controller's at a time,
+- **Every input but a move is judged by what the window then shows:** within a second its picture changes, or
+  its program's visible windows, menus among them, their titles or the list of windows do. What moves in the
+  picture by itself is told apart by watching it before the input, for half a second at most and not at all where
+  it stands still. An input that showed nothing is answered `no-effect`, naming its place among the actions, and
+  the actions after it are still carried out. Where it cannot be told, as in a picture that moves all over or a
+  browser's behind other windows, the answer notes that.
+- **The real mouse and keyboard are borrowed** where the engine answers `background_unavailable`, and where an
+  input that showed nothing is safe to send twice: a click, drag or wheel in a window that reads and shows no web
+  page, unless it named a control the engine worked itself, and text or a shortcut in a window that reports no
+  controls, as a game's does. A click or drag at a point of a window that covers a monitor goes to the real mouse
+  from the first. No caller asks for borrowing. It is one controller's at a time,
   after three still seconds, with the notice on screen, stopping at the person's first own input. Nothing is
   borrowed where the notice cannot be shown, a full-screen program among the reasons.
   The real pointer travels to the place along a visible path and back the same way; a person who takes it
   keeps it where they put it.
-- **What the picture cannot tell:** an input a bare window took without showing anything is sent a second time
-  with the real mouse and keyboard.
+- **What the window cannot tell:** an input that was taken without showing anything within the second is sent a
+  second time where it is borrowed for, and is answered `no-effect` where it is not, a copy to the clipboard
+  among those.
 - **Text for a browser is first set through UI Automation,** where the controller clicked an empty field that is
   no password's: a browser behind other windows drops typed text and may still take a value set that way. It
   counts only where the field's picture then shows it; else the value is taken out again and the text goes the
@@ -531,7 +540,7 @@ implements and the rules every system shares; Windows is the one implemented, an
   hand has been still, held up to 30 seconds for that) or from the room, as the `approve` action a supervisor sends naming the person's message
   (bmo-node's `docs/tools.md`, 「The PC tool」). A message answers one check, only one shown before it was sent,
   and a changed page voids it. The press is the virtual cursor's; where the engine says it cannot reach the box,
-  or the picture shows nothing of it at the box itself, the real mouse is borrowed as for a window without controls.
+  or the picture shows nothing of it at the box itself, the real mouse is borrowed.
 - **A picture puzzle, and a box that stands again after its press, are handed to the person** as they stand, and
   that page takes no further yes for ten minutes. Nothing solves a puzzle, disguises the input or the browser,
   or retries past a refusal.

@@ -251,6 +251,8 @@ pub enum Code {
   SignedOut,
   OtherPerson,
   EngineNotStarted,
+  /// An input was sent and the window showed nothing of it.
+  NoEffect,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -319,6 +321,9 @@ pub struct Acted {
   pub ms: u64,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub input: Option<Road>,
+  /// Whether the window showed anything of the input; none where it cannot tell, or nothing was judged.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub effect: Option<bool>,
 }
 
 /// The milliseconds each segment of a call took. The controls are read while the screen settles.
