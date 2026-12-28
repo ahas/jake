@@ -162,7 +162,8 @@ fn quoted(words: &str) -> String {
   quoted
 }
 
-// The task runs in the person's own session, unelevated, at the priority of a program they start.
+// The task runs in the person's own session, never at their highest run level, at the priority of a program
+// they start.
 fn register(engine: &Path, user: &str, task: &str) -> String {
   let engine = quoted(&engine.to_string_lossy());
   format!(

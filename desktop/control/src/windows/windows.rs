@@ -10,7 +10,11 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
   ClientToScreen, EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow,
 };
-use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+use windows_sys::Win32::Security::{
+  GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_ELEVATION_TYPE,
+  TOKEN_INFORMATION_CLASS, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenElevationType, TokenElevationTypeFull,
+  TokenIntegrityLevel,
+};
 use windows_sys::Win32::Storage::FileSystem::{
   GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
 };
@@ -18,16 +22,18 @@ use windows_sys::Win32::System::StationsAndDesktops::{
   CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::{
-  OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+  GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+  QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow, GetWindow,
-  GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-  IsIconic, IsWindow, IsWindowVisible, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-  SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WS_EX_TOOLWINDOW,
+  EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetClientRect, GetForegroundWindow,
+  GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+  HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
+  SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WS_EX_TOOLWINDOW,
 };
 use windows_sys::core::BOOL;
 
+use crate::level;
 use crate::platform::Refusal;
 use crate::wire::{Code, Window};
 
@@ -40,6 +46,10 @@ pub struct Open {
   pub path: String,
   /// The program's own description of itself.
   pub description: Option<String>,
+  /// Why only the person works the window, where that is so.
+  pub bar: Option<level::Bar>,
+  /// Whether the desktop shell hands an address to the window's program.
+  pub through_shell: bool,
 }
 
 fn handle(hwnd: u64) -> HWND {
@@ -187,24 +197,44 @@ fn image_path(process: HANDLE) -> String {
   if done == 0 { String::new() } else { text(&path) }
 }
 
-// A process this one may not look into runs with rights it lacks.
-fn elevated(process: HANDLE) -> bool {
+// One fact of a token, read into room aligned as the structures the system writes there ask. The room is the
+// caller's: a fact may point into it.
+fn information(token: HANDLE, class: TOKEN_INFORMATION_CLASS, held: &mut [u64; 16]) -> bool {
+  let size = size_of_val(held) as u32;
+  let mut length = 0;
+  unsafe { GetTokenInformation(token, class, held.as_mut_ptr().cast(), size, &mut length) != 0 }
+}
+
+// None where either fact cannot be read, as of a process with rights this one lacks.
+fn token(process: HANDLE) -> Option<level::Token> {
   let mut token: HANDLE = null_mut();
   if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
-    return true;
+    return None;
   }
-  let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-  let mut length = 0;
-  let size = size_of::<TOKEN_ELEVATION>() as u32;
-  let read =
-    unsafe { GetTokenInformation(token, TokenElevation, (&raw mut elevation).cast(), size, &mut length) };
+  let mut label = [0u64; 16];
+  let mut elevation = [0u64; 16];
+  let read = information(token, TokenIntegrityLevel, &mut label)
+    && information(token, TokenElevationType, &mut elevation);
   unsafe { CloseHandle(token) };
-  read != 0 && elevation.TokenIsElevated != 0
+  if !read {
+    return None;
+  }
+  // SAFETY: the buffers hold what was asked, and stay where they were written while the label's SID, which
+  // points into its own, is read.
+  unsafe {
+    let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+    // An integrity SID's last sub-authority is its level.
+    let last = u32::from(*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+    Some(level::Token {
+      level: *GetSidSubAuthority(sid, last),
+      full: *elevation.as_ptr().cast::<TOKEN_ELEVATION_TYPE>() == TokenElevationTypeFull,
+    })
+  }
 }
 
 struct Process {
   path: String,
-  elevated: bool,
+  token: Option<level::Token>,
 }
 
 fn process(pid: u32) -> Process {
@@ -212,15 +242,28 @@ fn process(pid: u32) -> Process {
   if process.is_null() {
     return Process {
       path: String::new(),
-      elevated: true,
+      token: None,
     };
   }
   let found = Process {
     path: image_path(process),
-    elevated: elevated(process),
+    token: token(process),
   };
   unsafe { CloseHandle(process) };
   found
+}
+
+/// The path of the program a window is of, empty where the system does not tell it.
+pub fn program_path(hwnd: u64) -> String {
+  process(process_of(hwnd)).path
+}
+
+// The level the engine runs at and that of the desktop shell's program.
+fn levels() -> (Option<u32>, Option<u32>) {
+  let own = token(unsafe { GetCurrentProcess() });
+  let shell = unsafe { GetShellWindow() };
+  let shell = (!shell.is_null()).then(|| process(process_of(shell as usize as u64)));
+  (own.map(|own| own.level), shell.and_then(|shell| shell.token).map(|shell| shell.level))
 }
 
 // The `FileDescription` of the executable's version resource, in the first language it carries.
@@ -263,6 +306,7 @@ pub fn list() -> Result<Vec<Open>, Refusal> {
     let into = (&raw mut monitors) as LPARAM;
     EnumDisplayMonitors(null_mut(), null(), Some(collect_monitor), into);
   }
+  let (engine, shell) = levels();
   let mut above: Vec<[i32; 4]> = Vec::new();
   let mut list = Vec::new();
   for hwnd in handles {
@@ -289,10 +333,13 @@ pub fn list() -> Result<Vec<Open>, Refusal> {
     let blocked_by = (!popup.is_null() && popup != window && disabled(window)).then(|| self::title(popup));
     let process = process(pid);
     let program = process.path.rsplit('\\').next().unwrap_or_default().to_owned();
+    let bar = level::bar(process.token, engine, shell);
     list.push(Open {
       hwnd,
       pid,
       description: description(&process.path),
+      bar,
+      through_shell: level::through_shell(bar, process.token),
       window: Window {
         id: id(hwnd, pid),
         program,
@@ -300,7 +347,7 @@ pub fn list() -> Result<Vec<Open>, Refusal> {
         monitor,
         minimized,
         covered,
-        elevated: process.elevated,
+        elevated: bar.is_some(),
         blocked_by,
       },
       path: process.path,

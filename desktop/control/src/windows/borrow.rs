@@ -24,6 +24,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
   WM_RBUTTONUP,
 };
 
+use super::windows;
 use crate::input::persons_own;
 use crate::platform::Refusal;
 use crate::wire::{Button, Code, Input};
@@ -215,6 +216,31 @@ pub async fn travel(to: [i32; 2]) {
     at = [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * step / STEPS);
     unsafe { SetCursorPos(at[0], at[1]) };
     sleep(STEP).await;
+  }
+}
+
+/// The window the person has in front, kept while a program is asked to show something: dropped, it gives the
+/// front back where a window of that program has taken it.
+pub struct Front {
+  person: u64,
+  program: String,
+}
+
+impl Front {
+  pub fn keep(program: &str) -> Self {
+    Self {
+      person: unsafe { GetForegroundWindow() } as usize as u64,
+      program: program.to_owned(),
+    }
+  }
+}
+
+impl Drop for Front {
+  fn drop(&mut self) {
+    let front = unsafe { GetForegroundWindow() } as usize as u64;
+    if front != self.person && self.person != 0 && windows::program_path(front) == self.program {
+      unsafe { SetForegroundWindow(self.person as usize as HWND) };
+    }
   }
 }
 

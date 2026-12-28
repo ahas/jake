@@ -465,6 +465,15 @@ implements and the rules every system shares; Windows is the one implemented, an
   as one child process per controller (the app started with `--control-engine`), so that a cut is the end of a
   process. Each window has one Windows Graphics Capture stream that every controller shares. `open` goes on in an
   open window or browser where one serves the request.
+- **Some windows are the person's alone,** listed as `elevated` and refused every input with the reason:
+  - **One started as administrator:** an elevated program where UAC is on, however high the app or engine runs.
+  - **One above the desktop:** its integrity level is higher than that of the desktop shell or of the engine, as
+    another account's or the system's program is.
+  - **One whose rights cannot be read.** A run-as-administrator program can read this way too.
+
+  With UAC off the person's programs all run high, the desktop shell with them, so their windows are worked. An
+  address for a browser that runs above the ordinary level is handed to it by the desktop shell, since the
+  driver starts programs below that level.
 - **Input goes in from behind.** The engine tries UI Automation, window messages and touch or pen without taking
   the keyboard or the person's cursor, raising a covered window only where one must be seen.
 - **The real mouse and keyboard are borrowed** where the engine answers `background_unavailable`, and where a
@@ -530,7 +539,7 @@ which carries one request to it.
   engine finishes the calls under way and leaves.
 - **The relay starts the engine** where nobody holds the pipe and the relay's own account is at the screen,
   unlocked. A task of the person's that runs once has the desktop shell open it, so that what it opens runs as
-  what the person opens does.
+  what the person opens does, and it runs at the level of their desktop shell.
 - **The reasons it does not** are answered: `signed-out` where nobody is signed in, `other-person` where
   somebody else is at the screen, `locked`, and `engine-not-started` with why. `engine-absent` and
   `engine-outdated` mean nothing was done and the tool lays its version before asking again.

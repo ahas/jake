@@ -403,8 +403,17 @@ impl Launch for Launcher<'_> {
     let before = self.platform.own_shown(self.controller, window).await;
     let titles: HashMap<&str, &str> =
       open.iter().map(|one| (one.window.id.as_str(), one.window.title.as_str())).collect();
-    let args = json!({ "path": browser.path, "additional_arguments": [address.as_str()] });
-    self.launch(args).await?;
+    // Held to the end: the browser comes forward some time after it is asked.
+    let _front = browser.through_shell.then(|| borrow::Front::keep(&browser.path));
+    if browser.through_shell {
+      let handed = shell::hand(browser.path.clone(), open::argument(address)).await;
+      handed.map_err(|why| {
+        Refusal::plain(format!("The desktop shell (Explorer) did not hand the address over: {why}."))
+      })?;
+    } else {
+      let args = json!({ "path": browser.path, "additional_arguments": [address.as_str()] });
+      self.launch(args).await?;
+    }
     // The browser chooses which of its windows takes the address: one that is new or whose title changes, and
     // whose address bar then reads the site.
     let deadline = Instant::now() + TAB_MOST;

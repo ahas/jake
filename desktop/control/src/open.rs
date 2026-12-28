@@ -45,6 +45,14 @@ pub fn web_address(text: &str) -> Result<Url, Refusal> {
     .ok_or_else(|| Refusal::plain(format!("{text} is not a web address this PC opens.")))
 }
 
+/// The address as one argument of a command line.
+pub fn argument(url: &Url) -> String {
+  // A host may hold a quote, and a backslash before the closing quote would take it for a letter.
+  let url = url.as_str().replace('"', "%22");
+  let trailing = url.len() - url.trim_end_matches('\\').len();
+  format!("\"{url}{}\"", "\\".repeat(trailing))
+}
+
 // A program as it is named to be found: no folder, no `.exe`, one case.
 fn stem(program: &str) -> String {
   let name = program.rsplit(['/', '\\']).next().unwrap_or(program).to_lowercase();
@@ -225,6 +233,16 @@ mod tests {
     assert_eq!(opened(address("docs.example/a#part"), None).await, ("3".to_owned(), vec![shown]));
     let shown = "show https://other.example/ in 3".to_owned();
     assert_eq!(opened(address("other.example"), Some("3")).await, ("3".to_owned(), vec![shown]));
+  }
+
+  #[test]
+  fn an_address_stays_one_argument_whatever_it_holds() {
+    for (address, argument) in [
+      ("https://a.example/b c?q=\" --x", r#""https://a.example/b%20c?q=%22%20--x""#),
+      ("https://a.example/#end\\", r#""https://a.example/#end\\""#),
+    ] {
+      assert_eq!(super::argument(&web_address(address).unwrap()), argument);
+    }
   }
 
   #[tokio::test]

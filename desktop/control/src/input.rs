@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::level;
 use crate::platform::{Refusal, Unperformed};
 use crate::wire::{Button, Code, Input};
 
@@ -34,10 +35,9 @@ impl From<Failure> for Refusal {
       _ if failure.message.starts_with("UIPI:") => Some(Code::Elevated),
       _ => None,
     };
-    Refusal {
-      code,
-      message: failure.message,
-    }
+    // The engine's words on this ask for it to be run with more rights, which is nothing a caller may do.
+    let message = if code == Some(Code::Elevated) { level::BLOCKED.to_owned() } else { failure.message };
+    Refusal { code, message }
   }
 }
 
@@ -169,6 +169,15 @@ mod tests {
     for outside in [[10, 0], [0, 5], [-1, 0]] {
       assert!(within([[0, 0], outside], [10, 5]).is_err(), "{outside:?}");
     }
+  }
+
+  #[test]
+  fn an_input_windows_holds_off_never_asks_for_more_rights() {
+    let refusal = Refusal::from(Failure {
+      structured: Value::Null,
+      message: "UIPI: run the daemon as administrator".into(),
+    });
+    assert_eq!((refusal.code, refusal.message.as_str()), (Some(Code::Elevated), level::BLOCKED));
   }
 
   #[test]

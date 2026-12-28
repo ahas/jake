@@ -20,9 +20,8 @@ pub fn target(window: &str) -> Result<Open, Refusal> {
     return Err(Refusal::coded(Code::Stale, format!("No window {window} is open now.")));
   };
   let one = open.swap_remove(at);
-  if one.window.elevated {
-    let message = "The window runs as administrator; only the person can work it.";
-    return Err(Refusal::coded(Code::Elevated, message));
+  if let Some(bar) = one.bar {
+    return Err(Refusal::coded(Code::Elevated, bar.message()));
   }
   if let Some(title) = &one.window.blocked_by {
     let dialog = open.iter().find(|other| other.pid == one.pid && other.window.title == *title);
