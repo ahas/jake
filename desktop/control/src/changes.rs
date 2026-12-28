@@ -1,7 +1,7 @@
 // One window's picture as its stream delivers it, shared by every controller: what each has not seen of it, and
 // whether a read of the window still holds beside it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::platform::{Effect, Pictures, Refusal};
-use crate::wire::{Change, Code, Rect};
+use crate::wire::{Change, Code, Patch, Rect, Shot};
 
 /// How long a picture stays the same before a wait for it counts it as settled.
 const QUIET: Duration = Duration::from_millis(400);
@@ -47,6 +47,14 @@ const PLACES_MOST: usize = 6;
 const WHOLE_PERCENT: u64 = 60;
 /// The largest picture as base64 that `bmo/pc` hands on.
 const PICTURE_MOST: usize = 5 * 1024 * 1024;
+/// The most pictures of a watched screen on their way at once.
+const UNSEEN_MOST: u64 = 2;
+/// How far around a place to be pressed a change makes what was seen of it old.
+const NEAR: i32 = 48;
+/// How many of the last pictures tell what moves by itself.
+const RECENT: usize = 10;
+/// The most of them a square changes in without moving by itself.
+const RECENT_MOST: usize = RECENT / 2;
 
 #[derive(Default)]
 struct Latest {
@@ -171,10 +179,7 @@ impl Feed {
       }
     }
     let (width, height) = first.dimensions();
-    let watched = (0..height.div_ceil(TILE))
-      .flat_map(|line| (0..width.div_ceil(TILE)).map(move |column| (column, line)))
-      .filter(|&at| lies(at, over))
-      .count();
+    let watched = squares(width, height).filter(|&at| lies(at, over)).count();
     if self.closed() || ambient.len() * 100 > watched * AMBIENT_PERCENT {
       return None;
     }
@@ -248,6 +253,114 @@ impl Feed {
     tokio::task::spawn_blocking(move || compare(before.as_deref(), &after, whole))
       .await
       .map_err(|error| Refusal::plain(format!("The pictures could not be made: {error}.")))?
+  }
+}
+
+/// A watched screen as it is sent: each picture the whole or what changed since the last one sent, and when each
+/// square last changed.
+pub struct Sending {
+  width: u32,
+  sent: Option<RgbImage>,
+  frames: u64,
+  seen: u64,
+  /// The number of the last picture each square changed in.
+  stamps: HashMap<(u32, u32), u64>,
+  recent: VecDeque<HashSet<(u32, u32)>>,
+}
+
+impl Sending {
+  /// Pictures wider than `width` are made that wide.
+  pub fn new(width: u32) -> Self {
+    Self {
+      width,
+      sent: None,
+      frames: 0,
+      seen: 0,
+      stamps: HashMap::new(),
+      recent: VecDeque::new(),
+    }
+  }
+
+  /// The picture numbered `frame` arrived, and every one before it.
+  pub fn seen(&mut self, frame: u64) {
+    self.seen = self.seen.max(frame.min(self.frames));
+  }
+
+  /// The next picture to send of the screen as it stands; none where nothing changed, or as many are on their
+  /// way as may be.
+  pub fn next(&mut self, screen: &RgbImage) -> Result<Option<Shot>, Refusal> {
+    if self.frames - self.seen >= UNSEEN_MOST {
+      return Ok(None);
+    }
+    let picture = self.shrunk(screen);
+    let before = self.sent.as_ref().filter(|sent| sent.dimensions() == picture.dimensions());
+    let changed: Option<HashSet<_>> =
+      before.and_then(|before| changed_tiles(before, &picture)).map(Iterator::collect);
+    if changed.as_ref().is_some_and(HashSet::is_empty) {
+      return Ok(None);
+    }
+    let (mut whole, mut changes) = (None, Vec::new());
+    match before.and_then(|before| places(before, &picture)) {
+      Some(places) => {
+        for rect in places {
+          let after = jpeg(&cut(&picture, rect))?;
+          changes.push(Patch { rect, after });
+        }
+      }
+      None => whole = Some(jpeg(&picture)?),
+    }
+    let n = self.frames + 1;
+    let (width, height) = picture.dimensions();
+    match changed {
+      Some(changed) => {
+        self.stamps.extend(changed.iter().map(|&at| (at, n)));
+        self.recent.push_back(changed);
+        if self.recent.len() > RECENT {
+          self.recent.pop_front();
+        }
+      }
+      // What was seen of another size says nothing of this one.
+      None => {
+        self.stamps = squares(width, height).map(|at| (at, n)).collect();
+        self.recent.clear();
+      }
+    }
+    self.frames = n;
+    self.sent = Some(picture);
+    Ok(Some(Shot {
+      n,
+      size: [width, height],
+      whole,
+      changes,
+    }))
+  }
+
+  /// Whether the screen around the place, in the sent pictures' pixels, changed after the picture numbered
+  /// `judged`, sent since or not. What moves by itself does not count.
+  pub fn stale(&self, screen: &RgbImage, [x, y]: [i32; 2], judged: u64) -> bool {
+    let Some(sent) = self.sent.as_ref().filter(|_| judged <= self.frames) else {
+      return true;
+    };
+    let now = self.shrunk(screen);
+    let Some(unsent) = changed_tiles(sent, &now) else {
+      return true;
+    };
+    let unsent: HashSet<_> = unsent.collect();
+    let near = Some([x.saturating_sub(NEAR), y.saturating_sub(NEAR), 2 * NEAR + 1, 2 * NEAR + 1]);
+    let moving =
+      |at: (u32, u32)| self.recent.iter().filter(|changed| changed.contains(&at)).count() > RECENT_MOST;
+    squares(now.width(), now.height())
+      .filter(|&at| lies(at, near) && !moving(at))
+      .any(|at| unsent.contains(&at) || self.stamps.get(&at).is_some_and(|&stamp| stamp > judged))
+  }
+
+  fn shrunk(&self, screen: &RgbImage) -> RgbImage {
+    let (width, height) = screen.dimensions();
+    if width <= self.width {
+      return screen.clone();
+    }
+    let tall = (u64::from(height) * u64::from(self.width) / u64::from(width)).max(1) as u32;
+    imageops::thumbnail(screen, self.width, tall)
   }
 }
 
@@ -359,11 +472,7 @@ fn gone() -> Refusal {
 fn compare(before: Option<&RgbImage>, after: &RgbImage, whole: bool) -> Result<Pictures, Refusal> {
   let places = before
     .filter(|before| before.dimensions() == after.dimensions())
-    .map(|before| (before, changed_places(before, after)))
-    .filter(|(_, places)| {
-      let area: u64 = places.iter().map(|[_, _, width, height]| *width as u64 * *height as u64).sum();
-      area * 100 <= u64::from(after.width()) * u64::from(after.height()) * WHOLE_PERCENT
-    });
+    .and_then(|before| Some((before, places(before, after)?)));
   let Some((before, places)) = places else {
     return Ok(Pictures {
       whole: Some(jpeg(after)?),
@@ -384,6 +493,13 @@ fn compare(before: Option<&RgbImage>, after: &RgbImage, whole: bool) -> Result<P
     whole: whole.then(|| jpeg(after)).transpose()?,
     changes,
   })
+}
+
+// The places two pictures of one size differ in; none where the whole is worth more than they are.
+fn places(before: &RgbImage, after: &RgbImage) -> Option<Vec<Rect>> {
+  let places = changed_places(before, after);
+  let area: u64 = places.iter().map(|[_, _, width, height]| *width as u64 * *height as u64).sum();
+  (area * 100 <= u64::from(after.width()) * u64::from(after.height()) * WHOLE_PERCENT).then_some(places)
 }
 
 fn cut(picture: &RgbImage, [x, y, width, height]: Rect) -> RgbImage {
@@ -424,9 +540,13 @@ fn changed_tiles<'a>(
       before.as_raw()[span.clone()] != after.as_raw()[span]
     })
   };
-  let squares = (0..height.div_ceil(TILE))
-    .flat_map(move |line| (0..width.div_ceil(TILE)).map(move |column| (column, line)));
-  Some(squares.filter(differs))
+  Some(squares(width, height).filter(differs))
+}
+
+// Every square of a picture of this size, by column and row.
+fn squares(width: u32, height: u32) -> impl Iterator<Item = (u32, u32)> {
+  (0..height.div_ceil(TILE))
+    .flat_map(move |line| (0..width.div_ceil(TILE)).map(move |column| (column, line)))
 }
 
 // The rectangles around the squares that differ, neighbouring squares joined.
@@ -649,6 +769,69 @@ mod tests {
 
     feed.close();
     assert_eq!(feed.pictures("a", false).await.unwrap_err().code, Some(Code::Stale));
+  }
+
+  #[test]
+  fn a_watched_screen_goes_whole_then_by_what_changed_and_past_two_unseen_only_the_newest() {
+    let wide = |x| {
+      let mut screen = RgbImage::new(2560, 1440);
+      for (at_x, at_y) in (x..x + 40).flat_map(|x| (0..40).map(move |y| (x, y))) {
+        screen.put_pixel(at_x, at_y, Rgb([255, 0, 0]));
+      }
+      screen
+    };
+    let mut sending = Sending::new(1280);
+    let first = sending.next(&wide(0)).unwrap().unwrap();
+    assert_eq!((first.n, first.size), (1, [1280, 720]));
+    assert_eq!(first.whole.as_deref().map(size_of), Some((1280, 720)));
+    assert_eq!(sending.next(&wide(0)).unwrap(), None);
+
+    let second = sending.next(&wide(400)).unwrap().unwrap();
+    assert!(second.whole.is_none() && !second.changes.is_empty());
+    for change in &second.changes {
+      let [_, _, width, height] = change.rect;
+      assert_eq!(size_of(&change.after), (width as u32, height as u32));
+    }
+
+    // Two are on their way: what comes meanwhile is passed over, and the newest goes once one has arrived.
+    assert_eq!(sending.next(&wide(800)).unwrap(), None);
+    assert_eq!(sending.next(&wide(1200)).unwrap(), None);
+    sending.seen(1);
+    let third = sending.next(&wide(1600)).unwrap().unwrap();
+    assert_eq!(third.n, 3);
+    assert!(third.changes.iter().any(|change| change.rect[0] > 700), "{:?}", third.changes);
+
+    // Nothing was seen of another size, so it goes whole.
+    sending.seen(3);
+    assert!(sending.next(&blank()).unwrap().unwrap().whole.is_some());
+  }
+
+  #[test]
+  fn only_a_place_that_changed_after_it_was_judged_is_stale() {
+    let mut sending = Sending::new(1280);
+    assert!(sending.stale(&blank(), [100, 100], 0));
+    sending.next(&blank()).unwrap();
+    assert!(!sending.stale(&blank(), [100, 100], 1));
+    // A picture never sent was judged by nobody.
+    assert!(sending.stale(&blank(), [100, 100], 2));
+
+    // A change not sent yet counts, near the place alone.
+    let changed = painted(100, 100, 10, 10);
+    assert!(sending.stale(&changed, [140, 140], 1));
+    assert!(!sending.stale(&changed, [300, 300], 1));
+
+    sending.next(&changed).unwrap();
+    assert!(sending.stale(&changed, [140, 140], 1));
+    assert!(!sending.stale(&changed, [300, 300], 1));
+    assert!(!sending.stale(&changed, [140, 140], 2));
+
+    // What changes in more than half of the last pictures moves by itself and makes nothing stale.
+    for round in 0..RECENT {
+      sending.seen(u64::MAX);
+      let screen = if round % 2 == 0 { blank() } else { changed.clone() };
+      sending.next(&screen).unwrap().unwrap();
+    }
+    assert!(!sending.stale(&painted(100, 100, 20, 20), [100, 100], 1));
   }
 
   #[test]
