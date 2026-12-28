@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 use serde::Deserialize;
 
+use crate::draw::{Face, Letters, scaled};
 use crate::input::persons_own;
 
 /// Who is at work on the PC and who is cut off, as the screen shows it.
@@ -43,7 +44,7 @@ pub enum Order {
   AllowAll,
 }
 
-/// Left, top, width and height within the panel.
+/// Left, top, width and height within the panel, in the screen's pixels.
 pub type Rect = [i32; 4];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -52,12 +53,22 @@ pub struct Text {
   pub words: String,
   /// The colour of the controller the line names.
   pub mark: Option<u32>,
+  /// What more there is to say of the line, a sentence's part to each; most lines have none.
+  pub description: &'static [String],
+}
+
+/// What a button shows in place of its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shows {
+  Name,
+  Unplug,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Button {
   pub rect: Rect,
-  pub words: &'static str,
+  pub name: &'static str,
+  pub shows: Shows,
   pub order: Order,
   /// Whether it stops work rather than lets it on.
   pub stops: bool,
@@ -70,23 +81,34 @@ pub struct Layout {
   pub buttons: Vec<Button>,
 }
 
-const WIDTH: i32 = 320;
-const PAD: i32 = 12;
-const ROW: i32 = 32;
+// Lengths at 100% scale.
+const WIDTH_LEAST: i32 = 120;
+const WIDTH_MOST: i32 = 320;
+const ROW: i32 = 36;
+const SIDE: i32 = 12;
 const GAP: i32 = 8;
-const BUTTON: i32 = 88;
-const LINE: i32 = 20;
+const DOT: i32 = 8;
+const BUTTON: i32 = 28;
+const BUTTON_PAD: i32 = 10;
 
-/// The words of a check for a person, and of what the person's own remote debugging switch opens.
+/// The words the screen shows.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Words {
-  tray: String,
-  cut_all: String,
-  allow_all: String,
   check: String,
   approve: String,
   handed: String,
+  cut: String,
+  cut_everybody: String,
+  cut_one: String,
+  everybody_cut: String,
+  unsaved: String,
+  tray: String,
+  cut_all: String,
+  allow_all: String,
+  borrowing: String,
+  borrowing_hint: String,
+  /// What the person's own remote debugging switch opens.
   debugging: Vec<String>,
 }
 
@@ -107,75 +129,152 @@ pub fn colour(at: usize) -> u32 {
   COLOURS[at % COLOURS.len()]
 }
 
-/// The panel at 100% scale; `marks` gives the colour a controller's cursor has.
-pub fn layout(standing: &Standing, marks: impl Fn(&str) -> Option<u32>) -> Layout {
-  let mut layout = Layout::default();
-  let mut top = PAD;
-  let mut row = |words: String, mark: Option<u32>, button: Option<(&'static str, Order, bool)>| {
-    let width = WIDTH - 2 * PAD - if button.is_some() { BUTTON + GAP } else { 0 };
-    layout.texts.push(Text {
-      rect: [PAD, top, width, ROW],
+/// What the notice says while the controller named `label` borrows the mouse and keyboard, and what stops it.
+pub fn borrowing(label: &str) -> (String, &'static str) {
+  (WORDS.borrowing.replace("{name}", label), WORDS.borrowing_hint.as_str())
+}
+
+/// How the panel's words are set.
+pub fn face(scale: f64) -> Face {
+  Face {
+    size: scaled(14, scale),
+    bold: false,
+  }
+}
+
+struct Row {
+  words: String,
+  mark: Option<u32>,
+  description: &'static [String],
+  button: Option<(&'static str, Shows, Order, bool)>,
+}
+
+impl Row {
+  fn saying(words: String) -> Self {
+    Self {
       words,
-      mark,
-    });
-    if let Some((words, order, stops)) = button {
-      layout.buttons.push(Button {
-        rect: [WIDTH - PAD - BUTTON, top, BUTTON, ROW],
-        words,
-        order,
-        stops,
-      });
+      mark: None,
+      description: &[],
+      button: None,
     }
-    top += ROW + GAP;
-  };
+  }
+
+  fn with(mut self, name: &'static str, shows: Shows, order: Order, stops: bool) -> Self {
+    self.button = Some((name, shows, order, stops));
+    self
+  }
+}
+
+fn rows(standing: &Standing, marks: impl Fn(&str) -> Option<u32>) -> Vec<Row> {
+  let mut rows = Vec::new();
   for (id, label) in &standing.checks {
     let order = Order::Approve { id: id.clone() };
-    row(format!("{} · {label}", WORDS.check), None, Some((WORDS.approve.as_str(), order, false)));
+    let row = Row::saying(format!("{} · {label}", WORDS.check));
+    rows.push(row.with(&WORDS.approve, Shows::Name, order, false));
   }
   for (_, label) in &standing.handed {
-    row(format!("{} · {label}", WORDS.handed), None, None);
+    rows.push(Row::saying(format!("{} · {label}", WORDS.handed)));
   }
   for (key, label) in &standing.attached {
     let order = Order::Cut {
       key: key.clone(),
       label: label.clone(),
     };
-    row(label.clone(), marks(key), Some(("끊기", order, true)));
+    let row = Row {
+      mark: marks(key),
+      description: &WORDS.debugging,
+      ..Row::saying(label.clone())
+    };
+    rows.push(row.with(&WORDS.cut, Shows::Unplug, order, true));
   }
   if standing.all {
-    row("모든 조작 끊김".to_owned(), None, Some(("다시 허락", Order::AllowAll, false)));
+    let row = Row::saying(WORDS.everybody_cut.clone());
+    rows.push(row.with(&WORDS.allow_all, Shows::Name, Order::AllowAll, false));
   } else {
     for (key, label) in &standing.cut {
       let order = Order::Allow { key: key.clone() };
-      row(format!("{label} · 끊김"), None, Some(("다시 허락", order, false)));
+      let row = Row::saying(WORDS.cut_one.replace("{name}", label));
+      rows.push(row.with(&WORDS.allow_all, Shows::Name, order, false));
     }
   }
   if standing.unsaved {
-    row("저장하지 못했습니다".to_owned(), None, None);
+    rows.push(Row::saying(WORDS.unsaved.clone()));
   }
-  if !standing.all {
+  rows
+}
+
+/// The panel on a screen at `scale`, as wide as what it says; `marks` gives the colour a controller's cursor has.
+/// Empty where there is nothing to say, and none where the words cannot be set.
+pub fn layout(
+  standing: &Standing,
+  marks: impl Fn(&str) -> Option<u32>,
+  scale: f64,
+  letters: &impl Letters,
+) -> Option<Layout> {
+  let at = |length| scaled(length, scale);
+  let (height, side, gap, button) = (at(ROW), at(SIDE), at(GAP), at(BUTTON));
+  let inset = (height - button) / 2;
+  let widest = at(WIDTH_MOST);
+  let inked = |words: &str| Some(letters.line(words, face(scale), widest)?.width as i32);
+  let named = |name: &str| Some(inked(name)? + 2 * at(BUTTON_PAD));
+  // Each row with what stands left of its words, how wide its button is and what stands from the words on.
+  let mut measured = Vec::new();
+  let mut width = 0;
+  for row in rows(standing, marks) {
+    let lead = side + if row.mark.is_some() { at(DOT) + gap } else { 0 };
+    let wide = match &row.button {
+      Some((name, Shows::Name, ..)) => named(name)?,
+      Some((_, Shows::Unplug, ..)) => button,
+      None => 0,
+    };
+    let trail = if row.button.is_some() { gap + wide + inset } else { side };
+    width = width.max(lead + inked(&row.words)? + trail);
+    measured.push((row, lead, wide, trail));
+  }
+  let all = (standing.attached.len() >= 2 && !standing.all).then_some(WORDS.cut_everybody.as_str());
+  if let Some(name) = all {
+    width = width.max(named(name)? + 2 * inset);
+  }
+  if measured.is_empty() {
+    return Some(Layout::default());
+  }
+  let width = width.clamp(at(WIDTH_LEAST), widest);
+  let mut layout = Layout::default();
+  let mut top = 0;
+  for (row, lead, wide, trail) in measured {
+    layout.texts.push(Text {
+      rect: [lead, top, width - lead - trail, height],
+      words: row.words,
+      mark: row.mark,
+      description: row.description,
+    });
+    if let Some((name, shows, order, stops)) = row.button {
+      layout.buttons.push(Button {
+        rect: [width - inset - wide, top + inset, wide, button],
+        name,
+        shows,
+        order,
+        stops,
+      });
+    }
+    top += height;
+  }
+  if let Some(name) = all {
     layout.buttons.push(Button {
-      rect: [PAD, top, WIDTH - 2 * PAD, ROW],
-      words: "모두 끊기",
+      rect: [inset, top + inset, width - 2 * inset, button],
+      name,
+      shows: Shows::Name,
       order: Order::CutAll,
       stops: true,
     });
-    top += ROW + GAP;
+    top += height;
   }
-  for words in &WORDS.debugging {
-    layout.texts.push(Text {
-      rect: [PAD, top - GAP / 2, WIDTH - 2 * PAD, LINE],
-      words: words.clone(),
-      mark: None,
-    });
-    top += LINE;
-  }
-  layout.size = [WIDTH, top + PAD];
-  layout
+  layout.size = [width, top];
+  Some(layout)
 }
 
 /// One end of a press as a mouse hook hears it: the flags the system gave, `made` the one it marks a program's
-/// input with, and the place within the panel at 100% scale.
+/// input with, and the place within the panel in the screen's pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct Press {
   pub flags: u32,
@@ -198,37 +297,5 @@ impl Layout {
     }
     let at = self.button_at(down.at)?;
     (self.button_at(up.at) == Some(at)).then(|| self.buttons[at].order.clone())
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn input_a_program_made_neither_cuts_nor_lets_back() {
-    let standing = Standing {
-      visible: true,
-      attached: vec![("a".into(), "Alpha".into())],
-      cut: vec![("b".into(), "Bravo".into())],
-      checks: vec![("check-1".into(), "Alpha".into())],
-      ..Standing::default()
-    };
-    let layout = layout(&standing, |_| None);
-    assert_eq!(layout.buttons.len(), 4);
-    for button in &layout.buttons {
-      let at = [button.rect[0] + 1, button.rect[1] + 1];
-      let own = Press {
-        flags: 0,
-        made: 0x01,
-        at,
-      };
-      let made = Press { flags: 0x01, ..own };
-      assert_eq!(layout.pressed(own, own).as_ref(), Some(&button.order));
-      assert_eq!(layout.pressed(made, made), None);
-      assert_eq!(layout.pressed(own, made), None);
-      assert_eq!(layout.pressed(made, own), None);
-      assert_eq!(layout.pressed(own, Press { at: [0, 0], ..own }), None);
-    }
   }
 }

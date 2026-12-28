@@ -9,6 +9,7 @@ pub mod input;
 pub mod level;
 pub mod open;
 pub mod panel;
+pub mod place;
 pub mod platform;
 pub mod registry;
 pub mod relay;

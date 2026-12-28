@@ -1,19 +1,7 @@
-use jake_control::draw::{Face, Ink, Letters, cursor, scaled};
+mod common;
 
-// Every letter a solid block, so the ink's own edges are where the letters begin and end.
-struct Blocks;
-
-impl Letters for Blocks {
-  fn line(&self, words: &str, face: Face, most: i32) -> Option<Ink> {
-    let width = (words.len() as i32 * face.size / 2).min(most) as u32;
-    let height = face.size as u32;
-    Some(Ink {
-      width,
-      height,
-      cover: vec![255; (width * height) as usize],
-    })
-  }
-}
+use common::Blocks;
+use jake_control::draw::{cursor, scaled};
 
 #[test]
 fn the_name_tag_leaves_as_much_room_right_of_the_name_as_left_of_it() {

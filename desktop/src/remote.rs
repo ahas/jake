@@ -810,8 +810,9 @@ fn tray(app: &App, starting: bool, updated: Option<&str>) -> tauri::Result<Check
   }
   items.extend([&open as &dyn IsMenuItem<Wry>, &new_window, &server, &first, &autostart, &second]);
   // Only Windows is seen and worked.
-  let cut = MenuItem::with_id(app, "control-cut", "조작 모두 끊기", true, None::<&str>)?;
-  let allow = MenuItem::with_id(app, "control-allow", "다시 허락", true, None::<&str>)?;
+  let (_, [(cut_words, _), (allow_words, _)]) = jake_control::panel::tray();
+  let cut = MenuItem::with_id(app, "control-cut", cut_words, true, None::<&str>)?;
+  let allow = MenuItem::with_id(app, "control-allow", allow_words, true, None::<&str>)?;
   let third = PredefinedMenuItem::separator(app)?;
   if cfg!(windows) {
     items.extend([&cut as &dyn IsMenuItem<Wry>, &allow, &third]);

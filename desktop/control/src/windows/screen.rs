@@ -1,22 +1,18 @@
 // What the app draws over the person's screen: one thread that owns every such window and pumps its messages,
 // and the little of Win32 drawing those windows share.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::cell::Cell;
 use std::ptr::{null, null_mut};
-use std::rc::Rc;
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc as channel};
 
 use tiny_skia::Pixmap;
 use tokio::sync::{mpsc, oneshot};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-  AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BLENDFUNCTION, BeginPaint, CLEARTYPE_QUALITY,
-  CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DIB_RGB_COLORS,
-  DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW,
-  EndPaint, FW_BOLD, FW_NORMAL, GdiFlush, HBITMAP, HDC, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-  MonitorFromPoint, PAINTSTRUCT, PS_SOLID, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
-  UpdateWindow,
+  AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BLENDFUNCTION, CreateCompatibleDC,
+  CreateDIBSection, CreateFontW, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOCLIP, DT_NOPREFIX,
+  DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, GdiFlush, HBITMAP, HDC, HGDIOBJ,
+  HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
@@ -29,7 +25,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
   CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_TOPMOST, KillTimer,
   MA_NOACTIVATE, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, SWP_NOACTIVATE,
   SWP_SHOWWINDOW, SetTimer, SetWindowPos, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP,
-  WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_POPUP,
+  WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 use super::{borrow, overlay, panel, tray};
@@ -47,6 +43,8 @@ pub enum Command {
     key: String,
     label: String,
     at: [i32; 2],
+    /// The window it comes to work, left, top, right and bottom.
+    window: [i32; 4],
   },
   Leave {
     key: String,
@@ -169,12 +167,25 @@ fn run(
     if message.hwnd.is_null() && message.message == WM_APP {
       while let Ok(command) = commands.try_recv() {
         match command {
-          Command::Appear { key, label, at } => {
+          Command::Appear {
+            key,
+            label,
+            at,
+            window,
+          } => {
+            let moved = panel.works(key.clone(), Some(window));
             if cursors.appear(key, label, at) {
               panel.refresh(|key| cursors.mark(key));
+            } else if moved {
+              panel.arrange();
             }
           }
-          Command::Leave { key } => cursors.leave(&key),
+          Command::Leave { key } => {
+            cursors.leave(&key);
+            if panel.works(key, None) {
+              panel.arrange();
+            }
+          }
           Command::Glide {
             key,
             at,
@@ -221,10 +232,7 @@ fn run(
   }
 }
 
-type Paint = Rc<dyn Fn(HDC)>;
-
 thread_local! {
-  static PAINTS: RefCell<HashMap<isize, Paint>> = RefCell::default();
   // Where the pointer is over a window of ours, or none where it left.
   static HOVER: Cell<Option<(isize, Option<[i32; 2]>)>> = const { Cell::new(None) };
 }
@@ -266,12 +274,6 @@ impl Window {
     self.0
   }
 
-  /// Draw the window's inside with `paint` from now on.
-  pub fn draw(&self, paint: impl Fn(HDC) + 'static) {
-    PAINTS.with_borrow_mut(|paints| paints.insert(self.0 as isize, Rc::new(paint)));
-    unsafe { InvalidateRect(self.0, null(), 1) };
-  }
-
   /// Lay `picture` as the whole of a layered window with its corner at the place; whether the system took it.
   pub fn picture(&self, [left, top]: [i32; 2], picture: &Pixmap) -> bool {
     let size = SIZE {
@@ -303,33 +305,18 @@ impl Window {
   /// Show the window at the place, above the others, without the keyboard.
   pub fn place(&self, [left, top, width, height]: [i32; 4]) {
     let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    unsafe {
-      SetWindowPos(self.0, HWND_TOPMOST, left, top, width, height, flags);
-      UpdateWindow(self.0);
-    }
+    unsafe { SetWindowPos(self.0, HWND_TOPMOST, left, top, width, height, flags) };
   }
 }
 
 impl Drop for Window {
   fn drop(&mut self) {
-    PAINTS.with_borrow_mut(|paints| paints.remove(&(self.0 as isize)));
     unsafe { DestroyWindow(self.0) };
   }
 }
 
 unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
   match message {
-    WM_PAINT => {
-      let paint = PAINTS.with_borrow(|paints| paints.get(&(window as isize)).cloned());
-      let mut painting: PAINTSTRUCT = unsafe { std::mem::zeroed() };
-      let dc = unsafe { BeginPaint(window, &mut painting) };
-      if let Some(paint) = paint {
-        paint(dc);
-      }
-      unsafe { EndPaint(window, &painting) };
-      0
-    }
-    WM_ERASEBKGND => 1,
     WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
     WM_MOUSEMOVE | WM_MOUSELEAVE => {
       let at = (message == WM_MOUSEMOVE).then(|| {
@@ -353,78 +340,35 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 
 /// How large a pixel of a 100% screen is on the monitor at `at`.
 pub fn scale_at([x, y]: [i32; 2]) -> f64 {
-  let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+  scale_of(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// How large a pixel of a 100% screen is on `monitor`.
+pub fn scale_of(monitor: HMONITOR) -> f64 {
   let (mut across, mut down) = (96, 96);
   unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut across, &mut down) };
   f64::from(across) / 96.0
-}
-
-// The system reads a colour blue first.
-pub fn colour(rgb: u32) -> u32 {
-  let [_, red, green, blue] = rgb.to_be_bytes();
-  u32::from_le_bytes([red, green, blue, 0])
 }
 
 pub fn wide(words: &str) -> Vec<u16> {
   words.encode_utf16().chain([0]).collect()
 }
 
-/// A box filled with `rgb`, its corners rounded by `radius`.
-pub fn fill(dc: HDC, [left, top, width, height]: [i32; 4], radius: i32, rgb: u32) {
+// The system's Korean screen font; a run of `words` in white, drawn or measured from `rect`.
+fn lay(dc: HDC, words: &str, face: Face, rect: &mut RECT, flags: u32) {
+  let name = wide("Malgun Gothic");
+  let weight = if face.bold { FW_BOLD } else { FW_NORMAL };
+  let quality = u32::from(ANTIALIASED_QUALITY);
   unsafe {
-    let brush = CreateSolidBrush(colour(rgb));
-    let pen = CreatePen(PS_SOLID, 1, colour(rgb));
-    let before = (SelectObject(dc, brush), SelectObject(dc, pen));
-    RoundRect(dc, left, top, left + width, top + height, 2 * radius, 2 * radius);
-    SelectObject(dc, before.0);
-    SelectObject(dc, before.1);
-    DeleteObject(brush);
-    DeleteObject(pen);
-  }
-}
-
-/// How a line of words is set: its height in pixels, weight and colour.
-#[derive(Clone, Copy)]
-pub struct Type {
-  pub size: i32,
-  pub bold: bool,
-  pub rgb: u32,
-}
-
-// The system's Korean screen font; the run of `words` is drawn or measured within `rect`.
-fn lay(dc: HDC, words: &str, set: Type, rect: &mut RECT, flags: u32, quality: u32) {
-  let face = wide("Malgun Gothic");
-  let weight = if set.bold { FW_BOLD } else { FW_NORMAL };
-  unsafe {
-    let font = CreateFontW(-set.size, 0, 0, 0, weight as i32, 0, 0, 0, 1, 0, 0, quality, 0, face.as_ptr());
+    let font = CreateFontW(-face.size, 0, 0, 0, weight as i32, 0, 0, 0, 1, 0, 0, quality, 0, name.as_ptr());
     let before = SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, colour(set.rgb));
+    SetTextColor(dc, 0xffffff);
     let words = wide(words);
     DrawTextW(dc, words.as_ptr(), -1, rect, flags | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, before);
     DeleteObject(font);
   }
-}
-
-/// One line of words, centred between top and bottom and cut with an ellipsis where it does not fit; `centred`
-/// centres it from side to side too.
-pub fn write(dc: HDC, words: &str, set: Type, [left, top, width, height]: [i32; 4], centred: bool) {
-  let mut rect = RECT {
-    left,
-    top,
-    right: left + width,
-    bottom: top + height,
-  };
-  let side = u32::from(centred);
-  lay(
-    dc,
-    words,
-    set,
-    &mut rect,
-    DT_VCENTER | DT_END_ELLIPSIS | side,
-    u32::from(CLEARTYPE_QUALITY),
-  );
 }
 
 /// A memory context holding a top-down picture of 32 bits a pixel, black until drawn on.
@@ -479,46 +423,49 @@ impl Drop for Canvas {
   }
 }
 
+// The words drawn into `width`, trimmed to what is inked.
+fn inked(words: &str, face: Face, [width, height]: [i32; 2], flags: u32) -> Option<Ink> {
+  // A letter may hang over its place at either side.
+  let spare = face.size / 2;
+  let across = width + 2 * spare;
+  let mut canvas = Canvas::new(across, height)?;
+  let mut rect = RECT {
+    left: spare,
+    top: 0,
+    right: spare + width,
+    bottom: height,
+  };
+  lay(canvas.dc, words, face, &mut rect, flags | DT_NOCLIP);
+  unsafe { GdiFlush() };
+  let across = across as usize;
+  let cover: Vec<u8> = canvas.pixels().as_chunks::<4>().0.iter().map(|pixel| pixel[1]).collect();
+  let inked = |x: usize| cover.iter().skip(x).step_by(across).any(|&cover| cover > 0);
+  let first = (0..across).find(|&x| inked(x)).unwrap_or(across);
+  let end = (first..across).rfind(|&x| inked(x)).map_or(first, |last| last + 1);
+  Some(Ink {
+    width: (end - first) as u32,
+    height: height as u32,
+    cover: cover.chunks_exact(across).flat_map(|row| &row[first..end]).copied().collect(),
+  })
+}
+
 /// The system's lettering: white on black, one channel of which is the coverage.
 pub struct Gdi;
 
 impl Letters for Gdi {
   fn line(&self, words: &str, face: Face, most: i32) -> Option<Ink> {
-    let set = Type {
-      size: face.size,
-      bold: face.bold,
-      rgb: 0xffffff,
-    };
-    let quality = u32::from(ANTIALIASED_QUALITY);
     let mut measured = RECT {
       left: 0,
       top: 0,
       right: 0,
       bottom: 0,
     };
-    lay(Canvas::new(1, 1)?.dc, words, set, &mut measured, DT_CALCRECT, quality);
-    let (width, height) = (measured.right.min(most), measured.bottom);
-    // A letter may hang over its place at either side.
-    let spare = face.size / 2;
-    let across = width + 2 * spare;
-    let mut canvas = Canvas::new(across, height)?;
-    let mut rect = RECT {
-      left: spare,
-      top: 0,
-      right: spare + width,
-      bottom: height,
-    };
-    lay(canvas.dc, words, set, &mut rect, DT_END_ELLIPSIS, quality);
-    unsafe { GdiFlush() };
-    let across = across as usize;
-    let cover: Vec<u8> = canvas.pixels().as_chunks::<4>().0.iter().map(|pixel| pixel[1]).collect();
-    let inked = |x: usize| cover.iter().skip(x).step_by(across).any(|&cover| cover > 0);
-    let first = (0..across).find(|&x| inked(x)).unwrap_or(across);
-    let end = (first..across).rfind(|&x| inked(x)).map_or(first, |last| last + 1);
-    Some(Ink {
-      width: (end - first) as u32,
-      height: height as u32,
-      cover: cover.chunks_exact(across).flat_map(|row| &row[first..end]).copied().collect(),
-    })
+    lay(Canvas::new(1, 1)?.dc, words, face, &mut measured, DT_CALCRECT);
+    let whole = inked(words, face, [measured.right, measured.bottom], 0)?;
+    // What is cut is what is inked too wide: a line's advance is a little more than its ink.
+    if whole.width as i32 <= most {
+      return Some(whole);
+    }
+    inked(words, face, [most, measured.bottom], DT_END_ELLIPSIS)
   }
 }

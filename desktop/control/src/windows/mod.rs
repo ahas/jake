@@ -710,6 +710,7 @@ impl Cursors for Windows {
       key: controller.key.clone(),
       label: controller.label.clone(),
       at: [left.midpoint(right), top.midpoint(bottom)],
+      window: [left, top, right, bottom],
     });
   }
 

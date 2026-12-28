@@ -1,9 +1,11 @@
-// The pictures laid over the screen with an alpha for each pixel: a cursor with its name tag, and the borrowing
-// notice.
+// The pictures laid over the screen with an alpha for each pixel: a cursor with its name tag, the panel and the
+// borrowing notice.
 
 use tiny_skia::{
   Color, ColorU8, FillRule, LineJoin, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
 };
+
+use crate::panel::{self, Layout, Shows};
 
 /// How a line of words is set: its height in pixels and weight.
 #[derive(Clone, Copy)]
@@ -51,6 +53,12 @@ const NOTICE_RADIUS: i32 = 8;
 const ARROW: f32 = 1.2;
 /// The arrow's point in its icon's units, the corner being rounded.
 const ARROW_POINT: [f32; 2] = [5.57, 2.15];
+
+const PANEL_RADIUS: i32 = 8;
+const CONTROL_RADIUS: i32 = 4;
+const DOT: i32 = 8;
+const DOT_FROM_WORDS: i32 = 16;
+const ICON: i32 = 20;
 
 const WHITE: u32 = 0xffffff;
 const NOTICE_GROUND: u32 = 0xb3261e;
@@ -104,6 +112,189 @@ pub fn notice(title: &str, hint: &str, scale: f64, letters: &impl Letters) -> Op
     write(&mut pixels, &ink, rgb, [left, top]);
   }
   Some(pixels)
+}
+
+/// Windows' own light and dark, which the panel follows.
+#[derive(Clone, Copy)]
+pub enum Theme {
+  Light,
+  Dark,
+}
+
+struct Shades {
+  ground: u32,
+  border: u32,
+  words: u32,
+  control: u32,
+  hover: u32,
+  press: u32,
+  stop: u32,
+}
+
+impl Theme {
+  fn shades(self) -> Shades {
+    match self {
+      Theme::Light => Shades {
+        ground: 0xf9f9f9,
+        border: 0xd1d1d1,
+        words: 0x1a1a1a,
+        control: 0xffffff,
+        hover: 0xededed,
+        press: 0xe0e0e0,
+        stop: 0xc42b1c,
+      },
+      Theme::Dark => Shades {
+        ground: 0x2c2c2c,
+        border: 0x484848,
+        words: 0xffffff,
+        control: 0x383838,
+        hover: 0x434343,
+        press: 0x333333,
+        stop: 0xff99a4,
+      },
+    }
+  }
+}
+
+/// The panel as `layout` places it, the buttons under the pointer and held down told by their place in it. Every
+/// pixel within its rounded edge is opaque, so that the system finds the panel under the pointer.
+pub fn panel(
+  layout: &Layout,
+  theme: Theme,
+  scale: f64,
+  hover: Option<usize>,
+  pressed: Option<usize>,
+  letters: &impl Letters,
+) -> Option<Pixmap> {
+  let shades = theme.shades();
+  let at = |length| scaled(length, scale);
+  let [width, height] = layout.size;
+  let mut pixels = Pixmap::new(width as u32, height as u32)?;
+  let edge = at(1).max(1);
+  let inside =
+    |[left, top, width, height]: [i32; 4]| [left + edge, top + edge, width - 2 * edge, height - 2 * edge];
+  let whole = [0, 0, width, height];
+  fill_box(&mut pixels, whole, at(PANEL_RADIUS), paint(shades.border, 255))?;
+  fill_box(&mut pixels, inside(whole), at(PANEL_RADIUS) - edge, paint(shades.ground, 255))?;
+  let face = panel::face(scale);
+  for text in &layout.texts {
+    let [left, top, room, tall] = text.rect;
+    if let Some(mark) = text.mark {
+      let radius = at(DOT) as f32 / 2.0;
+      let [x, y] =
+        [left - at(DOT_FROM_WORDS), top + (tall - at(DOT)) / 2].map(|length| length as f32 + radius);
+      let dot = PathBuilder::from_circle(x, y, radius)?;
+      // A controller's colour is dark, and needs an edge against the dark ground.
+      stroke(&mut pixels, &dot, paint(shades.words, 96), 2.0 * edge as f32, Transform::identity());
+      pixels.fill_path(&dot, &paint(mark, 255), FillRule::Winding, Transform::identity(), None);
+    }
+    let words = letters.line(&text.words, face, room)?;
+    write(&mut pixels, &words, shades.words, [left, top + (tall - words.height as i32) / 2]);
+  }
+  for (place, button) in layout.buttons.iter().enumerate() {
+    let [left, top, wide, tall] = button.rect;
+    let under = if pressed == Some(place) {
+      Some(shades.press)
+    } else {
+      (hover == Some(place)).then_some(shades.hover)
+    };
+    let radius = at(CONTROL_RADIUS);
+    let ink = if button.stops { shades.stop } else { shades.words };
+    match button.shows {
+      Shows::Name => {
+        fill_box(&mut pixels, button.rect, radius, paint(shades.border, 255))?;
+        fill_box(
+          &mut pixels,
+          inside(button.rect),
+          radius - edge,
+          paint(under.unwrap_or(shades.control), 255),
+        )?;
+        let name = letters.line(button.name, face, wide)?;
+        let corner = [left + (wide - name.width as i32) / 2, top + (tall - name.height as i32) / 2];
+        write(&mut pixels, &name, ink, corner);
+      }
+      Shows::Unplug => {
+        if let Some(under) = under {
+          fill_box(&mut pixels, button.rect, radius, paint(under, 255))?;
+        }
+        let size = scale as f32;
+        let icon = at(ICON);
+        let placed = Transform::from_scale(size, size)
+          .post_translate((left + (wide - icon) / 2) as f32, (top + (tall - icon) / 2) as f32);
+        pixels.fill_path(&unplug()?, &paint(ink, 255), FillRule::Winding, placed, None);
+      }
+    }
+  }
+  Some(pixels)
+}
+
+// Fluent System Icons' `plug_disconnected_20_regular` (MIT).
+fn unplug() -> Option<Path> {
+  let mut path = PathBuilder::new();
+  path.move_to(17.8536, 2.14645);
+  path.cubic_to(18.0488, 2.34171, 18.0488, 2.65829, 17.8536, 2.85355);
+  path.line_to(16.1855, 4.52163);
+  path.cubic_to(17.2661, 5.907, 17.3164, 7.83521, 16.3366, 9.27118);
+  path.cubic_to(16.1966, 9.47632, 16.0356, 9.67141, 15.8536, 9.85344);
+  path.line_to(15.5536, 10.1534);
+  path.line_to(15.5512, 10.1558);
+  path.line_to(15.2425, 10.4646);
+  path.cubic_to(14.8324, 10.8746, 14.1676, 10.8746, 13.7576, 10.4646);
+  path.line_to(9.53534, 6.24233);
+  path.cubic_to(9.1253, 5.83229, 9.1253, 5.16749, 9.53534, 4.75745);
+  path.line_to(10.1465, 4.14634);
+  path.cubic_to(11.6027, 2.69006, 13.8951, 2.57945, 15.4784, 3.81451);
+  path.line_to(17.1464, 2.14645);
+  path.cubic_to(17.3417, 1.95118, 17.6583, 1.95118, 17.8536, 2.14645);
+  path.close();
+  path.move_to(15.1404, 4.8474);
+  path.cubic_to(14.1027, 3.81542, 12.5049, 3.68797, 11.3289, 4.46503);
+  path.cubic_to(11.1609, 4.57604, 11.0015, 4.70551, 10.8536, 4.85344);
+  path.line_to(10.5536, 5.15344);
+  path.cubic_to(10.3622, 5.34478, 10.3622, 5.655, 10.5536, 5.84634);
+  path.line_to(14.1536, 9.44634);
+  path.cubic_to(14.3444, 9.6372, 14.6536, 9.63767, 14.845, 9.44776);
+  path.line_to(14.8465, 9.44634);
+  path.line_to(15.1465, 9.14634);
+  path.cubic_to(16.3299, 7.96293, 16.3319, 6.04552, 15.1526, 4.85958);
+  path.line_to(15.1464, 4.85355);
+  path.line_to(15.1404, 4.8474);
+  path.close();
+  path.move_to(9.35355, 8.64645);
+  path.cubic_to(9.54882, 8.84171, 9.54882, 9.15829, 9.35355, 9.35355);
+  path.line_to(7.70706, 11.0);
+  path.line_to(8.99995, 12.2929);
+  path.line_to(10.6464, 10.6464);
+  path.cubic_to(10.8417, 10.4512, 11.1583, 10.4512, 11.3536, 10.6464);
+  path.cubic_to(11.5488, 10.8417, 11.5488, 11.1583, 11.3536, 11.3536);
+  path.line_to(9.70706, 13.0);
+  path.line_to(10.1536, 13.4466);
+  path.cubic_to(10.7354, 14.0284, 10.7354, 14.9718, 10.1536, 15.5537);
+  path.line_to(9.85357, 15.8537);
+  path.cubic_to(8.39729, 17.3099, 6.10492, 17.4205, 4.52163, 16.1855);
+  path.line_to(2.85355, 17.8536);
+  path.cubic_to(2.65829, 18.0488, 2.34171, 18.0488, 2.14645, 17.8536);
+  path.cubic_to(1.95118, 17.6583, 1.95118, 17.3417, 2.14645, 17.1464);
+  path.line_to(3.81454, 15.4784);
+  path.cubic_to(2.57958, 13.8951, 2.69022, 11.6028, 4.14646, 10.1466);
+  path.line_to(4.44646, 9.84655);
+  path.cubic_to(5.02832, 9.26469, 5.9717, 9.26469, 6.55356, 9.84655);
+  path.line_to(6.99995, 10.2929);
+  path.line_to(8.64645, 8.64645);
+  path.cubic_to(8.84171, 8.45118, 9.15829, 8.45118, 9.35355, 8.64645);
+  path.close();
+  path.move_to(4.85896, 15.1519);
+  path.cubic_to(6.04484, 16.332, 7.9628, 16.3302, 9.14646, 15.1466);
+  path.line_to(9.44646, 14.8466);
+  path.cubic_to(9.6378, 14.6552, 9.6378, 14.345, 9.44646, 14.1537);
+  path.line_to(5.84646, 10.5537);
+  path.cubic_to(5.65512, 10.3623, 5.3449, 10.3623, 5.15356, 10.5537);
+  path.line_to(4.85357, 10.8537);
+  path.cubic_to(3.66995, 12.0373, 3.66812, 13.9552, 4.84808, 15.1411);
+  path.cubic_to(4.84992, 15.1428, 4.85174, 15.1446, 4.85355, 15.1464);
+  path.cubic_to(4.85537, 15.1483, 4.85717, 15.1501, 4.85896, 15.1519);
+  path.close();
+  path.finish()
 }
 
 // Fluent System Icons' `cursor_20_filled` (MIT).
