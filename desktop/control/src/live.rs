@@ -173,7 +173,9 @@ impl<P: Platform> Control<P> {
       }
     };
 
-    // The window watched goes back once no button of the watching is down.
+    // The window watched goes back once no button of the watching is down, unless a check stands there for the
+    // person.
+    let checked = matches!(&end, End::Done(Err(refusal)) if refusal.code == Some(Code::HumanCheck));
     let lifted = if matches!(end, End::Gone | End::Barred(_)) {
       self.platform.halt(key).await;
       self.platform.release_front(key).await;
@@ -183,7 +185,9 @@ impl<P: Platform> Control<P> {
       if lifted.is_err() {
         self.platform.halt(key).await;
       }
-      self.platform.release_front(key).await;
+      if !checked {
+        self.platform.release_front(key).await;
+      }
       lifted
     };
     if watched.noticed.load(Ordering::Relaxed) {

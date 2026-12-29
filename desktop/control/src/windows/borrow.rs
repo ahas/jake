@@ -111,6 +111,11 @@ fn listening() {
     let (ready, installed) = std::sync::mpsc::channel();
     std::thread::spawn(move || listen(ready));
     HOOKED.store(installed.recv().unwrap_or(false), Ordering::Release);
+    // What they are working in as the hearing starts is theirs, though they have chosen nothing yet.
+    let front = choosable(foreground());
+    if front != 0 {
+      choice().seed(front, std::time::Instant::now());
+    }
   });
 }
 
@@ -368,7 +373,12 @@ pub async fn hold() -> Result<Held, Refusal> {
 /// Whether the person chose this window last.
 pub fn chose_last(hwnd: u64) -> bool {
   listening();
-  choice().last() == Some(hwnd)
+  // Unheard, whatever stands in front may be what they are working in.
+  if !HOOKED.load(Ordering::Acquire) {
+    return input::in_front(hwnd);
+  }
+  let last = choice().last();
+  last.is_some_and(|last| input::owners(last as usize as HWND).contains(&hwnd))
 }
 
 /// Resolves where Esc takes a hold back, listening from this call on.
@@ -547,20 +557,19 @@ impl Standing {
     })
   }
 
-  // The person who has chosen another window is done with what was brought to stay.
-  fn lapse(&mut self) {
-    self
-      .kept
-      .retain(|_, one| !listed::lapsed(one.debt.window, choice().since(one.debt.since)));
+  // What a controller brought to stay holds the front until the person chooses another window. Its record
+  // outlives that, since a later press may bring the window up over their choice again.
+  fn staying(&self) -> impl Iterator<Item = &Brought> {
+    let held = |one: &&Brought| !listed::lapsed(one.debt.window, choice().since(one.debt.since));
+    self.kept.values().filter(held)
   }
 
   // `any` takes whatever stands in front for the controller's doing, as after a watching.
-  fn look(&mut self, brought: &Brought, any: bool) -> Owed {
-    self.lapse();
+  fn look(&self, brought: &Brought, any: bool) -> Owed {
     let debt = &brought.debt;
     let front = foreground();
     // What a controller brought to stay, this one's too, and its dialogs stay where they are.
-    let staying = self.kept.values().any(|one| input::in_front(one.debt.window));
+    let staying = self.staying().any(|one| input::in_front(one.debt.window));
     let ours = !staying
       && choosable(front) != 0
       && (any
@@ -622,7 +631,6 @@ impl Fronts {
     let now = std::time::Instant::now();
     let asked = {
       let mut standing = self.standing();
-      standing.lapse();
       // What stands in front is the person's own choice unless a controller brought it, or they have chosen
       // nothing since this one did.
       let earlier = standing.brought(front).or_else(|| {
@@ -635,10 +643,12 @@ impl Fronts {
         })
       });
       // One brought to stay is not given back after an input into it.
-      let staying = lent && standing.kept.get(controller).is_some_and(|one| one.debt.window == window);
+      let staying = lent && standing.staying().any(|one| one.debt.window == window);
       let mine = front == window && earlier.is_none();
-      // Recorded before the front moves, so a cancelled wait leaves nothing unowed.
-      if !staying && !mine {
+      // Recorded before the front moves, so a cancelled wait leaves nothing unowed. One brought to stay is
+      // recorded though it stood there already: a press in it may bring another up.
+      let record = !lent || !staying && !mine;
+      if record {
         let had = earlier.unwrap_or_else(|| Had {
           window: theirs(front),
           at: now,
@@ -657,7 +667,7 @@ impl Fronts {
           standing.kept.insert(controller.to_owned(), brought);
         }
       }
-      !staying && !mine
+      record
     };
     if front != window {
       ask_front(window);
@@ -740,7 +750,7 @@ impl Fronts {
     for look in 1_u32.. {
       sleep(LET_GO_POLL).await;
       let given = {
-        let mut standing = self.standing();
+        let standing = self.standing();
         let Some(brought) = standing.owed.get(&controller).filter(|one| one.turn == turn).cloned() else {
           return;
         };
@@ -776,7 +786,6 @@ impl Fronts {
   // The window to give the person back for one brought to stay, which is brought no longer.
   fn kept_back(&self, controller: &str, watched: bool) -> Option<u64> {
     let mut standing = self.standing();
-    standing.lapse();
     let brought = standing.kept.remove(controller)?;
     match standing.look(&brought, watched) {
       Owed::Give(theirs) => Some(theirs),
@@ -798,7 +807,9 @@ impl Fronts {
 
   /// Owe the person nothing: what stands before them now is there for them to see.
   pub fn excuse(&self, controller: &str) {
-    self.standing().owed.remove(controller);
+    let mut standing = self.standing();
+    standing.owed.remove(controller);
+    standing.kept.remove(controller);
   }
 }
 

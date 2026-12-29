@@ -95,6 +95,7 @@ impl Windows {
   async fn watched_wheel(&self, controller: &str, at: [i32; 2], [dx, dy]: [i32; 2]) -> Result<(), Refusal> {
     let none = || Refusal::plain("No window takes a wheel there.");
     let &hwnd = input::chain_at(at).first().ok_or_else(none)?;
+    self.note_capped(controller, [dx, dy]);
     self.glide(controller, at, false).await;
     if !self.posted(hwnd, at, &turns(dx, dy).0)? {
       self.engines.roll(controller, hwnd, at, [dx, dy]).await?;

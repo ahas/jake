@@ -1274,6 +1274,18 @@ async fn nothing_of_the_screen_is_sent_where_the_notice_cannot_show() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_watching_that_ends_at_a_check_leaves_the_window_of_it_in_front() {
+  let app = app_on(kept("live-check"));
+  let mut stream = watch(&app, "a").await;
+  heard(&mut stream).await;
+  *app.pc.check.lock().unwrap() = Some("page".into());
+  // The point lies over the window the check stands in.
+  act(&mut stream, 1, json!({ "kind": "click", "x": 600, "y": 20 })).await;
+  assert_eq!(last(&mut stream).await["code"], "human-check");
+  assert!(!app.pc.fronts.lock().unwrap().contains(&"a releases".to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn however_a_watching_ends_the_button_comes_up_and_the_real_hand_goes_back() {
   for way in ["esc", "gone", "silence", "end"] {
     let app = app_on(kept(&format!("live-{way}")));

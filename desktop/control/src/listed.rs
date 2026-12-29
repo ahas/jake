@@ -183,6 +183,11 @@ impl Choice {
     }
   }
 
+  /// The window in front as the hearing starts, which they are taken to have chosen.
+  pub fn seed(&mut self, window: u64, now: Instant) {
+    self.window = Some((window, now));
+  }
+
   /// The window they chose last.
   pub fn last(&self) -> Option<u64> {
     self.window.map(|(window, _)| window)

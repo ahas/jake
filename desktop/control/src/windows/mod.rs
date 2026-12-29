@@ -261,14 +261,18 @@ impl Windows {
     };
     locked(&self.focus).remove(controller);
     locked(&self.pointed).remove(controller);
-    if turns(*dx, *dy).1 {
-      let note = format!("A wheel turns at most {NOTCHES_MOST} notches at once; the rest was not turned.");
-      self.note(controller, &note);
-    }
+    self.note_capped(controller, [*dx, *dy]);
     let [left, top, ..] = windows::bounds(open.hwnd);
     let at = [left + place.at[0], top + place.at[1]];
     self.glide(controller, at, true).await;
     Ok(at)
+  }
+
+  fn note_capped(&self, controller: &str, [dx, dy]: [i32; 2]) {
+    if turns(dx, dy).1 {
+      let note = format!("A wheel turns at most {NOTCHES_MOST} notches at once; the rest was not turned.");
+      self.note(controller, &note);
+    }
   }
 
   // Post the wheel to the window where it takes a posted one: whether it was posted.
