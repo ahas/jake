@@ -1020,6 +1020,8 @@ impl Cursors for Windows {
     let (fronts, by) = (self.fronts.clone(), controller.to_owned());
     tokio::spawn(async move { fronts.settle(&by, false).await });
     self.forget(controller);
+    // A watching that ended while its capture started left that one standing.
+    self.streams.forget(&live::beside(controller));
     // Kept through a halt, which the controller comes back from.
     locked(&self.strayed).retain(|(by, _)| by != controller);
     if self.screen.started() {

@@ -1466,6 +1466,9 @@ async fn pictures_alone_go_on_beside_the_calls_that_act_and_hold_nothing_they_ne
   // The watching leaves while a borrowed action of the same controller goes on: nothing of it is let go.
   let borrowing = app.send(request("a", typing("one", &["real-hang"]))).await;
   app.pc.until("a borrows").await;
+  app.pc.painted.lock().unwrap().push([9, 9]);
+  say(&mut stream, json!({ "live": "seen", "frame": 2 })).await;
+  assert_eq!(heard(&mut stream).await["n"], 3);
   drop(stream);
   app.pc.until("a unwatched").await;
   assert!(!app.pc.did().iter().any(|done| done == "a halted" || done == "returned"));

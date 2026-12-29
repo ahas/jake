@@ -61,8 +61,9 @@ pub struct Panel {
   // The tip on screen and what it names, within the panel.
   tip: Option<(Rect, Window)>,
   notice: Option<Window>,
-  /// The notice of each controller that only sees the screen, by its key.
-  seen: Vec<(String, Window)>,
+  /// The notice of each controller that only sees the screen, by its key, and the place it stands in, counted
+  /// down from the borrowing's, which is the first.
+  seen: Vec<(String, i32, Window)>,
   /// When the notice went up, and the timer that takes it down where that was asked too soon.
   noticed: Instant,
   leaving: usize,
@@ -337,7 +338,7 @@ impl Panel {
   /// Put the notice up over the monitor the person's pointer is on; whether it is on the screen.
   pub fn borrowing(&mut self, label: &str, watching: bool) -> bool {
     let (words, hint) = borrowing(label, watching);
-    let shown = notice(&words, hint, self.seen.len() as i32);
+    let shown = notice(&words, hint, 0);
     self.stays();
     let up = shown.is_some();
     self.notice = shown;
@@ -345,19 +346,23 @@ impl Panel {
     up
   }
 
-  /// Put up the controller's notice that it sees the screen, under those of others; whether it is on the screen.
+  /// Put up the controller's notice that it sees the screen, under the borrowing's and those of others; whether
+  /// it is on the screen. One already up stays where the new one cannot be shown.
   pub fn seeing(&mut self, key: String, label: &str) -> bool {
-    self.unseeing(&key);
+    let own = self.seen.iter().find(|(by, ..)| *by == key).map(|&(_, place, _)| place);
+    let free = || (1..).find(|at| self.seen.iter().all(|(_, place, _)| place != at)).unwrap_or(1);
+    let place = own.unwrap_or_else(free);
     let (words, hint) = seeing(label);
-    let Some(window) = notice(&words, hint, self.seen.len() as i32) else {
+    let Some(window) = notice(&words, hint, place) else {
       return false;
     };
-    self.seen.push((key, window));
+    self.unseeing(&key);
+    self.seen.push((key, place, window));
     true
   }
 
   pub fn unseeing(&mut self, key: &str) {
-    self.seen.retain(|(by, _)| by != key);
+    self.seen.retain(|(by, ..)| by != key);
   }
 
   /// Take the notice down, once it has been up long enough to be read.
