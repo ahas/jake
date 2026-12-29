@@ -329,10 +329,6 @@ impl Windows {
         done: None,
       });
     }
-    // The real pointer, where it is lent, is seen going there too.
-    if let Some(first) = on_screen.first().filter(|_| mode == "foreground") {
-      borrow::travel(*first).await;
-    }
     let by = match (way, input) {
       (Way::Message, Input::Click { button, count, .. }) => {
         // A control may stand scrolled out of the window, where a message would press its edge.
@@ -429,7 +425,6 @@ impl Windows {
       return Ok(());
     };
     self.glide(controller, points[0], true).await;
-    borrow::travel(points[0]).await;
     input::uncover(open.hwnd, first.at).map_err(Unperformed::Refused)?;
     hand::stroke(&points).await;
     self.glide(controller, *last, false).await;
@@ -926,8 +921,7 @@ impl Hands for Windows {
     let open = input::target(window)?;
     self.drop_kept(window);
     // Dropped last, after the engine that types for it.
-    let _lent = borrow::Lent::new(input);
-    let home = borrow::pointer();
+    let _lent = borrow::Lent::new(input).returning();
     let done = match input {
       Input::Type { text } => self.type_real(controller, &open, text).await,
       Input::Keys { keys } => self.press_real(controller, &open, keys).await,
@@ -936,10 +930,6 @@ impl Hands for Windows {
     };
     if done.is_ok() {
       input::taken(open.hwnd).await;
-    }
-    // A person who takes the pointer ends this call before here, and keeps it where they put it.
-    if let Some(home) = home {
-      borrow::travel(home).await;
     }
     done.map_err(|not| match not {
       Unperformed::Refused(refusal) => refusal,
@@ -1040,11 +1030,21 @@ impl Cursors for Windows {
 }
 
 impl Person for Windows {
+  type Held = borrow::Held;
+
   fn still_for(&self) -> Duration {
     borrow::still_for()
   }
 
   fn touched(&self) -> impl Future<Output = ()> + Send {
     borrow::touched()
+  }
+
+  async fn hold(&self) -> Result<borrow::Held, Refusal> {
+    borrow::hold().await
+  }
+
+  fn taken_back(&self) -> impl Future<Output = ()> + Send {
+    borrow::taken_back()
   }
 }

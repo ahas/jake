@@ -15,6 +15,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::check::{Checks, Shown, Stage, refusal};
 use crate::cuts::Cuts;
+use crate::hold::HOLD_MOST;
 use crate::input;
 use crate::panel::{Order, Standing};
 use crate::platform::{Effect, Opened, Platform, Reading, Refusal, Sent, Unperformed};
@@ -31,12 +32,12 @@ pub(crate) const REQUEST_MOST: u64 = 1024 * 1024;
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
 /// How long the person's mouse and keyboard are still before they are borrowed.
 pub(crate) const STILL: Duration = Duration::from_secs(3);
+/// How long a yes given on the panel waits for the window's turn.
+const TURN_WAIT: Duration = Duration::from_secs(3);
 /// How often the panel is brought up to what stands.
 const REFRESH: Duration = Duration::from_millis(300);
 /// How often a check nobody is reading is read again, so one the person answered leaves the panel.
 const RECHECK: Duration = Duration::from_secs(3);
-/// How long a yes given on the panel is held for the person's hand to rest.
-const STILL_MOST: Duration = Duration::from_secs(30);
 /// How long a caller is given to close once its answer is written.
 pub(crate) const CLOSE_MOST: Duration = Duration::from_secs(10);
 /// How often an engine looks whether it is still.
@@ -424,12 +425,7 @@ impl<P: Platform> Control<P> {
       let _lane = lane.lock().await;
       let _call = self.registry.enter(&key);
       self.registry.name(&key, &held.finder.label);
-      self.take(&held.finder, &held.window, STILL).await?;
-      // The person's hand has just been on the panel; a borrowing waits until it is still.
-      let until = Instant::now() + STILL_MOST;
-      while self.platform.still_for() < STILL && Instant::now() < until {
-        sleep(REFRESH).await;
-      }
+      self.take(&held.finder, &held.window, TURN_WAIT).await?;
       self.press_check(&held.finder, &held.window, id, &mut Told::default()).await
     };
     let stopped = tokio::select! {
@@ -920,25 +916,49 @@ impl<P: Platform> Control<P> {
   }
 
   async fn brought_forward(&self, controller: &Controller, window: &str) -> Result<(), Refusal> {
-    let key = controller.key.as_str();
-    let touched = self.platform.touched();
-    tokio::pin!(touched);
-    if self.platform.still_for() < STILL {
-      return Err(person_active());
-    }
-    self.platform.borrowing(controller, false).await?;
     let brought = async {
       self.platform.unminimize(window).await?;
-      self.platform.front(key, window).await
+      self.platform.front(controller.key.as_str(), window).await
     };
-    let done = tokio::select! {
-      biased;
-      () = &mut touched => {
-        self.platform.halt(key).await;
-        Err(person_active())
+    self.with_hand(controller, brought).await
+  }
+
+  // One action under the notice with the person's mouse and keyboard held, until Esc or the hold's time ends it.
+  async fn with_hand<T>(
+    &self,
+    controller: &Controller,
+    action: impl Future<Output = Result<T, Refusal>>,
+  ) -> Result<T, Refusal> {
+    self.platform.borrowing(controller, false).await?;
+    // Heard from before the hold, so no Esc falls between the two.
+    let taken_back = self.platform.taken_back();
+    tokio::pin!(taken_back);
+    let held = match self.platform.hold().await {
+      Ok(held) => held,
+      Err(refusal) => {
+        self.platform.returned();
+        return Err(refusal);
       }
-      done = brought => done,
     };
+    let done = {
+      tokio::pin!(action);
+      let done = tokio::select! {
+        biased;
+        () = &mut taken_back => Err("The person took the mouse and keyboard back with Esc"),
+        () = sleep(HOLD_MOST) => Err("The mouse and keyboard went back to the person after ten seconds"),
+        done = &mut action => Ok(done),
+      };
+      // Halted while what was lent still stands: it lets go of the keys only once its engine has ended.
+      match done {
+        Ok(done) => done,
+        Err(why) => {
+          self.platform.halt(controller.key.as_str()).await;
+          let message = format!("{why}; part of the action may have been done.");
+          Err(Refusal::coded(Code::PersonActive, message))
+        }
+      }
+    };
+    drop(held);
     self.platform.returned();
     done
   }
@@ -1170,29 +1190,15 @@ impl<P: Platform> Control<P> {
     told: &mut Told,
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
-    let touched = self.platform.touched();
-    tokio::pin!(touched);
-    if self.platform.still_for() < STILL {
-      return Err(person_active());
-    }
-    self.platform.borrowing(controller, false).await?;
-    if let Err(refusal) = self.platform.front(key, window).await {
-      self.platform.returned();
-      return Err(refusal);
-    }
-    let watch = self.watched(key, window, input, judged).await;
-    sent.store(true, Ordering::Relaxed);
-    told.road = Some(Road::Real);
-    let done = tokio::select! {
-      biased;
-      () = &mut touched => {
-        self.platform.halt(key).await;
-        Err(person_active())
-      }
-      done = self.platform.borrow(key, window, input) => done,
+    let lent = async {
+      self.platform.front(key, window).await?;
+      let watch = self.watched(key, window, input, judged).await;
+      sent.store(true, Ordering::Relaxed);
+      told.road = Some(Road::Real);
+      self.platform.borrow(key, window, input).await?;
+      Ok(watch)
     };
-    self.platform.returned();
-    done?;
+    let watch = self.with_hand(controller, lent).await?;
     if !matches!(input, Input::Move { .. }) {
       told.effect = Some(match watch {
         Some(watch) => self.platform.answered(watch).await,

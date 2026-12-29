@@ -2,6 +2,7 @@
 // mouse hook, which tells the person's press from one a program made.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -12,8 +13,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  GetCursorPos, IsWindowVisible, LLMHF_INJECTED, MONITORINFOF_PRIMARY, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-  WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
+  GetCursorPos, IsWindowVisible, KillTimer, LLMHF_INJECTED, MONITORINFOF_PRIMARY, SetTimer, WS_EX_LAYERED,
+  WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
 use super::borrow::{self, Act};
@@ -26,6 +27,8 @@ use crate::place::{self, Kept, Monitor};
 
 // Between the notice and the screen's top, and between a tip and what it names, at 100% scale.
 const EDGE: i32 = 8;
+// The notice stands at least this long, however short the borrowing was.
+const NOTICE_LEAST: Duration = Duration::from_secs(1);
 // How far the pointer goes before a press on the panel is a drag, at 100% scale.
 const SLACK: i32 = 4;
 
@@ -58,6 +61,9 @@ pub struct Panel {
   // The tip on screen and what it names, within the panel.
   tip: Option<(Rect, Window)>,
   notice: Option<Window>,
+  /// When the notice went up, and the timer that takes it down where that was asked too soon.
+  noticed: Instant,
+  leaving: usize,
 }
 
 impl Panel {
@@ -78,6 +84,8 @@ impl Panel {
       drag: None,
       tip: None,
       notice: None,
+      noticed: Instant::now(),
+      leaving: 0,
     }
   }
 
@@ -344,12 +352,40 @@ impl Panel {
     }
     window.place([corner[0], corner[1], width, height]);
     let shown = unsafe { DwmFlush() } == 0 && unsafe { IsWindowVisible(window.handle()) } != 0;
+    self.stays();
     self.notice = shown.then_some(window);
+    self.noticed = Instant::now();
     shown
   }
 
+  /// Take the notice down, once it has been up long enough to be read.
   pub fn returned(&mut self) {
+    self.stays();
+    let left = NOTICE_LEAST.saturating_sub(self.noticed.elapsed());
+    if self.notice.is_some() && !left.is_zero() {
+      self.leaving = unsafe { SetTimer(std::ptr::null_mut(), 0, left.as_millis() as u32, None) };
+    }
+    if self.leaving == 0 {
+      self.notice = None;
+    }
+  }
+
+  /// Whether the timer of this id was the notice's, which then comes down.
+  pub fn expired(&mut self, timer: usize) -> bool {
+    if timer == 0 || timer != self.leaving {
+      return false;
+    }
+    self.stays();
     self.notice = None;
+    true
+  }
+
+  // No take-down stays asked for.
+  fn stays(&mut self) {
+    if self.leaving != 0 {
+      unsafe { KillTimer(std::ptr::null_mut(), self.leaving) };
+      self.leaving = 0;
+    }
   }
 }
 

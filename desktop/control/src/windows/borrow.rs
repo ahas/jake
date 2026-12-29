@@ -1,5 +1,5 @@
-// The real mouse and keyboard lent: hearing the person's own input apart from made input, bringing a window to
-// the front for them, and putting back what was held and where the person was.
+// The real mouse and keyboard lent: hearing the person's own input apart from made input, holding theirs off,
+// bringing a window to the front, and putting back what was held and where the cursor was.
 
 use std::collections::HashMap;
 use std::ptr::null_mut;
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, sleep};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -18,17 +18,19 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
   GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
   KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP,
   MOUSEINPUT, SendInput, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_MENU,
-  VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+  VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1,
 };
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT,
-  LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_SWAPBUTTON, SetCursorPos, SetForegroundWindow,
-  SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-  WM_RBUTTONDOWN, WM_RBUTTONUP,
+  LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_SWAPBUTTON, SetCursorPos,
+  SetForegroundWindow, SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+  WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+  WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
 use super::windows;
+use crate::hold::{Event, Hold, Verdict};
 use crate::input::{Hand, persons_own};
 use crate::platform::Refusal;
 use crate::wire::{Button, Code, Input};
@@ -37,15 +39,19 @@ use crate::wire::{Button, Code, Input};
 const TOUCH_MASK: usize = 0xffff_ff00;
 const TOUCH_MARK: usize = 0xff51_5700;
 
-// The path of the real pointer while it is lent.
-const STEPS: i32 = 20;
-const STEP: Duration = Duration::from_millis(12);
+/// How long the person is waited for to let go of what they hold down, and how often that is looked at.
+const LET_GO_MOST: Duration = Duration::from_secs(5);
+const LET_GO_POLL: Duration = Duration::from_millis(50);
+// The Korean keyboard's Hangul and Hanja keys, which many tell no release of.
+const UNRELEASED: [u16; 2] = [0x15, 0x19];
 // How often, and how many times, a window asked to the front is looked for there.
 const FRONT_POLL: Duration = Duration::from_millis(50);
 const FRONT_LOOKS: u32 = 10;
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static DRAGGING: AtomicBool = AtomicBool::new(false);
+static HOLD: Mutex<Hold> = Mutex::new(Hold::new());
+static TAKEN_BACK: Notify = Notify::const_new();
 
 /// What the main button or, while something is dragged, the pointer did.
 #[derive(Clone, Copy)]
@@ -126,9 +132,32 @@ fn person() {
   heard().send_replace(Instant::now());
 }
 
-unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-  if code >= 0 && persons_own(unsafe { (*(lparam as *const KBDLLHOOKSTRUCT)).flags }, LLKHF_INJECTED) {
+fn hold_state() -> MutexGuard<'static, Hold> {
+  HOLD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Whether the person's event is kept from every window. The Esc that takes a hold back counts as their input,
+// an eaten one does not.
+fn eaten(event: Event) -> bool {
+  let verdict = hold_state().judge(event, false, std::time::Instant::now());
+  if verdict == Verdict::TakeBack {
     person();
+    TAKEN_BACK.notify_waiters();
+  }
+  verdict != Verdict::Pass
+}
+
+unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+  if code >= 0 {
+    let key = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+    if persons_own(key.flags, LLKHF_INJECTED) {
+      let code = key.vkCode as u16;
+      let event = if key.flags & LLKHF_UP == 0 { Event::Press(code) } else { Event::Release(code) };
+      if eaten(event) {
+        return 1;
+      }
+      person();
+    }
   }
   unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
@@ -139,6 +168,9 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     // A press made of a touch or a pen carries no sure mark of who made it.
     let touch = event.dwExtraInfo & TOUCH_MASK == TOUCH_MARK;
     if persons_own(event.flags, LLMHF_INJECTED) && !(touch && behind().under_way > 0) {
+      if mouse_event(wparam as u32, event.mouseData).is_some_and(eaten) {
+        return 1;
+      }
       person();
       if wparam as u32 == WM_MOUSEMOVE {
         carry([event.pt.x, event.pt.y]);
@@ -160,6 +192,25 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     }
   }
   unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+// A button is named by the virtual key of the hand's own button, as the hook hears it.
+fn mouse_event(message: u32, data: u32) -> Option<Event> {
+  // Which of the two side buttons it is stands in the high word, counting from one.
+  let side = || VK_XBUTTON1 + ((data >> 16) as u16).saturating_sub(1);
+  Some(match message {
+    WM_MOUSEMOVE => Event::Move,
+    WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Event::Wheel,
+    WM_LBUTTONDOWN => Event::Press(VK_LBUTTON),
+    WM_LBUTTONUP => Event::Release(VK_LBUTTON),
+    WM_RBUTTONDOWN => Event::Press(VK_RBUTTON),
+    WM_RBUTTONUP => Event::Release(VK_RBUTTON),
+    WM_MBUTTONDOWN => Event::Press(VK_MBUTTON),
+    WM_MBUTTONUP => Event::Release(VK_MBUTTON),
+    WM_XBUTTONDOWN => Event::Press(side()),
+    WM_XBUTTONUP => Event::Release(side()),
+    _ => return None,
+  })
 }
 
 // The cursor still stands where it did ahead of the move heard here.
@@ -249,6 +300,44 @@ pub fn touched() -> impl Future<Output = ()> + Send {
   async move {
     let _ = next.changed().await;
   }
+}
+
+/// The person's mouse and keyboard held; dropped, they are theirs again.
+pub struct Held(());
+
+impl Drop for Held {
+  fn drop(&mut self) {
+    hold_state().end();
+  }
+}
+
+/// Hold the person's own input once they hold nothing down.
+pub async fn hold() -> Result<Held, Refusal> {
+  let refused = |message| Err(Refusal::coded(Code::PersonActive, message));
+  heard();
+  if !HOOKED.load(Ordering::Acquire) {
+    return refused("The person's mouse and keyboard cannot be held here, so they are not borrowed.");
+  }
+  let until = Instant::now() + LET_GO_MOST;
+  loop {
+    {
+      // Looked at and begun under one lock, so no press is judged in between.
+      let mut hold = hold_state();
+      if !(1..=254).any(|key| !UNRELEASED.contains(&key) && down(key)) {
+        hold.begin(std::time::Instant::now());
+        return Ok(Held(()));
+      }
+    }
+    if Instant::now() >= until {
+      return refused("The person kept a key or a mouse button down.");
+    }
+    sleep(LET_GO_POLL).await;
+  }
+}
+
+/// Resolves where Esc takes a hold back, listening from this call on.
+pub fn taken_back() -> impl Future<Output = ()> + Send {
+  TAKEN_BACK.notified()
 }
 
 /// A full-screen game draws over everything, a notice included, so nothing is borrowed for it.
@@ -350,22 +439,6 @@ fn main_key(name: &str) -> Option<u16> {
 pub fn pointer() -> Option<[i32; 2]> {
   let mut at = POINT { x: 0, y: 0 };
   (unsafe { GetCursorPos(&mut at) } != 0).then_some([at.x, at.y])
-}
-
-/// Take the real pointer to `to` along a path the person can follow, leaving it where something else moves it.
-pub async fn travel(to: [i32; 2]) {
-  let Some(from) = pointer().filter(|from| *from != to) else {
-    return;
-  };
-  let mut at = from;
-  for step in 1..=STEPS {
-    if pointer() != Some(at) {
-      return;
-    }
-    at = [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * step / STEPS);
-    unsafe { SetCursorPos(at[0], at[1]) };
-    sleep(STEP).await;
-  }
 }
 
 /// The window the person has in front, kept while a program is asked to show something: dropped, it gives the
@@ -474,6 +547,8 @@ impl Fronts {
 pub struct Lent {
   keys: Vec<u16>,
   button: Option<(u16, u32)>,
+  /// Where the cursor stood, where it goes back to.
+  home: Option<[i32; 2]>,
 }
 
 impl Lent {
@@ -504,7 +579,17 @@ impl Lent {
     };
     LENT.fetch_add(1, Ordering::AcqRel);
     LENDINGS.fetch_add(1, Ordering::AcqRel);
-    Self { keys, button }
+    Self {
+      keys,
+      button,
+      home: None,
+    }
+  }
+
+  /// Take the cursor back, once the borrowing ends, to where it stands now.
+  pub fn returning(mut self) -> Self {
+    self.home = pointer();
+    self
   }
 }
 
@@ -513,6 +598,10 @@ impl Drop for Lent {
     self.keys.iter().copied().filter(|key| down(*key)).for_each(key_up);
     if let Some((_, up)) = self.button.filter(|(key, _)| down(*key)) {
       button_up(up);
+    }
+    // After the button is up, so nothing is dragged along.
+    if let Some([x, y]) = self.home {
+      unsafe { SetCursorPos(x, y) };
     }
     // An input from behind still under way goes on from where the borrowing left the cursor.
     if let Some(cursor) = pointer() {

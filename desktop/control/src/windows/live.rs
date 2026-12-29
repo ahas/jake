@@ -149,7 +149,6 @@ impl Windows {
           Some(pressed) => pressed,
           None => {
             self.glide(controller, first, true).await;
-            borrow::travel(first).await;
             hand::move_to(first);
             hand::paced().await;
             hand::Pressed::new(Button::Left)

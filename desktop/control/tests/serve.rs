@@ -60,6 +60,10 @@ struct Pc {
   unmoved: Arc<AtomicBool>,
   /// Lets typed `held` end.
   release: Arc<Notify>,
+  /// Whether the person holds a key down past every wait for them to let go.
+  pressing: Arc<AtomicBool>,
+  /// Whether their mouse and keyboard are held now.
+  held: Arc<AtomicBool>,
   /// When the person's hand last moved; long ago where it never did.
   moved: Arc<Mutex<Option<Instant>>>,
   orders: Arc<Mutex<Option<mpsc::UnboundedReceiver<Order>>>>,
@@ -303,6 +307,7 @@ impl Hands for Pc {
   }
 
   async fn borrow(&self, key: &str, _: &str, input: &Input) -> Result<(), Refusal> {
+    assert!(self.held.load(Ordering::Relaxed), "borrowed without a hold");
     self.note(format!("{key} borrows"));
     let held = matches!(input, Input::Stroke { .. });
     if held || matches!(input, Input::Type { text } if text == "real-hang") {
@@ -380,13 +385,36 @@ impl Cursors for Pc {
   }
 }
 
+struct Held(Arc<AtomicBool>);
+
+impl Drop for Held {
+  fn drop(&mut self) {
+    self.0.store(false, Ordering::Relaxed);
+  }
+}
+
 impl Person for Pc {
+  type Held = Held;
+
   fn still_for(&self) -> Duration {
     self.moved.lock().unwrap().map_or(Duration::from_secs(60), |at| at.elapsed())
   }
 
-  // `notify_waiters` reaches a `Notified` from its making on, polled or not.
+  // The same word as `taken_back`'s: any input of theirs here, Esc there.
   fn touched(&self) -> impl Future<Output = ()> + Send {
+    self.person.notified()
+  }
+
+  async fn hold(&self) -> Result<Held, Refusal> {
+    if self.pressing.load(Ordering::Relaxed) {
+      return Err(Refusal::coded(Code::PersonActive, "held down"));
+    }
+    self.held.store(true, Ordering::Relaxed);
+    Ok(Held(Arc::clone(&self.held)))
+  }
+
+  // `notify_waiters` reaches a `Notified` from its making on, polled or not.
+  fn taken_back(&self) -> impl Future<Output = ()> + Send {
     self.person.notified()
   }
 }
@@ -573,16 +601,29 @@ async fn a_caller_that_leaves_has_its_action_stopped() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_real_keyboard_goes_to_one_controller_and_back_at_the_persons_touch() {
+async fn the_real_keyboard_goes_to_one_controller_and_back_at_the_persons_esc() {
   let app = app_on(kept("borrow"));
-  let first = app.send(request("a", typing("one", &["real-hang", "real"]))).await;
+  let hangs = typing("one", &["real-hang", "real"]);
+  let first = app.send(request("a", hangs.clone())).await;
   app.pc.until("a borrows").await;
   assert_eq!(app.ask("b", typing("two", &["real"])).await["code"], "borrow-busy");
 
   app.pc.person.notify_waiters();
   assert_eq!(answer(first).await["code"], "person-active");
   assert_eq!(app.pc.did(), ["a borrows", "a halted", "returned"]);
+  assert!(!app.pc.held.load(Ordering::Relaxed));
   assert_eq!(app.ask("b", typing("two", &["real"])).await["ok"], true);
+
+  // Ten seconds give it back too, and so does a cut.
+  app.ask("b", json!([{ "kind": "done" }])).await;
+  assert_eq!(app.ask("a", hangs.clone()).await["code"], "person-active");
+  assert!(!app.pc.held.load(Ordering::Relaxed));
+  let cut = app.send(request("a", hangs)).await;
+  app.pc.until("a borrows").await;
+  tokio::time::sleep(Duration::from_secs(1)).await;
+  app.control.cut_all().await.unwrap();
+  assert_eq!(answer(cut).await["code"], "cut");
+  assert!(!app.pc.held.load(Ordering::Relaxed));
 }
 
 // What window `window` answers to `action`, and what was done for it.
@@ -663,11 +704,15 @@ async fn a_window_the_real_mouse_was_needed_for_takes_it_from_the_first_until_th
   assert_eq!(tried(&app, "three", drag.clone()).await.1, from_behind);
   assert_eq!(tried(&app, "three", drag.clone()).await.1, at_once);
 
-  // The person's hand stops it as it stops any borrowing.
-  *app.pc.moved.lock().unwrap() = Some(Instant::now());
+  // A key the person holds down keeps it theirs, as it does from any borrowing.
+  app.pc.pressing.store(true, Ordering::Relaxed);
   let (answer, did) = tried(&app, "three", drag.clone()).await;
-  assert_eq!((&answer["code"], did.len()), (&json!("person-active"), 0), "{answer}");
-  *app.pc.moved.lock().unwrap() = None;
+  assert_eq!(
+    (&answer["code"], did),
+    (&json!("person-active"), vec!["returned".to_owned()]),
+    "{answer}"
+  );
+  app.pc.pressing.store(false, Ordering::Relaxed);
 
   app.ask("a", json!([{ "kind": "done" }])).await;
   assert_eq!(tried(&app, "three", drag.clone()).await.1, from_behind);
@@ -683,7 +728,7 @@ async fn a_window_the_real_mouse_was_needed_for_takes_it_from_the_first_until_th
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_window_moves_front_or_back_neither_when_another_has_it_nor_under_the_persons_hand() {
+async fn a_window_moves_neither_way_when_another_has_it_nor_goes_back_under_the_persons_hand() {
   let app = app_on(kept("front"));
   app.ask("b", typing("two", &["theirs"])).await;
   for kind in ["front", "back"] {
@@ -693,22 +738,24 @@ async fn a_window_moves_front_or_back_neither_when_another_has_it_nor_under_the_
 
   *app.pc.moved.lock().unwrap() = Some(Instant::now());
   *app.pc.fronted.lock().unwrap() = Some("one".into());
+  app.pc.pressing.store(true, Ordering::Relaxed);
   for kind in ["front", "back"] {
     let refused = app.ask("a", json!([{ "kind": kind, "id": "one" }])).await;
     assert_eq!(refused["code"], "person-active", "{kind} {refused}");
   }
   assert!(app.pc.moved_windows.lock().unwrap().is_empty());
+  app.pc.pressing.store(false, Ordering::Relaxed);
 
   // A window the person does not have in front goes back while they work.
   assert_eq!(app.ask("a", json!([{ "kind": "back", "id": "game" }])).await["ok"], true);
-  *app.pc.moved.lock().unwrap() = None;
+  // The front is brought while they move too: their input is held for it.
   let fronted = app.ask("a", json!([{ "kind": "front", "id": "one" }])).await;
   assert_eq!((&fronted["ok"], &fronted["window"]["id"]), (&json!(true), &json!("one")), "{fronted}");
   assert_eq!(*app.pc.moved_windows.lock().unwrap(), ["a lowers game", "a fronts one"]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stroke_stops_at_the_persons_touch() {
+async fn a_stroke_stops_at_the_persons_esc() {
   let app = app_on(kept("stroke"));
   let points = json!([{ "x": 1, "y": 1 }, { "x": 9, "y": 9 }]);
   let actions = json!([{ "kind": "window", "id": "one" }, { "kind": "stroke", "points": points }]);
@@ -815,14 +862,12 @@ async fn a_yes_on_the_panel_presses_once_and_none_where_the_page_changed() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_panel_yes_waits_for_the_hand_to_rest_and_borrows_where_the_click_was_dropped() {
+async fn a_panel_yes_borrows_at_once_where_the_click_was_dropped() {
   let app = app_on(kept("panel-borrow"));
   *app.pc.check.lock().unwrap() = Some("page".into());
   app.ask("a", json!([{ "kind": "window", "id": "two" }])).await;
   let (id, _) = app.control.standing().checks[0].clone();
   app.pc.dropped.store(true, Ordering::Relaxed);
-  // The hand has just pressed the panel's button.
-  *app.pc.moved.lock().unwrap() = Some(Instant::now());
   app.control.obey(Order::Approve { id }).await.unwrap();
   assert_eq!(app.pc.did()[1..], ["a clicks", "a borrows", "returned"]);
 }
@@ -840,7 +885,7 @@ async fn a_yes_is_kept_while_nothing_was_pressed_and_spent_once_a_click_may_have
   app.ask("a", json!([{ "kind": "done" }])).await;
 
   app.pc.dropped.store(true, Ordering::Relaxed);
-  *app.pc.moved.lock().unwrap() = Some(Instant::now());
+  app.pc.pressing.store(true, Ordering::Relaxed);
   assert_eq!(app.ask("b", yes.clone()).await["code"], "person-active");
   tokio::time::sleep(Duration::from_secs(5)).await;
   assert_eq!(app.ask("b", yes).await["ok"], false);

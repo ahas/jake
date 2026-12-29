@@ -252,7 +252,9 @@ fn run(
         let _ = ordered.send(order);
       }
     } else if message.hwnd.is_null() && message.message == WM_TIMER {
-      cursors.step();
+      if !panel.expired(message.wParam) {
+        cursors.step();
+      }
     } else {
       unsafe {
         TranslateMessage(&message);

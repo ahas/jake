@@ -116,6 +116,7 @@ struct Words {
   borrowing: String,
   borrowing_hint: String,
   watching: String,
+  watching_hint: String,
   /// What the person's own remote debugging switch opens.
   debugging: Vec<String>,
 }
@@ -145,8 +146,12 @@ pub fn colour(at: usize) -> u32 {
 
 /// What the notice says while the controller named `label` borrows the mouse and keyboard, and what stops it.
 pub fn borrowing(label: &str, watching: bool) -> (String, &'static str) {
-  let words = if watching { &WORDS.watching } else { &WORDS.borrowing };
-  (words.replace("{name}", label), WORDS.borrowing_hint.as_str())
+  let (words, hint) = if watching {
+    (&WORDS.watching, &WORDS.watching_hint)
+  } else {
+    (&WORDS.borrowing, &WORDS.borrowing_hint)
+  };
+  (words.replace("{name}", label), hint.as_str())
 }
 
 /// How the panel's words are set.
