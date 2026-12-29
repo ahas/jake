@@ -279,10 +279,6 @@ pub trait Person {
   /// How long the person's own mouse and keyboard have been still.
   fn still_for(&self) -> Duration;
 
-  /// Resolves at the person's next own input, never at input this program makes; it listens from the call on,
-  /// before it is first polled.
-  fn touched(&self) -> impl Future<Output = ()> + Send;
-
   /// Hold the person's own mouse and keyboard for one action, once they hold no key or button down. Input this
   /// program makes passes, and after ten seconds theirs does too.
   fn hold(&self) -> impl Future<Output = Result<Self::Held, Refusal>> + Send;
@@ -453,10 +449,6 @@ impl Person for Unsupported {
 
   fn still_for(&self) -> Duration {
     Duration::ZERO
-  }
-
-  async fn touched(&self) {
-    std::future::pending().await
   }
 
   async fn hold(&self) -> Result<(), Refusal> {

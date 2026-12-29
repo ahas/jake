@@ -542,14 +542,15 @@ implements and the rules every system shares; Windows is the one implemented, an
   when the controller leaves, unless they have used the mouse or keyboard since. `back` sends a window behind
   the others without taking the keyboard, and is refused `person-active` for the window in front while the
   person's hand moved within three seconds.
-- **A live call** (`live`, on a request of no actions) keeps its connection. It begins only once the person's
-  mouse and keyboard have been still for three seconds, and holds nothing of theirs: the chosen window's turn, a
-  borrowing under the notice and the window in front come first, then pictures of the whole monitor, at most two
-  unacknowledged, while the caller sends inputs, `front` and `back`, their places in the picture's pixels. It
-  ends at the person's first input, a cut, a lock, `end`, its seconds running out, the connection closing, or no
-  `seen` or `act` for 5 seconds after the first picture and 10 after that. The button comes up, the notice goes
-  and, where the caller is still there, the last line answers with the screen as it stands.
-  - The notice says the screen is being watched and that any input of theirs stops it. The monitor of the window
+- **A live call** (`live`, on a request of no actions) keeps its connection while the person goes on using the
+  PC: the chosen window's turn, a borrowing under the notice and the window in front come first, then pictures
+  of the whole monitor, at most two unacknowledged, while the caller sends inputs, `front` and `back`, their
+  places in the picture's pixels. Their mouse and keyboard are held only while an act moves the real ones or a
+  stroke holds its button, on the terms of a borrowed action; 10 seconds of one hold let go of the button and
+  the call goes on. It ends at Esc during a hold, a cut, a lock, `end`, its seconds running out, the connection
+  closing, or no `seen` or `act` for 5 seconds after the first picture and 10 after that. The button comes up,
+  the notice goes and, where the caller is still there, the last line answers with the screen as it stands.
+  - The notice says the screen is being watched. The monitor of the window
     in front is captured until the controller leaves, without the program's own drawings, and its pictures are
     kept nowhere.
   - A press on a dialog or a menu counts as one on its program's window, the taskbar and the desktop as one

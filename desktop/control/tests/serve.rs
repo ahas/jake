@@ -318,6 +318,8 @@ impl Hands for Pc {
   }
 
   async fn steer(&self, key: &str, input: &Input) -> Result<(), Refusal> {
+    let held = self.held.load(Ordering::Relaxed);
+    assert!(held || matches!(input, Input::Release), "steered without a hold");
     let at = |spot: &Spot| match spot {
       Spot::Point { x, y } => format!("{x},{y}"),
       other => format!("{other:?}"),
@@ -398,11 +400,6 @@ impl Person for Pc {
 
   fn still_for(&self) -> Duration {
     self.moved.lock().unwrap().map_or(Duration::from_secs(60), |at| at.elapsed())
-  }
-
-  // The same word as `taken_back`'s: any input of theirs here, Esc there.
-  fn touched(&self) -> impl Future<Output = ()> + Send {
-    self.person.notified()
   }
 
   async fn hold(&self) -> Result<Held, Refusal> {
@@ -1241,18 +1238,21 @@ async fn nothing_of_the_screen_is_sent_where_the_notice_cannot_show() {
 
 #[tokio::test(start_paused = true)]
 async fn however_a_watching_ends_the_button_comes_up_and_the_real_hand_goes_back() {
-  for way in ["touch", "gone", "silence", "end"] {
+  for way in ["esc", "gone", "silence", "end"] {
     let app = app_on(kept(&format!("live-{way}")));
+    // The watching begins while the person is at work.
+    *app.pc.moved.lock().unwrap() = Some(Instant::now());
     let mut stream = watch(&app, "a").await;
     let first = heard(&mut stream).await;
     assert_eq!((&first["live"], &first["n"]), (&json!("frame"), &json!(1)), "{first}");
     act(&mut stream, 1, stroke(&[[10, 10], [20, 10]], true)).await;
     assert!(did(&mut stream).await["code"].is_null());
     assert!(app.pc.down.load(Ordering::Relaxed));
+    assert!(app.pc.held.load(Ordering::Relaxed), "{way}");
 
     let began = Instant::now();
     match way {
-      "touch" => {
+      "esc" => {
         app.pc.person.notify_waiters();
         assert_eq!(last(&mut stream).await["code"], "person-active");
       }
@@ -1271,11 +1271,35 @@ async fn however_a_watching_ends_the_button_comes_up_and_the_real_hand_goes_back
       }
     }
     assert!(!app.pc.down.load(Ordering::Relaxed), "{way}");
+    assert!(!app.pc.held.load(Ordering::Relaxed), "{way}");
     assert!(app.pc.did().contains(&"returned".to_owned()), "{way}");
     app.pc.person.notify_waiters();
     let other = app.ask("b", typing("game", &["real next"])).await;
     assert_eq!(other["ok"], true, "{way}: {other}");
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hold_of_a_watching_lasts_an_act_or_a_held_button_and_ten_seconds_at_most() {
+  let app = app_on(kept("live-hold"));
+  let mut stream = watch(&app, "a").await;
+  heard(&mut stream).await;
+  let held = || app.pc.held.load(Ordering::Relaxed);
+  act(&mut stream, 1, json!({ "kind": "click", "x": 10, "y": 20 })).await;
+  assert!(did(&mut stream).await["code"].is_null());
+  assert!(!held());
+
+  act(&mut stream, 2, stroke(&[[10, 10], [20, 10]], true)).await;
+  assert!(did(&mut stream).await["code"].is_null());
+  for _ in 0..3 {
+    assert!(held() && app.pc.down.load(Ordering::Relaxed));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    say(&mut stream, json!({ "live": "seen", "frame": 1 })).await;
+  }
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  assert!(!held() && !app.pc.down.load(Ordering::Relaxed));
+  act(&mut stream, 3, json!({ "kind": "click", "x": 10, "y": 20 })).await;
+  assert!(did(&mut stream).await["code"].is_null());
 }
 
 #[tokio::test(start_paused = true)]

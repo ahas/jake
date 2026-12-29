@@ -944,8 +944,8 @@ impl<P: Platform> Control<P> {
       tokio::pin!(action);
       let done = tokio::select! {
         biased;
-        () = &mut taken_back => Err("The person took the mouse and keyboard back with Esc"),
-        () = sleep(HOLD_MOST) => Err("The mouse and keyboard went back to the person after ten seconds"),
+        () = &mut taken_back => Err(TAKEN_BACK),
+        () = sleep(HOLD_MOST) => Err(HELD_OUT),
         done = &mut action => Ok(done),
       };
       // Halted while what was lent still stands: it lets go of the keys only once its engine has ended.
@@ -953,8 +953,7 @@ impl<P: Platform> Control<P> {
         Ok(done) => done,
         Err(why) => {
           self.platform.halt(controller.key.as_str()).await;
-          let message = format!("{why}; part of the action may have been done.");
-          Err(Refusal::coded(Code::PersonActive, message))
+          Err(interrupted(why))
         }
       }
     };
@@ -1301,6 +1300,15 @@ async fn timed<T>(segment: impl Future<Output = T>) -> (T, u64) {
   let began = Instant::now();
   let done = segment.await;
   (done, millis(began.elapsed()))
+}
+
+pub(crate) const TAKEN_BACK: &str = "The person took the mouse and keyboard back with Esc";
+pub(crate) const HELD_OUT: &str = "The mouse and keyboard went back to the person after ten seconds";
+
+// An action their taking back cut short.
+pub(crate) fn interrupted(why: &str) -> Refusal {
+  let message = format!("{why}; part of the action may have been done.");
+  Refusal::coded(Code::PersonActive, message)
 }
 
 pub(crate) fn person_active() -> Refusal {

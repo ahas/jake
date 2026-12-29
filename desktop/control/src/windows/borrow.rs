@@ -294,14 +294,6 @@ pub fn still_for() -> Duration {
   if HOOKED.load(Ordering::Acquire) { heard.borrow().elapsed() } else { Duration::ZERO }
 }
 
-/// Resolves at the person's next own input, listening from this call on.
-pub fn touched() -> impl Future<Output = ()> + Send {
-  let mut next = heard().subscribe();
-  async move {
-    let _ = next.changed().await;
-  }
-}
-
 /// The person's mouse and keyboard held; dropped, they are theirs again.
 pub struct Held(());
 

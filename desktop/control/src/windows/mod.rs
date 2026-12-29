@@ -1036,10 +1036,6 @@ impl Person for Windows {
     borrow::still_for()
   }
 
-  fn touched(&self) -> impl Future<Output = ()> + Send {
-    borrow::touched()
-  }
-
   async fn hold(&self) -> Result<borrow::Held, Refusal> {
     borrow::hold().await
   }

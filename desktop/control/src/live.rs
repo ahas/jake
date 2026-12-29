@@ -9,14 +9,16 @@ use tokio::io::{
   AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
 use tokio::sync::{Notify, mpsc, watch};
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 use crate::changes::Sending;
+use crate::hold::HOLD_MOST;
 use crate::input::within;
 use crate::level;
 use crate::platform::{Monitor, Platform, Refusal};
 use crate::serve::{
-  Ahead, CLOSE_MOST, Control, REQUEST_MOST, STILL, lent_elsewhere, millis, person_active, refused,
+  Ahead, CLOSE_MOST, Control, HELD_OUT, REQUEST_MOST, STILL, TAKEN_BACK, interrupted, lent_elsewhere,
+  millis, person_active, refused,
 };
 use crate::wire::{
   Action, Answer, Code, Controller, Input, Live, Lived, PcLine, Request, Spot, Took, ToolLine,
@@ -73,7 +75,7 @@ struct Watched {
 enum End {
   /// The caller closed the connection.
   Gone,
-  /// The person, a cut or the lock.
+  /// The person's Esc, a cut or the lock.
   Barred(Refusal),
   /// The caller said so, or what refused the watching.
   Done(Result<(), Refusal>),
@@ -158,10 +160,10 @@ impl<P: Platform> Control<P> {
     };
     tokio::pin!(writing);
     let end = {
-      let touched = self.platform.touched();
+      let taken_back = self.platform.taken_back();
       tokio::select! {
         biased;
-        () = touched => End::Barred(person_active()),
+        () = taken_back => End::Barred(interrupted(TAKEN_BACK)),
         refusal = self.barred(key) => End::Barred(refusal),
         end = &mut listening => end,
         _ = &mut writing => End::Gone,
@@ -260,16 +262,15 @@ impl<P: Platform> Control<P> {
     if !self.registry.borrow(key) {
       return Err(lent_elsewhere());
     }
-    if self.platform.still_for() < STILL {
-      return Err(person_active());
-    }
     watched.noticed.store(true, Ordering::Relaxed);
     if let Err(refusal) = self.platform.borrowing(controller, true).await {
       watched.noticed.store(false, Ordering::Relaxed);
       return Err(refusal);
     }
+    let held = self.platform.hold().await?;
     self.platform.unminimize(&window).await?;
     self.platform.front(key, &window).await?;
+    drop(held);
     self.frame(request, watched).await?;
     watched.started.notify_one();
     Ok(())
@@ -419,7 +420,10 @@ impl<P: Platform> Control<P> {
     let mut stops = watched.stops.subscribe();
     let mut waiting = VecDeque::new();
     let mut ahead = None;
+    // The person's input, held while an act has the real hand or a stroke its button, and until when.
+    let mut grip: Option<(P::Held, Instant)> = None;
     loop {
+      let until = grip.as_ref().map(|(_, until)| *until);
       let act = match waiting.pop_front() {
         Some(act) => act,
         None => tokio::select! {
@@ -429,11 +433,30 @@ impl<P: Platform> Control<P> {
             if let Err(refusal) = self.lift(key, watched).await {
               return refusal;
             }
+            grip = None;
+            continue;
+          }
+          () = expired(until) => {
+            if let Err(refusal) = self.lift(key, watched).await {
+              return refusal;
+            }
+            grip = None;
             continue;
           }
           Some(act) = acts.recv() => act,
         },
       };
+      if grip.is_none() && takes_hand(&act.action) {
+        let began = Instant::now();
+        match self.platform.hold().await {
+          Ok(held) => grip = Some((held, Instant::now() + HOLD_MOST)),
+          Err(refusal) => {
+            watched.did(act.id, began, Some(refusal));
+            continue;
+          }
+        }
+      }
+      let until = grip.as_ref().map(|(_, until)| *until);
       *locked(&watched.under) = Some((act.id, Instant::now()));
       let came = act.stops;
       let stopped = async {
@@ -442,6 +465,7 @@ impl<P: Platform> Control<P> {
       let done = tokio::select! {
         biased;
         () = stopped => None,
+        () = expired(until) => Some(Err(interrupted(HELD_OUT))),
         done = self.work(request, watched, act, &mut acts, &mut waiting, &mut ahead) => Some(done),
       };
       let Some((id, began)) = locked(&watched.under).take() else {
@@ -470,6 +494,9 @@ impl<P: Platform> Control<P> {
             return refusal;
           }
         }
+      }
+      if locked(&watched.down).is_none() {
+        grip = None;
       }
     }
   }
@@ -508,6 +535,9 @@ impl<P: Platform> Control<P> {
         *ahead = None;
         self.open_window(&id).await?;
         self.hold(controller, &id)?;
+        if self.platform.still_for() < STILL && self.platform.in_front(&id) {
+          return Err(person_active());
+        }
         self.platform.back(key, &id).await
       }
       _ => Err(Refusal::plain("A live call acts by an input, front or back.")),
@@ -652,6 +682,23 @@ impl<P: Platform> Control<P> {
       }
     }
     Ok(())
+  }
+}
+
+// Whether the act moves or presses the real mouse, the keyboard or the front.
+fn takes_hand(action: &Action) -> bool {
+  match action {
+    Action::Input(input) => !matches!(input, Input::Release),
+    Action::Front { .. } => true,
+    _ => false,
+  }
+}
+
+// Resolves once a hold has run its time; never where nothing is held.
+async fn expired(until: Option<Instant>) {
+  match until {
+    Some(until) => sleep_until(until).await,
+    None => std::future::pending().await,
   }
 }
 
