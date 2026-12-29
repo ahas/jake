@@ -415,7 +415,7 @@ impl Windows {
 
   // The real mouse held along the points, none of which lies outside the window.
   async fn stroke(&self, controller: &str, open: &windows::Open, input: &Input) -> Result<(), Unperformed> {
-    let places = self.places(controller, open, input, false).map_err(Unperformed::Refused)?;
+    let places = self.places(controller, open, input, true).map_err(Unperformed::Refused)?;
     let [left, top, ..] = windows::bounds(open.hwnd);
     locked(&self.focus).remove(controller);
     locked(&self.pointed).remove(controller);

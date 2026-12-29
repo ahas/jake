@@ -538,7 +538,8 @@ implements and the rules every system shares; Windows is the one implemented, an
 - **A stroke** holds the main button along 2 to 200 places, `{"kind": "stroke", "points": [{"x", "y"}, …]}`,
   none outside the window. The button comes up however the stroke ends.
 - **`front` and `back`** take a window's id and its turn. `front` restores a minimized window, brings it to the
-  front under the same hold and notice as a borrowed action and leaves it chosen. `back` sends a window behind
+  front under the same hold and notice as a borrowed action and leaves it chosen; the person's window comes back
+  when the controller leaves, unless they have used the mouse or keyboard since. `back` sends a window behind
   the others without taking the keyboard, and is refused `person-active` for the window in front while the
   person's hand moved within three seconds.
 - **A live call** (`live`, on a request of no actions) keeps its connection. It begins only once the person's

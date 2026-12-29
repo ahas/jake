@@ -118,6 +118,8 @@ impl Windows {
     let Some((&first, &last)) = at.first().zip(at.last()) else {
       return Ok(());
     };
+    // An input from behind meanwhile takes the mouse's moves for no stray cursor.
+    let _lent = borrow::Lent::new(input);
     match input {
       Input::Move { .. } => {
         self.glide(controller, first, false).await;
