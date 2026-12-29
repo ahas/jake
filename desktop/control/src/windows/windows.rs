@@ -233,6 +233,30 @@ pub fn covering(hwnd: u64) -> Option<(HMONITOR, [i32; 4])> {
   (listed == Some(Listed::Overlay)).then_some((monitor, area))
 }
 
+/// The number the window list gives the monitor nearest the window, the monitor and its top left corner.
+pub fn monitor_of(hwnd: u64) -> Result<(u32, HMONITOR, [i32; 2]), Refusal> {
+  let monitor = unsafe { MonitorFromWindow(handle(hwnd), MONITOR_DEFAULTTONEAREST) };
+  let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+  info.cbSize = size_of::<MONITORINFO>() as u32;
+  if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+    return Err(Refusal::plain("The monitor does not tell where it lies."));
+  }
+  Ok((number(&monitors(), monitor), monitor, [info.rcMonitor.left, info.rcMonitor.top]))
+}
+
+fn monitors() -> Vec<HMONITOR> {
+  let mut monitors: Vec<HMONITOR> = Vec::new();
+  unsafe {
+    let into = (&raw mut monitors) as LPARAM;
+    EnumDisplayMonitors(null_mut(), null(), Some(collect_monitor), into);
+  }
+  monitors
+}
+
+fn number(monitors: &[HMONITOR], monitor: HMONITOR) -> u32 {
+  monitors.iter().position(|one| *one == monitor).map_or(1, |at| at as u32 + 1)
+}
+
 /// The inside of the window, apart from its frame, as left, top, right and bottom on the screen.
 pub fn inside(hwnd: u64) -> [i32; 4] {
   let hwnd = handle(hwnd);
@@ -340,6 +364,22 @@ fn process(pid: u32) -> Process {
   found
 }
 
+/// Why a press on a window of this process is the person's alone, where it is.
+pub fn barred(pid: u32) -> Option<level::Bar> {
+  let (engine, shell) = levels();
+  level::bar(process(pid).token, engine, shell)
+}
+
+/// The process of the window.
+pub fn pid(hwnd: u64) -> u32 {
+  process_of(hwnd)
+}
+
+/// The process of the desktop shell.
+pub fn shell_pid() -> u32 {
+  process_of(unsafe { GetShellWindow() } as usize as u64)
+}
+
 /// Ends every program running from one of `folders`.
 pub fn end_programs_in(folders: &[PathBuf]) {
   let lower = |path: &Path| path.to_string_lossy().to_lowercase();
@@ -445,12 +485,8 @@ fn shown(window: HWND) -> bool {
 pub fn list() -> Result<Vec<Open>, Refusal> {
   refuse_on_secure_desktop()?;
   let mut handles: Vec<u64> = Vec::new();
-  let mut monitors: Vec<HMONITOR> = Vec::new();
-  unsafe {
-    EnumWindows(Some(collect_window), (&raw mut handles) as LPARAM);
-    let into = (&raw mut monitors) as LPARAM;
-    EnumDisplayMonitors(null_mut(), null(), Some(collect_monitor), into);
-  }
+  unsafe { EnumWindows(Some(collect_window), (&raw mut handles) as LPARAM) };
+  let monitors = monitors();
   let (engine, shell) = levels();
   let mut above: Vec<[i32; 4]> = Vec::new();
   let mut list = Vec::new();
@@ -467,7 +503,7 @@ pub fn list() -> Result<Vec<Open>, Refusal> {
     if !minimized {
       above.push(bounds);
     }
-    let monitor = monitors.iter().position(|one| *one == monitor).map_or(1, |at| at as u32 + 1);
+    let monitor = number(&monitors, monitor);
     let popup = unsafe { GetWindow(window, GW_ENABLEDPOPUP) };
     let blocked_by = (!popup.is_null() && popup != window && disabled(window)).then(|| self::title(popup));
     let process = process(pid);

@@ -1,0 +1,191 @@
+// A watched screen on Windows: the monitor's picture, the real mouse and keyboard at places of the desktop, and
+// the window a press there reaches.
+
+use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+use super::{Windows, borrow, hand, input, locked, screen, windows};
+use crate::listed::{Hit, Named, Reached, Unreached, desktop, reached};
+use crate::platform::{Monitor, Refusal, Unperformed};
+use crate::wire::{Button, Code, Input, Spot, Window};
+
+/// What the taskbar and the desktop are taken as.
+const DESK: &str = "desktop";
+
+fn foreground() -> u64 {
+  unsafe { GetForegroundWindow() as usize as u64 }
+}
+
+// The listed window in front, or the nearest one that owns it.
+fn front() -> Result<Option<Window>, Refusal> {
+  let mut open = windows::list()?;
+  let chain = input::owners(unsafe { GetForegroundWindow() });
+  let at = chain.iter().find_map(|&hwnd| open.iter().position(|one| one.hwnd == hwnd));
+  Ok(at.map(|at| open.swap_remove(at).window))
+}
+
+impl Windows {
+  // The monitor of the window in front, or of `window` where no program's is.
+  pub(super) async fn watched(&self, controller: &str, window: &str) -> Result<Monitor, Refusal> {
+    windows::refuse_on_secure_desktop()?;
+    let ahead = foreground();
+    let none = ahead == 0 || windows::pid(ahead) == std::process::id() || desktop(&windows::class(ahead));
+    let hwnd = if none { windows::parse(window)?.0 } else { ahead };
+    let (number, monitor, origin) = windows::monitor_of(hwnd)?;
+    let feed = self.streams.monitor(controller, monitor as usize, || self.screen.unseen()).await?;
+    let unread = || Refusal::plain("The screen's picture cannot be read.");
+    let picture = feed.first().await.ok_or_else(unread)?;
+    let pointer = borrow::pointer().ok_or_else(|| Refusal::plain("Where the mouse is cannot be read."))?;
+    Ok(Monitor {
+      number,
+      picture,
+      origin,
+      pointer,
+      front: front()?,
+    })
+  }
+
+  pub(super) async fn pressed_at(&self, at: [i32; 2]) -> Result<String, Refusal> {
+    windows::refuse_on_secure_desktop()?;
+    let own = std::process::id();
+    let mut chain = input::chain_at(at);
+    if chain.first().is_some_and(|&hwnd| windows::pid(hwnd) == own) {
+      // No cursor answers to an empty key: the panel alone moves off the place.
+      self.glide("", at, false).await;
+      chain = input::chain_at(at);
+    }
+    let Some(&top) = chain.first() else {
+      return Err(Refusal::plain("No window takes a press there."));
+    };
+    let listed: Vec<Named> = windows::list()?
+      .iter()
+      .map(|one| Named {
+        hwnd: one.hwnd,
+        pid: one.pid,
+        bar: one.bar,
+      })
+      .collect();
+    let class = windows::class(top);
+    let pid = windows::pid(top);
+    let hit = Hit {
+      chain: &chain,
+      class: &class,
+      pid,
+      bar: windows::barred(pid),
+    };
+    match reached(hit, &listed, foreground(), own, windows::shell_pid()) {
+      Ok(Reached::Desktop) => Ok(DESK.to_owned()),
+      Ok(Reached::Window(hwnd)) => Ok(windows::id(hwnd, windows::pid(hwnd))),
+      Err(Unreached::Barred(bar)) => Err(Refusal::coded(Code::Elevated, bar.message())),
+      Err(Unreached::Ours) => Err(Refusal::plain("Nothing presses this program's own windows.")),
+      Err(Unreached::Nobody) => Err(Refusal::plain("No window that can be named takes a press there.")),
+    }
+  }
+
+  pub(super) async fn hand(&self, controller: &str, input: &Input) -> Result<(), Refusal> {
+    windows::refuse_on_secure_desktop()?;
+    if matches!(input, Input::Release) {
+      locked(&self.held).remove(controller);
+      return Ok(());
+    }
+    // What was read before holds no longer, and which window it was of is not told here.
+    if !locked(&self.held).contains_key(controller) {
+      locked(&self.kept).clear();
+      locked(&self.focus).remove(controller);
+      locked(&self.pointed).remove(controller);
+    }
+    if matches!(input, Input::Type { .. } | Input::Keys { .. }) {
+      return self.keyboard(controller, input).await;
+    }
+    let at = input
+      .spots()
+      .into_iter()
+      .map(|spot| match spot {
+        Spot::Point { x, y } => Ok([*x, *y]),
+        Spot::Control(_) | Spot::Named { .. } => {
+          Err(Refusal::plain("A watched screen's places are named by x and y."))
+        }
+      })
+      .collect::<Result<Vec<_>, _>>()?;
+    let Some((&first, &last)) = at.first().zip(at.last()) else {
+      return Ok(());
+    };
+    match input {
+      Input::Move { .. } => {
+        self.glide(controller, first, false).await;
+        hand::move_to(first);
+      }
+      Input::Click { button, count, .. } => {
+        self.glide(controller, first, true).await;
+        hand::move_to(first);
+        hand::click(*button, *count).await;
+      }
+      Input::Wheel { dx, dy, .. } => {
+        self.glide(controller, first, false).await;
+        hand::move_to(first);
+        hand::paced().await;
+        hand::wheel(*dx, *dy);
+      }
+      Input::Drag { .. } => {
+        self.glide(controller, first, true).await;
+        hand::move_to(first);
+        hand::paced().await;
+        let _pressed = hand::Pressed::new(Button::Left);
+        self.follow(controller, last);
+        hand::trace(&at).await;
+      }
+      Input::Stroke { hold, .. } => {
+        let held = locked(&self.held).remove(controller);
+        // A stroke that goes on from a held one waits for nothing, so that the line runs on.
+        let pressed = match held {
+          Some(pressed) => pressed,
+          None => {
+            self.glide(controller, first, true).await;
+            borrow::travel(first).await;
+            hand::move_to(first);
+            hand::paced().await;
+            hand::Pressed::new(Button::Left)
+          }
+        };
+        // A held button is the next stroke's or a release's to lift, however this one ends.
+        let _lifted = if *hold {
+          locked(&self.held).insert(controller.to_owned(), pressed);
+          None
+        } else {
+          Some(pressed)
+        };
+        self.follow(controller, last);
+        hand::trace(&at).await;
+      }
+      Input::Release | Input::Type { .. } | Input::Keys { .. } => {}
+    }
+    Ok(())
+  }
+
+  // The controller's cursor and the panel make way for a mouse already on its way.
+  fn follow(&self, controller: &str, at: [i32; 2]) {
+    let key = controller.to_owned();
+    self.screen.send(screen::Command::Glide {
+      key,
+      at,
+      press: false,
+      done: None,
+    });
+  }
+
+  // Text and shortcuts go to the window in front.
+  async fn keyboard(&self, controller: &str, keyed: &Input) -> Result<(), Refusal> {
+    let none = || Refusal::plain("No window is in front to type into.");
+    let open = input::target(&front()?.ok_or_else(none)?.id)?;
+    // Dropped last, after the engine that types for it.
+    let _lent = borrow::Lent::new(keyed);
+    let done = match keyed {
+      Input::Type { text } => self.type_real(controller, &open, text).await,
+      Input::Keys { keys } => self.press_real(controller, &open, keys).await,
+      _ => Ok(()),
+    };
+    done.map_err(|not| match not {
+      Unperformed::Refused(refusal) => refusal,
+      Unperformed::NeedsRealInput => Refusal::plain("The real keyboard did not reach the window."),
+    })
+  }
+}

@@ -324,7 +324,7 @@ impl Panel {
   }
 
   /// Put the notice up over the monitor the person's pointer is on; whether it is on the screen.
-  pub fn borrowing(&mut self, label: &str) -> bool {
+  pub fn borrowing(&mut self, label: &str, watching: bool) -> bool {
     let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     let Some(window) = Window::new(style) else {
       return false;
@@ -333,7 +333,7 @@ impl Panel {
     unsafe { GetCursorPos(&mut pointer) };
     let scale = screen::scale_at([pointer.x, pointer.y]);
     let area = monitor_area(pointer);
-    let (words, hint) = borrowing(label);
+    let (words, hint) = borrowing(label, watching);
     let Some(picture) = draw::notice(&words, hint, scale, &screen::Gdi) else {
       return false;
     };

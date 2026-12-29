@@ -9,6 +9,7 @@ mod folder;
 mod hand;
 mod host;
 mod input;
+mod live;
 mod overlay;
 mod panel;
 pub mod pipe;
@@ -44,7 +45,7 @@ use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
 use crate::platform::{
   Contents, Cursors, Desktop, Effect, Hands, Monitor, Opened, Person, Pictures, Reading, Refusal, Screen,
-  Sent, Unperformed, unsupported,
+  Sent, Unperformed,
 };
 use crate::tabs;
 use crate::wire::{Button, Code, Controller, Element, Input, Rect, Spot, Target, Window};
@@ -76,6 +77,8 @@ pub struct Windows {
   browsers: browser::Browsers,
   screen: screen::Screen,
   fronts: borrow::Fronts,
+  /// The button each controller's held stroke left down.
+  held: Mutex<HashMap<String, hand::Pressed>>,
   /// The last read of a window by each controller, keyed by the two, reused while the window looks as it did.
   kept: Mutex<HashMap<(String, String), Kept<Read>>>,
   /// The window and controls each controller was last answered: an input names a control by its id.
@@ -107,6 +110,7 @@ impl Windows {
   }
 
   fn forget(&self, controller: &str) {
+    locked(&self.held).remove(controller);
     self.engines.stop(controller);
     self.streams.forget(controller);
     // The judge's reads go too, so none is left behind for a window nobody works any more.
@@ -734,8 +738,8 @@ impl Screen for Windows {
     self.feed(window, hwnd).await?.still(since).await
   }
 
-  async fn desk(&self, _: &str, _: &str) -> Result<Monitor, Refusal> {
-    Err(unsupported())
+  async fn desk(&self, controller: &str, window: &str) -> Result<Monitor, Refusal> {
+    self.watched(controller, window).await
   }
 
   async fn pictures(&self, controller: &str, window: &str, whole: bool) -> Result<Pictures, Refusal> {
@@ -820,12 +824,12 @@ impl Hands for Windows {
     })
   }
 
-  async fn steer(&self, _: &str, _: &Input) -> Result<(), Refusal> {
-    Err(unsupported())
+  async fn steer(&self, controller: &str, input: &Input) -> Result<(), Refusal> {
+    self.hand(controller, input).await
   }
 
-  async fn under(&self, _: [i32; 2]) -> Result<String, Refusal> {
-    Err(unsupported())
+  async fn under(&self, at: [i32; 2]) -> Result<String, Refusal> {
+    self.pressed_at(at).await
   }
 
   async fn halt(&self, controller: &str) {
@@ -875,11 +879,15 @@ impl Cursors for Windows {
   }
 
   // Nothing is borrowed before the person can see that it is.
-  async fn borrowing(&self, controller: &Controller, _: bool) -> Result<(), Refusal> {
+  async fn borrowing(&self, controller: &Controller, watching: bool) -> Result<(), Refusal> {
     borrow::refuse_on_full_screen()?;
     let (shown, on_screen) = oneshot::channel();
     let label = controller.label.clone();
-    self.screen.send(screen::Command::Borrowing { label, shown });
+    self.screen.send(screen::Command::Borrowing {
+      label,
+      watching,
+      shown,
+    });
     if matches!(timeout(DRAWN_MOST, on_screen).await, Ok(Ok(true))) {
       return Ok(());
     }

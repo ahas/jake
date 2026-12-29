@@ -1,7 +1,7 @@
 // One Windows Graphics Capture stream per window, shared by every controller; its pictures never leave the PC.
 // A window that covers a monitor is pictured as that monitor, which shows what lies under it too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -80,8 +80,12 @@ struct Stream {
   control: CaptureControl<Reader, Failure>,
   /// The monitor pictured in the window's place.
   monitor: Option<usize>,
+  /// Who watches, of a stream that is a monitor's own.
+  watchers: HashSet<String>,
   /// Dropped with the stream, which ends the watch on a covering window.
   _watched: Option<mpsc::Sender<()>>,
+  /// Keeps the program's drawings out of a monitor's own stream.
+  _unseen: Option<Unseen>,
 }
 
 #[derive(Default)]
@@ -167,7 +171,23 @@ fn start(hwnd: u64, monitor: Option<usize>, unseen: Option<Unseen>) -> Result<St
     feed,
     control,
     monitor,
+    watchers: HashSet::new(),
     _watched,
+    _unseen: None,
+  })
+}
+
+fn start_desk(monitor: usize, unseen: Option<Unseen>) -> Result<Stream, Failure> {
+  let feed = Arc::new(Feed::default());
+  let item = Monitor::from_raw_hmonitor(monitor as *mut std::ffi::c_void);
+  let control = Reader::start_free_threaded(settings(item, &feed)?)?;
+  Ok(Stream {
+    feed,
+    control,
+    monitor: Some(monitor),
+    watchers: HashSet::new(),
+    _watched: None,
+    _unseen: unseen,
   })
 }
 
@@ -206,6 +226,47 @@ impl Streams {
     }
   }
 
+  /// The monitor's own feed for a watching controller, which watches no other from here on. `unseen` is asked
+  /// for where a stream starts.
+  pub async fn monitor(
+    &self,
+    controller: &str,
+    monitor: usize,
+    unseen: impl FnOnce() -> Option<Unseen>,
+  ) -> Result<Arc<Feed>, Refusal> {
+    // No window's id reads like this.
+    let key = format!("monitor {monitor}");
+    {
+      let mut streams = locked(&self.open);
+      leave(&mut streams, controller, Some(&key));
+      if let Some(stream) = streams.get_mut(&key).filter(|stream| !ended(stream)) {
+        stream.watchers.insert(controller.to_owned());
+        return Ok(Arc::clone(&stream.feed));
+      }
+    }
+    let unseen = unseen();
+    let open = Arc::clone(&self.open);
+    let controller = controller.to_owned();
+    let started = tokio::task::spawn_blocking(move || {
+      let mut stream = start_desk(monitor, unseen)?;
+      let mut streams = locked(&open);
+      if let Some(mut old) = streams.remove(&key) {
+        stream.watchers.extend(old.watchers.drain());
+        stop(old);
+      }
+      stream.watchers.insert(controller);
+      let feed = Arc::clone(&stream.feed);
+      streams.insert(key, stream);
+      Ok::<_, Failure>(feed)
+    })
+    .await;
+    match started {
+      Ok(Ok(feed)) => Ok(feed),
+      Ok(Err(error)) => Err(Refusal::plain(format!("The screen's picture cannot be read: {error}."))),
+      Err(error) => Err(Refusal::plain(format!("The screen's picture cannot be read: {error}."))),
+    }
+  }
+
   /// The window's feed where its stream runs.
   pub fn standing(&self, window: &str) -> Option<Arc<Feed>> {
     let streams = locked(&self.open);
@@ -218,6 +279,7 @@ impl Streams {
   /// Drop what the controller last saw, and every stream nobody is left looking at.
   pub fn forget(&self, controller: &str) {
     let mut streams = locked(&self.open);
+    leave(&mut streams, controller, None);
     let unwatched: Vec<String> = streams
       .iter()
       .filter(|(_, stream)| stream.feed.forget(controller))
@@ -226,5 +288,19 @@ impl Streams {
     for window in unwatched {
       streams.remove(&window).into_iter().for_each(stop);
     }
+  }
+}
+
+// Take the controller off every monitor's stream but `kept`, ending those nobody else watches.
+fn leave(streams: &mut HashMap<String, Stream>, controller: &str, kept: Option<&str>) {
+  let unwatched: Vec<String> = streams
+    .iter_mut()
+    .filter(|(key, _)| kept != Some(key.as_str()))
+    .filter_map(|(key, stream)| {
+      (stream.watchers.remove(controller) && stream.watchers.is_empty()).then(|| key.clone())
+    })
+    .collect();
+  for key in unwatched {
+    streams.remove(&key).into_iter().for_each(stop);
   }
 }

@@ -119,6 +119,25 @@ pub fn clicked(input: &Input) -> Option<(u64, String)> {
   parts(id).and_then(|(generation, token)| Some((generation, token?.to_owned())))
 }
 
+/// The top-level window a press at this point of the desktop reaches, with the windows that own it after it.
+pub fn chain_at([x, y]: [i32; 2]) -> Vec<u64> {
+  let top = unsafe { WindowFromPoint(POINT { x, y }) };
+  if top.is_null() {
+    return Vec::new();
+  }
+  owners(unsafe { GetAncestor(top, GA_ROOT) })
+}
+
+/// The window and those that own it, the window first.
+pub fn owners(mut window: HWND) -> Vec<u64> {
+  let mut chain = Vec::new();
+  while !window.is_null() {
+    chain.push(window as usize as u64);
+    window = unsafe { GetWindow(window, GW_OWNER) };
+  }
+  chain
+}
+
 fn shows_at(hwnd: HWND, point: POINT) -> bool {
   let top = unsafe { WindowFromPoint(point) };
   if top.is_null() {
@@ -128,14 +147,8 @@ fn shows_at(hwnd: HWND, point: POINT) -> bool {
 }
 
 // Whether `window` is `owner` or one it owns.
-fn owned_by(mut window: HWND, owner: HWND) -> bool {
-  while !window.is_null() {
-    if window == owner {
-      return true;
-    }
-    window = unsafe { GetWindow(window, GW_OWNER) };
-  }
-  false
+fn owned_by(window: HWND, owner: HWND) -> bool {
+  owners(window).contains(&(owner as usize as u64))
 }
 
 /// Whether the window in front is this one or one it owns.

@@ -529,6 +529,10 @@ implements and the rules every system shares; Windows is the one implemented, an
   ends at the person's first input, a cut, a lock, `end`, its seconds running out, the connection closing, or no
   `seen` or `act` for 5 seconds after the first picture and 10 after that. The button comes up, the notice goes
   and, where the caller is still there, the last line answers with the screen as it stands.
+  - The notice says the screen is being watched. The monitor of the window in front is captured until the
+    controller leaves, without the program's own drawings, and its pictures are kept nowhere.
+  - A press on a dialog or a menu counts as one on its program's window, the taskbar and the desktop as one
+    window, `desktop`; this program's own windows and an elevated program's take none.
   - A press is refused `stale` where the screen around it changed after the picture it was chosen by; a stroke
     that goes on from a held one is not judged so.
   - The window under a press, or in front for typing, is taken beside the chosen one and refused `window-busy`

@@ -65,6 +65,8 @@ pub enum Command {
   Panel(Standing),
   Borrowing {
     label: String,
+    /// Whether the screen is seen too.
+    watching: bool,
     shown: oneshot::Sender<bool>,
   },
   Returned,
@@ -227,8 +229,12 @@ fn run(
             }
             panel.show(standing, |key| cursors.mark(key));
           }
-          Command::Borrowing { label, shown } => {
-            let _ = shown.send(panel.borrowing(&label));
+          Command::Borrowing {
+            label,
+            watching,
+            shown,
+          } => {
+            let _ = shown.send(panel.borrowing(&label, watching));
           }
           Command::Returned => panel.returned(),
           Command::Unseen(more) => unseen(more),
