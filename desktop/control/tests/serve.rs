@@ -27,8 +27,8 @@ use tokio::time::Instant;
 /// Typed text `hang` never ends, `held` ends once released, `real` asks for the real keyboard and `real-hang` never gives it back.
 #[derive(Clone, Default)]
 struct Pc {
-  /// The window the person has in front.
-  fronted: Arc<Mutex<Option<String>>>,
+  /// The window the person chose last.
+  chosen: Arc<Mutex<Option<String>>>,
   /// What was brought to the front or sent behind, apart from what was done in a window.
   moved_windows: Arc<Mutex<Vec<String>>>,
   /// The fronts lent, kept and settled, in order.
@@ -66,8 +66,6 @@ struct Pc {
   pressing: Arc<AtomicBool>,
   /// Whether their mouse and keyboard are held now.
   held: Arc<AtomicBool>,
-  /// When the person's hand last moved; long ago where it never did.
-  moved: Arc<Mutex<Option<Instant>>>,
   orders: Arc<Mutex<Option<mpsc::UnboundedReceiver<Order>>>>,
   /// How often a window was read.
   reads: Arc<AtomicUsize>,
@@ -180,10 +178,6 @@ impl Desktop for Pc {
 
   fn notes(&self, _: &str) -> Vec<String> {
     Vec::new()
-  }
-
-  fn in_front(&self, window: &str) -> bool {
-    self.fronted.lock().unwrap().as_deref() == Some(window)
   }
 }
 
@@ -302,6 +296,11 @@ impl Hands for Pc {
     self.fronts.lock().unwrap().push(format!("{key} settles{held}{last}"));
   }
 
+  async fn release_front(&self, key: &str) {
+    let down = if self.down.load(Ordering::Relaxed) { " down" } else { "" };
+    self.fronts.lock().unwrap().push(format!("{key} releases{down}"));
+  }
+
   async fn front(&self, key: &str, window: &str) -> Result<(), Refusal> {
     self.moved_windows.lock().unwrap().push(format!("{key} fronts {window}"));
     match self.stuck.load(Ordering::Relaxed) {
@@ -332,7 +331,9 @@ impl Hands for Pc {
 
   async fn steer(&self, key: &str, input: &Input) -> Result<(), Refusal> {
     let held = self.held.load(Ordering::Relaxed);
-    assert!(held || matches!(input, Input::Release), "steered without a hold");
+    let free = matches!(input, Input::Release | Input::Wheel { .. });
+    assert!(held || free, "steered without a hold");
+    assert!(!(held && matches!(input, Input::Wheel { .. })), "held for a wheel");
     let at = |spot: &Spot| match spot {
       Spot::Point { x, y } => format!("{x},{y}"),
       other => format!("{other:?}"),
@@ -411,8 +412,8 @@ impl Drop for Held {
 impl Person for Pc {
   type Held = Held;
 
-  fn still_for(&self) -> Duration {
-    self.moved.lock().unwrap().map_or(Duration::from_secs(60), |at| at.elapsed())
+  fn chose(&self, window: &str) -> bool {
+    self.chosen.lock().unwrap().as_deref() == Some(window)
   }
 
   async fn hold(&self) -> Result<Held, Refusal> {
@@ -780,7 +781,7 @@ async fn a_window_the_real_mouse_was_needed_for_takes_it_from_the_first_until_th
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_window_moves_neither_way_when_another_has_it_nor_goes_back_under_the_persons_hand() {
+async fn a_window_moves_neither_way_when_another_has_it_nor_goes_back_once_the_person_chose_it() {
   let app = app_on(kept("front"));
   app.ask("b", typing("two", &["theirs"])).await;
   for kind in ["front", "back"] {
@@ -788,19 +789,18 @@ async fn a_window_moves_neither_way_when_another_has_it_nor_goes_back_under_the_
     assert_eq!(refused["code"], "window-busy", "{kind} {refused}");
   }
 
-  *app.pc.moved.lock().unwrap() = Some(Instant::now());
-  *app.pc.fronted.lock().unwrap() = Some("one".into());
   app.pc.pressing.store(true, Ordering::Relaxed);
-  for kind in ["front", "back"] {
-    let refused = app.ask("a", json!([{ "kind": kind, "id": "one" }])).await;
-    assert_eq!(refused["code"], "person-active", "{kind} {refused}");
-  }
+  let refused = app.ask("a", json!([{ "kind": "front", "id": "one" }])).await;
+  assert_eq!(refused["code"], "person-active", "{refused}");
   assert!(app.pc.moved_windows.lock().unwrap().is_empty());
   app.pc.pressing.store(false, Ordering::Relaxed);
 
-  // A window the person does not have in front goes back while they work.
+  *app.pc.chosen.lock().unwrap() = Some("one".into());
+  let kept = app.ask("a", json!([{ "kind": "back", "id": "one" }])).await;
+  assert_eq!(kept["code"], "person-active", "{kept}");
+  // A window the person did not choose goes back.
   assert_eq!(app.ask("a", json!([{ "kind": "back", "id": "game" }])).await["ok"], true);
-  // The front is brought while they move too: their input is held for it.
+  // The one they chose is still brought forward: their input is held for it.
   let fronted = app.ask("a", json!([{ "kind": "front", "id": "one" }])).await;
   assert_eq!((&fronted["ok"], &fronted["window"]["id"]), (&json!(true), &json!("one")), "{fronted}");
   assert_eq!(*app.pc.moved_windows.lock().unwrap(), ["a lowers game", "a fronts one"]);
@@ -1277,8 +1277,6 @@ async fn nothing_of_the_screen_is_sent_where_the_notice_cannot_show() {
 async fn however_a_watching_ends_the_button_comes_up_and_the_real_hand_goes_back() {
   for way in ["esc", "gone", "silence", "end"] {
     let app = app_on(kept(&format!("live-{way}")));
-    // The watching begins while the person is at work.
-    *app.pc.moved.lock().unwrap() = Some(Instant::now());
     let mut stream = watch(&app, "a").await;
     let first = heard(&mut stream).await;
     assert_eq!((&first["live"], &first["n"]), (&json!("frame"), &json!(1)), "{first}");
@@ -1310,6 +1308,8 @@ async fn however_a_watching_ends_the_button_comes_up_and_the_real_hand_goes_back
     assert!(!app.pc.down.load(Ordering::Relaxed), "{way}");
     assert!(!app.pc.held.load(Ordering::Relaxed), "{way}");
     assert!(app.pc.did().contains(&"returned".to_owned()), "{way}");
+    // The window watched goes back, the button up already.
+    assert!(app.pc.fronts.lock().unwrap().contains(&"a releases".to_owned()), "{way}");
     app.pc.person.notify_waiters();
     let other = app.ask("b", typing("game", &["real next"])).await;
     assert_eq!(other["ok"], true, "{way}: {other}");
@@ -1336,6 +1336,10 @@ async fn a_hold_of_a_watching_lasts_an_act_or_a_held_button_and_ten_seconds_at_m
   tokio::time::sleep(Duration::from_secs(2)).await;
   assert!(!held() && !app.pc.down.load(Ordering::Relaxed));
   act(&mut stream, 3, json!({ "kind": "click", "x": 10, "y": 20 })).await;
+  assert!(did(&mut stream).await["code"].is_null());
+  // A wheel goes from behind.
+  app.pc.pressing.store(true, Ordering::Relaxed);
+  act(&mut stream, 4, json!({ "kind": "wheel", "x": 10, "y": 20, "dy": 3 })).await;
   assert!(did(&mut stream).await["code"].is_null());
 }
 

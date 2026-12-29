@@ -7,19 +7,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
   GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
-use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-  GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
-  KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP,
-  MOUSEINPUT, SendInput, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_MENU,
-  VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1,
+  GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+  MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VK_BACK,
+  VK_CONTROL, VK_DELETE, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN,
+  VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1,
 };
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -102,29 +101,17 @@ pub fn dragging(on: bool) {
 /// `tap` runs on the hook's thread and so does nothing that waits.
 pub fn tap(tap: impl Fn(Act, [i32; 2], u32) + Send + Sync + 'static) {
   let _ = TAP.set(Box::new(tap));
-  heard();
+  listening();
 }
 
-fn heard() -> &'static watch::Sender<Instant> {
-  static HEARD: OnceLock<watch::Sender<Instant>> = OnceLock::new();
-  HEARD.get_or_init(|| {
+// The hooks, installed at the first need of them.
+fn listening() {
+  static LISTENING: OnceLock<()> = OnceLock::new();
+  LISTENING.get_or_init(|| {
     let (ready, installed) = std::sync::mpsc::channel();
     std::thread::spawn(move || listen(ready));
     HOOKED.store(installed.recv().unwrap_or(false), Ordering::Release);
-    watch::Sender::new(Instant::now() - idle())
-  })
-}
-
-// The system's own count, which made input resets too; it stands only until the hooks hear the person.
-fn idle() -> Duration {
-  let mut last = LASTINPUTINFO {
-    cbSize: size_of::<LASTINPUTINFO>() as u32,
-    dwTime: 0,
-  };
-  if unsafe { GetLastInputInfo(&mut last) } == 0 {
-    return Duration::ZERO;
-  }
-  Duration::from_millis(u64::from(unsafe { GetTickCount() }.wrapping_sub(last.dwTime)))
+  });
 }
 
 // Low-level hooks are called on the thread that set them, while it pumps messages.
@@ -180,20 +167,14 @@ unsafe extern "system" fn on_front(_: HWINEVENTHOOK, _: u32, window: HWND, _: i3
   choice().fronted(window, std::time::Instant::now());
 }
 
-fn person() {
-  heard().send_replace(Instant::now());
-}
-
 fn hold_state() -> MutexGuard<'static, Hold> {
   HOLD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-// Whether the person's event is kept from every window. The Esc that takes a hold back counts as their input,
-// an eaten one does not.
+// Whether the person's event is kept from every window.
 fn eaten(event: Event) -> bool {
   let verdict = hold_state().judge(event, false, std::time::Instant::now());
   if verdict == Verdict::TakeBack {
-    person();
     TAKEN_BACK.notify_waiters();
   }
   verdict != Verdict::Pass
@@ -213,7 +194,6 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
         _ => 0,
       };
       chose(event, at);
-      person();
     }
   }
   unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
@@ -236,7 +216,6 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         };
         chose(heard, at);
       }
-      person();
       if wparam as u32 == WM_MOUSEMOVE {
         carry([event.pt.x, event.pt.y]);
       }
@@ -310,7 +289,7 @@ pub struct PointerKept {
 impl PointerKept {
   pub fn begin() -> Self {
     // Without the hooks the hand is not followed, and nothing is put back.
-    heard();
+    listening();
     let mut behind = behind();
     if behind.under_way == 0
       && let Some(cursor) = pointer()
@@ -353,12 +332,6 @@ impl Drop for PointerKept {
   }
 }
 
-/// How long the person's own mouse and keyboard have been still; not at all where they cannot be heard.
-pub fn still_for() -> Duration {
-  let heard = heard();
-  if HOOKED.load(Ordering::Acquire) { heard.borrow().elapsed() } else { Duration::ZERO }
-}
-
 /// The person's mouse and keyboard held; dropped, they are theirs again.
 pub struct Held(());
 
@@ -371,7 +344,7 @@ impl Drop for Held {
 /// Hold the person's own input once they hold nothing down.
 pub async fn hold() -> Result<Held, Refusal> {
   let refused = |message| Err(Refusal::coded(Code::PersonActive, message));
-  heard();
+  listening();
   if !HOOKED.load(Ordering::Acquire) {
     return refused("The person's mouse and keyboard cannot be held here, so they are not borrowed.");
   }
@@ -390,6 +363,12 @@ pub async fn hold() -> Result<Held, Refusal> {
     }
     sleep(LET_GO_POLL).await;
   }
+}
+
+/// Whether the person chose this window last.
+pub fn chose_last(hwnd: u64) -> bool {
+  listening();
+  choice().last() == Some(hwnd)
 }
 
 /// Resolves where Esc takes a hold back, listening from this call on.
@@ -575,7 +554,8 @@ impl Standing {
       .retain(|_, one| !listed::lapsed(one.debt.window, choice().since(one.debt.since)));
   }
 
-  fn look(&mut self, brought: &Brought) -> Owed {
+  // `any` takes whatever stands in front for the controller's doing, as after a watching.
+  fn look(&mut self, brought: &Brought, any: bool) -> Owed {
     self.lapse();
     let debt = &brought.debt;
     let front = foreground();
@@ -583,7 +563,8 @@ impl Standing {
     let staying = self.kept.values().any(|one| input::in_front(one.debt.window));
     let ours = !staying
       && choosable(front) != 0
-      && (input::in_front(debt.window)
+      && (any
+        || input::in_front(debt.window)
         || !brought.program.is_empty() && windows::program_path(front) == brought.program);
     let chosen = choice().since(debt.since);
     let Some(theirs) = listed::returns(front, ours, debt.had, chosen) else {
@@ -626,7 +607,7 @@ impl Fronts {
 
   /// What the person has in front, taken ahead of what may change it.
   pub fn had(&self) -> Had {
-    heard();
+    listening();
     let front = foreground();
     self.standing().brought(front).unwrap_or_else(|| Had {
       window: theirs(front),
@@ -636,7 +617,7 @@ impl Fronts {
 
   /// Bring the window to the front to stay, or where `lent` for one borrowed input.
   pub async fn bring(&self, controller: &str, window: u64, lent: bool) -> Result<(), Refusal> {
-    heard();
+    listening();
     let front = foreground();
     let now = std::time::Instant::now();
     let asked = {
@@ -727,7 +708,7 @@ impl Fronts {
       let Some(brought) = standing.owed.get(controller).cloned() else {
         return;
       };
-      let owed = standing.look(&brought);
+      let owed = standing.look(&brought, false);
       match owed {
         Owed::Stays => {
           if !brought.watched
@@ -767,7 +748,7 @@ impl Fronts {
         if look % WINDOWS_EVERY != 0 && !choice().pressed_since(brought.debt.latest) {
           continue;
         }
-        match standing.look(&brought) {
+        match standing.look(&brought, false) {
           Owed::Stays => continue,
           Owed::Give(theirs) => theirs,
           Owed::Nothing => return,
@@ -780,18 +761,27 @@ impl Fronts {
   /// Give the person their window back where the one brought to stay is still in front, no other controller has
   /// taken it over and they have chosen no other since.
   pub fn give_back(&self, controller: &str) {
-    let theirs = {
-      let mut standing = self.standing();
-      standing.lapse();
-      let Some(brought) = standing.kept.remove(controller) else {
-        return;
-      };
-      match standing.look(&brought) {
-        Owed::Give(theirs) => theirs,
-        _ => return,
-      }
-    };
-    ask_front(theirs);
+    if let Some(theirs) = self.kept_back(controller, false) {
+      ask_front(theirs);
+    }
+  }
+
+  /// Give it back as a live call ends, from whatever window its presses left in front too.
+  pub async fn release(&self, controller: &str) {
+    if let Some(theirs) = self.kept_back(controller, true) {
+      give(theirs).await;
+    }
+  }
+
+  // The window to give the person back for one brought to stay, which is brought no longer.
+  fn kept_back(&self, controller: &str, watched: bool) -> Option<u64> {
+    let mut standing = self.standing();
+    standing.lapse();
+    let brought = standing.kept.remove(controller)?;
+    match standing.look(&brought, watched) {
+      Owed::Give(theirs) => Some(theirs),
+      _ => None,
+    }
   }
 
   /// Give the person their window back where `window` is the one brought for the controller.
@@ -804,11 +794,6 @@ impl Fronts {
     {
       self.give_back(controller);
     }
-  }
-
-  /// Leave what was brought to stay where it is: the person has taken over.
-  pub fn forget(&self, controller: &str) {
-    self.standing().kept.remove(controller);
   }
 
   /// Owe the person nothing: what stands before them now is there for them to see.

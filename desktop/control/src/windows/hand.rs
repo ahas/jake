@@ -1,17 +1,16 @@
-// The real mouse moved, pressed and turned by made input, at pixels of the whole desktop.
+// The real mouse moved and pressed by made input, at pixels of the whole desktop.
 
 use std::time::Duration;
 
 use tokio::time::sleep;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-  INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
-  MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-  MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-  SendInput,
+  INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+  MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+  MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
-  SM_YVIRTUALSCREEN, WHEEL_DELTA,
+  SM_YVIRTUALSCREEN,
 };
 
 use crate::input::{absolute, path};
@@ -20,8 +19,6 @@ use crate::wire::Button;
 // How far the pointer goes at once while a button is held, and how long the window is given for each place.
 const STRIDE: i32 = 8;
 const PACE: Duration = Duration::from_millis(8);
-/// The most notches one turn of the wheel takes.
-const NOTCHES_MOST: i32 = 100;
 
 /// A button held down; dropped, however it was held, it comes up.
 pub struct Pressed(MOUSE_EVENT_FLAGS);
@@ -39,26 +36,25 @@ impl Pressed {
       Button::Right => right,
       Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
-    mouse([0, 0], 0, down);
+    mouse([0, 0], down);
     Self(up)
   }
 }
 
 impl Drop for Pressed {
   fn drop(&mut self) {
-    mouse([0, 0], 0, self.0);
+    mouse([0, 0], self.0);
   }
 }
 
-fn mouse([dx, dy]: [i32; 2], data: i32, flags: MOUSE_EVENT_FLAGS) {
+fn mouse([dx, dy]: [i32; 2], flags: MOUSE_EVENT_FLAGS) {
   let input = INPUT {
     r#type: INPUT_MOUSE,
     Anonymous: INPUT_0 {
       mi: MOUSEINPUT {
         dx,
         dy,
-        // The wheel's turn is signed, carried in an unsigned word.
-        mouseData: data.cast_unsigned(),
+        mouseData: 0,
         dwFlags: flags,
         time: 0,
         dwExtraInfo: 0,
@@ -71,7 +67,7 @@ fn mouse([dx, dy]: [i32; 2], data: i32, flags: MOUSE_EVENT_FLAGS) {
 pub fn move_to(at: [i32; 2]) {
   let desk = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN]
     .map(|metric| unsafe { GetSystemMetrics(metric) });
-  mouse(absolute(at, desk), 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+  mouse(absolute(at, desk), MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
 }
 
 /// Take the mouse along the lines between the points from the first, where it stands.
@@ -105,17 +101,5 @@ pub async fn click(button: Button, count: u8) {
     paced().await;
     let _pressed = Pressed::new(button);
     paced().await;
-  }
-}
-
-/// Turn the wheel where the mouse stands, by notches to the right and down.
-pub fn wheel(dx: i32, dy: i32) {
-  let turn = |notches: i32| notches.clamp(-NOTCHES_MOST, NOTCHES_MOST) * WHEEL_DELTA as i32;
-  if dy != 0 {
-    // Windows counts a turn away from the person, which goes up, as positive.
-    mouse([0, 0], -turn(dy), MOUSEEVENTF_WHEEL);
-  }
-  if dx != 0 {
-    mouse([0, 0], turn(dx), MOUSEEVENTF_HWHEEL);
   }
 }

@@ -5,6 +5,7 @@ use windows_sys::Win32::Graphics::Gdi::HMONITOR;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use super::{Windows, borrow, hand, input, locked, screen, windows};
+use crate::input::turns;
 use crate::listed::{Hit, Named, Reached, Unreached, desktop, reached};
 use crate::platform::{Monitor, Refusal, Unperformed};
 use crate::wire::{Button, Code, Input, Spot, Window};
@@ -90,6 +91,17 @@ impl Windows {
     }
   }
 
+  // A watched screen's wheel goes from behind too, to the window at its place.
+  async fn watched_wheel(&self, controller: &str, at: [i32; 2], [dx, dy]: [i32; 2]) -> Result<(), Refusal> {
+    let none = || Refusal::plain("No window takes a wheel there.");
+    let &hwnd = input::chain_at(at).first().ok_or_else(none)?;
+    self.glide(controller, at, false).await;
+    if !self.posted(hwnd, at, &turns(dx, dy).0)? {
+      self.engines.roll(controller, hwnd, at, [dx, dy]).await?;
+    }
+    Ok(())
+  }
+
   pub(super) async fn hand(&self, controller: &str, input: &Input) -> Result<(), Refusal> {
     windows::refuse_on_secure_desktop()?;
     if matches!(input, Input::Release) {
@@ -118,6 +130,9 @@ impl Windows {
     let Some((&first, &last)) = at.first().zip(at.last()) else {
       return Ok(());
     };
+    if let Input::Wheel { dx, dy, .. } = input {
+      return self.watched_wheel(controller, first, [*dx, *dy]).await;
+    }
     // An input from behind meanwhile takes the mouse's moves for no stray cursor.
     let _lent = borrow::Lent::new(input);
     match input {
@@ -129,12 +144,6 @@ impl Windows {
         self.glide(controller, first, true).await;
         hand::move_to(first);
         hand::click(*button, *count).await;
-      }
-      Input::Wheel { dx, dy, .. } => {
-        self.glide(controller, first, false).await;
-        hand::move_to(first);
-        hand::paced().await;
-        hand::wheel(*dx, *dy);
       }
       Input::Drag { .. } => {
         self.glide(controller, first, true).await;
@@ -166,7 +175,7 @@ impl Windows {
         self.follow(controller, last);
         hand::trace(&at).await;
       }
-      Input::Release | Input::Type { .. } | Input::Keys { .. } => {}
+      Input::Wheel { .. } | Input::Release | Input::Type { .. } | Input::Keys { .. } => {}
     }
     Ok(())
   }

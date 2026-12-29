@@ -3,7 +3,6 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 
 use image::RgbImage;
 
@@ -145,9 +144,6 @@ pub trait Desktop {
 
   /// What did not go as asked for `controller` since its last answer, though nothing was refused.
   fn notes(&self, controller: &str) -> Vec<String>;
-
-  /// Whether the window in front is this one or one it owns.
-  fn in_front(&self, window: &str) -> bool;
 }
 
 pub trait Screen {
@@ -211,8 +207,11 @@ pub trait Hands {
   ) -> impl Future<Output = Result<bool, Refusal>> + Send;
 
   /// Bring the window to the front, where the real mouse and keyboard reach it. It stays there until the
-  /// controller leaves, and a halt leaves the front as it is.
+  /// controller leaves or its live call ends, and a halt leaves the front as it is.
   fn front(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// Give the person their window back from the one `front` brought, as a live call that ends does.
+  fn release_front(&self, controller: &str) -> impl Future<Output = ()> + Send;
 
   /// Bring the window to the front for one borrowed input, after which `settle` gives the person theirs back.
   fn lend_front(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
@@ -284,8 +283,8 @@ pub trait Person {
   /// The person's mouse and keyboard held; dropped, they are theirs again.
   type Held: Send;
 
-  /// How long the person's own mouse and keyboard have been still.
-  fn still_for(&self) -> Duration;
+  /// Whether the window is the one the person chose last to work in.
+  fn chose(&self, window: &str) -> bool;
 
   /// Hold the person's own mouse and keyboard for one action, once they hold no key or button down. Input this
   /// program makes passes, and after ten seconds theirs does too.
@@ -362,10 +361,6 @@ impl Desktop for Unsupported {
   fn notes(&self, _: &str) -> Vec<String> {
     Vec::new()
   }
-
-  fn in_front(&self, _: &str) -> bool {
-    false
-  }
 }
 
 impl Screen for Unsupported {
@@ -415,6 +410,8 @@ impl Hands for Unsupported {
 
   async fn settle(&self, _: &str, _: bool) {}
 
+  async fn release_front(&self, _: &str) {}
+
   async fn unminimize(&self, _: &str) -> Result<(), Refusal> {
     Err(unsupported())
   }
@@ -461,8 +458,8 @@ impl Cursors for Unsupported {
 impl Person for Unsupported {
   type Held = ();
 
-  fn still_for(&self) -> Duration {
-    Duration::ZERO
+  fn chose(&self, _: &str) -> bool {
+    false
   }
 
   async fn hold(&self) -> Result<(), Refusal> {

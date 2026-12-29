@@ -17,8 +17,8 @@ use crate::input::within;
 use crate::level;
 use crate::platform::{Monitor, Platform, Refusal};
 use crate::serve::{
-  Ahead, CLOSE_MOST, Control, HELD_OUT, REQUEST_MOST, STILL, TAKEN_BACK, interrupted, lent_elsewhere,
-  millis, person_active, refused,
+  Ahead, CLOSE_MOST, Control, HELD_OUT, REQUEST_MOST, TAKEN_BACK, interrupted, lent_elsewhere, millis,
+  persons_window, refused,
 };
 use crate::wire::{
   Action, Answer, Code, Controller, Input, Live, Lived, PcLine, Request, Spot, Took, ToolLine,
@@ -173,15 +173,17 @@ impl<P: Platform> Control<P> {
       }
     };
 
-    // A halt leaves the front as it is, so only the person, a cut, a lock or a caller that left takes one.
+    // The window watched goes back once no button of the watching is down.
     let lifted = if matches!(end, End::Gone | End::Barred(_)) {
       self.platform.halt(key).await;
+      self.platform.release_front(key).await;
       Ok(())
     } else {
       let lifted = self.lift(key, &watched).await;
       if lifted.is_err() {
         self.platform.halt(key).await;
       }
+      self.platform.release_front(key).await;
       lifted
     };
     if watched.noticed.load(Ordering::Relaxed) {
@@ -536,8 +538,8 @@ impl<P: Platform> Control<P> {
         *ahead = None;
         self.open_window(&id).await?;
         self.hold(controller, &id)?;
-        if self.platform.still_for() < STILL && self.platform.in_front(&id) {
-          return Err(person_active());
+        if self.platform.chose(&id) {
+          return Err(persons_window());
         }
         self.platform.back(key, &id).await
       }
@@ -689,7 +691,7 @@ impl<P: Platform> Control<P> {
 // Whether the act moves or presses the real mouse, the keyboard or the front.
 fn takes_hand(action: &Action) -> bool {
   match action {
-    Action::Input(input) => !matches!(input, Input::Release),
+    Action::Input(input) => !matches!(input, Input::Release | Input::Wheel { .. }),
     Action::Front { .. } => true,
     _ => false,
   }

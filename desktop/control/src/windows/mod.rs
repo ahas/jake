@@ -43,7 +43,7 @@ use crate::changes::{Desk, Feed, Kept, Watch, effect};
 use crate::check;
 use crate::controls::{address_bar, bare, elements, pressable, web_document};
 use crate::input::{
-  NOTCHES_MOST, Place, Pressable, Way, pointer_call, sent, turns, unperformed, way, within, xaml,
+  NOTCHES_MOST, Place, Pressable, Turn, Way, pointer_call, sent, turns, unperformed, way, within, xaml,
 };
 use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
@@ -271,21 +271,28 @@ impl Windows {
     Ok(at)
   }
 
+  // Post the wheel to the window where it takes a posted one: whether it was posted.
+  fn posted(&self, hwnd: u64, at: [i32; 2], turned: &[Turn]) -> Result<bool, Refusal> {
+    let child = wheel::innermost(hwnd, at);
+    let dropped = [hwnd, child].iter().any(|one| xaml(&windows::class(*one)))
+      || engine::wpf(hwnd)
+      || hidden_browser(hwnd, windows::desk(hwnd).1);
+    if !dropped {
+      wheel::post(child, at, turned)?;
+    }
+    Ok(!dropped)
+  }
+
   // Post a wheel to the window at its place.
   async fn turn(&self, controller: &str, open: &windows::Open, input: &Input) -> Result<Sent, Unperformed> {
     let at = self.aim(controller, open, input).await.map_err(Unperformed::Refused)?;
     let Input::Wheel { dx, dy, .. } = input else {
       return Ok(Sent::Posted);
     };
-    let child = wheel::innermost(open.hwnd, at);
-    let dropped = [open.hwnd, child].iter().any(|one| xaml(&windows::class(*one)))
-      || engine::wpf(open.hwnd)
-      || hidden_browser(open.hwnd, windows::desk(open.hwnd).1);
-    if dropped {
-      return Err(Unperformed::NeedsRealInput);
+    match self.posted(open.hwnd, at, &turns(*dx, *dy).0).map_err(Unperformed::Refused)? {
+      true => Ok(Sent::Posted),
+      false => Err(Unperformed::NeedsRealInput),
     }
-    wheel::post(child, at, &turns(*dx, *dy).0).map_err(Unperformed::Refused)?;
-    Ok(Sent::Posted)
   }
 
   // Carry a click, a drag or a move out as the engine's call, in the delivery `mode` names.
@@ -791,10 +798,6 @@ impl Desktop for Windows {
   fn notes(&self, controller: &str) -> Vec<String> {
     locked(&self.notes).remove(controller).unwrap_or_default()
   }
-
-  fn in_front(&self, window: &str) -> bool {
-    windows::parse(window).is_ok_and(|(hwnd, _)| input::in_front(hwnd))
-  }
 }
 
 /// A window watched ahead of an input.
@@ -921,6 +924,10 @@ impl Hands for Windows {
     self.fronts.bring(controller, open.hwnd, true).await
   }
 
+  async fn release_front(&self, controller: &str) {
+    self.fronts.release(controller).await;
+  }
+
   async fn settle(&self, controller: &str, again: bool) {
     self.fronts.settle(controller, again).await;
   }
@@ -975,7 +982,6 @@ impl Hands for Windows {
   }
 
   async fn halt(&self, controller: &str) {
-    self.fronts.forget(controller);
     self.forget(controller);
   }
 }
@@ -1062,8 +1068,8 @@ impl Cursors for Windows {
 impl Person for Windows {
   type Held = borrow::Held;
 
-  fn still_for(&self) -> Duration {
-    borrow::still_for()
+  fn chose(&self, window: &str) -> bool {
+    windows::parse(window).is_ok_and(|(hwnd, _)| borrow::chose_last(hwnd))
   }
 
   async fn hold(&self) -> Result<borrow::Held, Refusal> {

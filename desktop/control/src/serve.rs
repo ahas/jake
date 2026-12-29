@@ -30,8 +30,6 @@ pub const PORT: u16 = 7575;
 
 pub(crate) const REQUEST_MOST: u64 = 1024 * 1024;
 const REQUEST_WAIT: Duration = Duration::from_secs(30);
-/// How long the person's mouse and keyboard are still before they are borrowed.
-pub(crate) const STILL: Duration = Duration::from_secs(3);
 /// How long a yes given on the panel waits for the window's turn.
 const TURN_WAIT: Duration = Duration::from_secs(3);
 /// How often the panel is brought up to what stands.
@@ -841,8 +839,8 @@ impl<P: Platform> Control<P> {
       }
       Action::Back { id } => {
         self.take_open(controller, id, wait).await?;
-        if self.platform.still_for() < STILL && self.platform.in_front(id) {
-          return Err(person_active());
+        if self.platform.chose(id) {
+          return Err(persons_window());
         }
         self.platform.back(key, id).await?;
       }
@@ -1335,8 +1333,8 @@ pub(crate) fn interrupted(why: &str) -> Refusal {
   Refusal::coded(Code::PersonActive, message)
 }
 
-pub(crate) fn person_active() -> Refusal {
-  Refusal::coded(Code::PersonActive, "The person is using the mouse or keyboard.")
+pub(crate) fn persons_window() -> Refusal {
+  Refusal::coded(Code::PersonActive, "The person chose this window to work in.")
 }
 
 pub(crate) fn lent_elsewhere() -> Refusal {

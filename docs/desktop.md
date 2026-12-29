@@ -543,16 +543,18 @@ implements and the rules every system shares; Windows is the one implemented, an
   front under the same hold and notice as a borrowed action and leaves it chosen; it stays there until the
   controller leaves, an input into it not giving the front back, and the person's window then comes back unless
   they have chosen it or another since. `back` sends a window behind
-  the others without taking the keyboard, and is refused `person-active` for the window in front while the
-  person's hand moved within three seconds.
+  the others without taking the keyboard, and is refused `person-active` for the window the person chose
+  last.
 - **A live call** (`live`, on a request of no actions) keeps its connection while the person goes on using the
   PC: the chosen window's turn, a borrowing under the notice and the window in front come first, then pictures
   of the whole monitor, at most two unacknowledged, while the caller sends inputs, `front` and `back`, their
   places in the picture's pixels. Their mouse and keyboard are held only while an act moves the real ones or a
-  stroke holds its button, on the terms of a borrowed action; 10 seconds of one hold let go of the button and
-  the call goes on. It ends at Esc during a hold, a cut, a lock, `end`, its seconds running out, the connection
-  closing, or no `seen` or `act` for 5 seconds after the first picture and 10 after that. The button comes up,
-  the notice goes and, where the caller is still there, the last line answers with the screen as it stands.
+  stroke holds its button, on the terms of a borrowed action, a wheel going from behind as everywhere. The
+  window it watches stays in front until the call ends, and the person's own comes back then. 10 seconds of one
+  hold let go of the button and the call goes on. It ends at Esc during a hold, a cut, a lock, `end`, its
+  seconds running out, the connection closing, or no `seen` or `act` for 5 seconds after the first picture and
+  10 after that. The button comes up, the notice goes and, where the caller is still there, the last line
+  answers with the screen as it stands.
   - The notice says the screen is being watched. The monitor of the window
     in front is captured until the controller leaves, without the program's own drawings, and its pictures are
     kept nowhere.
