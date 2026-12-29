@@ -65,19 +65,34 @@ const STEPS_A_NOTCH: u32 = 3;
 /// How long a position that has not moved yet is watched: a browser scrolls on a later turn.
 const MOVES_MOST: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(25);
-/// The longest the steps of one axis go on, well within the time an engine's call is given.
+/// The longest the steps of one wheel go on, well within the time an engine's call is given.
 const STEPPING_MOST: Duration = Duration::from_secs(8);
+/// How many steps run under one hold of the shield, and how long it is kept for the window to take them.
+const SLICE: u32 = 15;
+const SETTLES: Duration = Duration::from_millis(50);
+
+/// Runs steps of a scroll while the window is kept from putting itself forward.
+pub type Shield<'a> = &'a dyn Fn(&mut dyn FnMut());
 
 /// Scroll the smallest part of the window at `at` that scrolls along each turn's axis: whether a position moved.
-pub fn roll(hwnd: u64, at: [i32; 2], turns: &[Turn]) -> windows::core::Result<bool> {
+pub fn roll(hwnd: u64, at: [i32; 2], turns: &[Turn], shield: Shield) -> windows::core::Result<bool> {
   let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
+  let until = Instant::now() + STEPPING_MOST;
   let mut moved = false;
+  let mut failed = None;
   for turn in turns {
-    if let Some(part) = part_at(&automation, hwnd, at, turn.horizontal)? {
-      moved |= step(&part, *turn)?;
+    let turned = part_at(&automation, hwnd, at, turn.horizontal)
+      .and_then(|part| part.map_or(Ok(false), |part| step(&part, *turn, until, shield)));
+    match turned {
+      Ok(turned) => moved |= turned,
+      Err(error) => failed = Some(error),
     }
   }
-  Ok(moved)
+  // An axis that moved is told, whatever the other one met.
+  match failed {
+    Some(error) if !moved => Err(error),
+    _ => Ok(moved),
+  }
 }
 
 fn scrolls(part: &IUIAutomationScrollPattern, horizontal: bool) -> windows::core::Result<bool> {
@@ -135,7 +150,12 @@ fn part_at(
   Ok(smallest.map(|(_, pattern)| pattern))
 }
 
-fn step(part: &IUIAutomationScrollPattern, turn: Turn) -> windows::core::Result<bool> {
+fn step(
+  part: &IUIAutomationScrollPattern,
+  turn: Turn,
+  until: Instant,
+  shield: Shield,
+) -> windows::core::Result<bool> {
   let amount = if turn.forward { ScrollAmount_SmallIncrement } else { ScrollAmount_SmallDecrement };
   let (across, down) = match turn.horizontal {
     true => (amount, ScrollAmount_NoAmount),
@@ -146,19 +166,32 @@ fn step(part: &IUIAutomationScrollPattern, turn: Turn) -> windows::core::Result<
   if ended(from) {
     return Ok(false);
   }
-  let began = Instant::now();
-  for _ in 0..turn.notches * STEPS_A_NOTCH {
-    if ended(position(part, turn.horizontal)?) || began.elapsed() >= STEPPING_MOST {
-      break;
-    }
-    unsafe { part.Scroll(across, down)? };
+  let mut left = turn.notches * STEPS_A_NOTCH;
+  let (mut stepped, mut stopped) = (false, false);
+  while left > 0 && !stopped && Instant::now() < until {
+    let slice = left.min(SLICE);
+    shield(&mut || {
+      for _ in 0..slice {
+        // A part that refuses a step or went away takes no more; where it stands tells what came of it.
+        stopped = position(part, turn.horizontal).map_or(true, ended)
+          || unsafe { part.Scroll(across, down) }.is_err();
+        if stopped {
+          break;
+        }
+        stepped = true;
+      }
+      sleep(SETTLES);
+    });
+    left -= slice;
   }
   let waited = Instant::now();
-  while position(part, turn.horizontal)? == from {
-    if waited.elapsed() >= MOVES_MOST {
-      return Ok(false);
+  loop {
+    match position(part, turn.horizontal) {
+      Ok(at) if at != from => return Ok(true),
+      Ok(_) if stepped && waited.elapsed() < MOVES_MOST => sleep(POLL),
+      Ok(_) => return Ok(false),
+      // A part gone after a step is taken to have scrolled.
+      Err(_) => return Ok(stepped),
     }
-    sleep(POLL);
   }
-  Ok(true)
 }

@@ -127,11 +127,14 @@ fn serve() -> std::io::Result<()> {
   Ok(())
 }
 
-// Scrolling may make a XAML or Chromium window put itself forward, which Cua's shield holds off.
+// Scrolling may make a XAML or Chromium window put itself forward, which Cua's shield holds off. The shield
+// disables the window, and an engine ended meanwhile leaves it so: it is held around the steps alone.
 fn rolled(Roll { hwnd, at, dx, dy }: Roll) -> Reply {
   let (turns, _) = turns(dx, dy);
-  let moved =
-    platform_windows::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || wheel::roll(hwnd, at, &turns));
+  let shield = |steps: &mut dyn FnMut()| {
+    platform_windows::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, steps);
+  };
+  let moved = wheel::roll(hwnd, at, &turns, &shield);
   match moved {
     Ok(moved) => Reply {
       ok: true,
