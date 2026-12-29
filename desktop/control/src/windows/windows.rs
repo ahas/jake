@@ -233,15 +233,19 @@ pub fn covering(hwnd: u64) -> Option<(HMONITOR, [i32; 4])> {
   (listed == Some(Listed::Overlay)).then_some((monitor, area))
 }
 
-/// The number the window list gives the monitor nearest the window, the monitor and its top left corner.
-pub fn monitor_of(hwnd: u64) -> Result<(u32, HMONITOR, [i32; 2]), Refusal> {
-  let monitor = unsafe { MonitorFromWindow(handle(hwnd), MONITOR_DEFAULTTONEAREST) };
+/// The monitor nearest the window.
+pub fn monitor_of(hwnd: u64) -> HMONITOR {
+  unsafe { MonitorFromWindow(handle(hwnd), MONITOR_DEFAULTTONEAREST) }
+}
+
+/// The number the window list gives the monitor, and its top left corner.
+pub fn monitor_place(monitor: HMONITOR) -> Result<(u32, [i32; 2]), Refusal> {
   let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
   info.cbSize = size_of::<MONITORINFO>() as u32;
   if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
     return Err(Refusal::plain("The monitor does not tell where it lies."));
   }
-  Ok((number(&monitors(), monitor), monitor, [info.rcMonitor.left, info.rcMonitor.top]))
+  Ok((number(&monitors(), monitor), [info.rcMonitor.left, info.rcMonitor.top]))
 }
 
 fn monitors() -> Vec<HMONITOR> {
@@ -540,6 +544,10 @@ pub fn list() -> Result<Vec<Open>, Refusal> {
 fn disabled(window: HWND) -> bool {
   use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, WS_DISABLED};
   unsafe { GetWindowLongW(window, GWL_STYLE) as u32 & WS_DISABLED != 0 }
+}
+
+pub fn exists(hwnd: u64) -> bool {
+  unsafe { IsWindow(handle(hwnd)) != 0 }
 }
 
 pub fn minimized(hwnd: u64) -> bool {

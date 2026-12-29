@@ -248,8 +248,13 @@ impl Streams {
     let open = Arc::clone(&self.open);
     let controller = controller.to_owned();
     let started = tokio::task::spawn_blocking(move || {
-      let mut stream = start_desk(monitor, unseen)?;
+      // Held over the start, so that callers asking together share one stream.
       let mut streams = locked(&open);
+      if let Some(stream) = streams.get_mut(&key).filter(|stream| !ended(stream)) {
+        stream.watchers.insert(controller);
+        return Ok(Arc::clone(&stream.feed));
+      }
+      let mut stream = start_desk(monitor, unseen)?;
       if let Some(mut old) = streams.remove(&key) {
         stream.watchers.extend(old.watchers.drain());
         stop(old);
@@ -265,6 +270,15 @@ impl Streams {
       Ok(Err(error)) => Err(Refusal::plain(format!("The screen's picture cannot be read: {error}."))),
       Err(error) => Err(Refusal::plain(format!("The screen's picture cannot be read: {error}."))),
     }
+  }
+
+  /// The monitor whose own stream the controller watches.
+  pub fn watched_by(&self, controller: &str) -> Option<usize> {
+    let streams = locked(&self.open);
+    streams
+      .values()
+      .find(|stream| stream.watchers.contains(controller))
+      .and_then(|stream| stream.monitor)
   }
 
   /// The window's feed where its stream runs.

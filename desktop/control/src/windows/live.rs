@@ -1,6 +1,7 @@
 // A watched screen on Windows: the monitor's picture, the real mouse and keyboard at places of the desktop, and
 // the window a press there reaches.
 
+use windows_sys::Win32::Graphics::Gdi::HMONITOR;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
 use super::{Windows, borrow, hand, input, locked, screen, windows};
@@ -24,13 +25,21 @@ fn front() -> Result<Option<Window>, Refusal> {
 }
 
 impl Windows {
-  // The monitor of the window in front, or of `window` where no program's is.
+  // The monitor of the window in front, or of `window` where no program's is; where that has gone too, as after
+  // a press that closed it, the one already watched.
   pub(super) async fn watched(&self, controller: &str, window: &str) -> Result<Monitor, Refusal> {
     windows::refuse_on_secure_desktop()?;
     let ahead = foreground();
     let none = ahead == 0 || windows::pid(ahead) == std::process::id() || desktop(&windows::class(ahead));
-    let hwnd = if none { windows::parse(window)?.0 } else { ahead };
-    let (number, monitor, origin) = windows::monitor_of(hwnd)?;
+    let hwnd = if none { windows::parse(window).ok().map(|(hwnd, _)| hwnd) } else { Some(ahead) };
+    let monitor = match hwnd.filter(|&hwnd| windows::exists(hwnd)) {
+      Some(hwnd) => windows::monitor_of(hwnd),
+      None => {
+        let gone = || Refusal::plain("No window is left whose screen to watch.");
+        self.streams.watched_by(controller).ok_or_else(gone)? as HMONITOR
+      }
+    };
+    let (number, origin) = windows::monitor_place(monitor)?;
     let feed = self.streams.monitor(controller, monitor as usize, || self.screen.unseen()).await?;
     let unread = || Refusal::plain("The screen's picture cannot be read.");
     let picture = feed.first().await.ok_or_else(unread)?;
