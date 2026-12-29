@@ -614,16 +614,34 @@ async fn the_real_keyboard_goes_to_one_controller_and_back_at_the_persons_esc() 
   assert!(!app.pc.held.load(Ordering::Relaxed));
   assert_eq!(app.ask("b", typing("two", &["real"])).await["ok"], true);
 
-  // Ten seconds give it back too, and so does a cut.
+  // Ten seconds give it back too, and so do a caller that leaves, a lock and a cut.
+  let held = || app.pc.held.load(Ordering::Relaxed);
   app.ask("b", json!([{ "kind": "done" }])).await;
   assert_eq!(app.ask("a", hangs.clone()).await["code"], "person-active");
-  assert!(!app.pc.held.load(Ordering::Relaxed));
+  assert!(!held());
+
+  let second = Duration::from_secs(1);
+  let caller = app.send(request("a", hangs.clone())).await;
+  tokio::time::sleep(second).await;
+  assert!(held());
+  drop(caller);
+  tokio::time::sleep(second).await;
+  assert!(!held());
+
+  let locked = app.send(request("a", hangs.clone())).await;
+  tokio::time::sleep(second).await;
+  assert!(held());
+  app.lock.send_replace(true);
+  assert_eq!(answer(locked).await["code"], "locked");
+  assert!(!held());
+  app.lock.send_replace(false);
+
   let cut = app.send(request("a", hangs)).await;
-  app.pc.until("a borrows").await;
-  tokio::time::sleep(Duration::from_secs(1)).await;
+  tokio::time::sleep(second).await;
+  assert!(held());
   app.control.cut_all().await.unwrap();
   assert_eq!(answer(cut).await["code"], "cut");
-  assert!(!app.pc.held.load(Ordering::Relaxed));
+  assert!(!held());
 }
 
 // What window `window` answers to `action`, and what was done for it.

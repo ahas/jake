@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
   WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-use super::windows;
+use super::{hand, windows};
 use crate::hold::{Event, Hold, Verdict};
 use crate::input::{Hand, persons_own};
 use crate::platform::Refusal;
@@ -599,12 +599,12 @@ impl Drop for Lent {
     if let Some((_, up)) = self.button.filter(|(key, _)| down(*key)) {
       button_up(up);
     }
-    // After the button is up, so nothing is dragged along.
-    if let Some([x, y]) = self.home {
-      unsafe { SetCursorPos(x, y) };
+    // Moved by made input once the button is up, which stays behind that release as `SetCursorPos` does not.
+    if let Some(home) = self.home {
+      hand::move_to(home);
     }
-    // An input from behind still under way goes on from where the borrowing left the cursor.
-    if let Some(cursor) = pointer() {
+    // An input from behind still under way goes on from where the borrowing leaves the cursor.
+    if let Some(cursor) = self.home.or_else(pointer) {
       behind().hand = Hand::at(cursor);
     }
     LENT.fetch_sub(1, Ordering::AcqRel);
