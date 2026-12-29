@@ -991,24 +991,18 @@ impl Hands for Windows {
 }
 
 impl Cursors for Windows {
-  fn appear(&self, controller: &Controller, window: &str) {
+  fn join(&self, controller: &Controller, window: &str) {
     let Ok((hwnd, _)) = windows::parse(window) else {
       return;
     };
-    // A minimized window stands far off the screen; the next turn on it, restored, brings the cursor.
-    if windows::minimized(hwnd) {
-      return;
-    }
-    let [left, top, right, bottom] = windows::bounds(hwnd);
-    self.screen.send(screen::Command::Appear {
+    self.screen.send(screen::Command::Join {
       key: controller.key.clone(),
       label: controller.label.clone(),
-      at: [left.midpoint(right), top.midpoint(bottom)],
-      window: [left, top, right, bottom],
+      window: windows::bounds(hwnd),
     });
   }
 
-  async fn present(&self, controller: &Controller, window: &str, at: [i32; 2]) {
+  async fn present(&self, controller: &Controller, window: &str, at: [i32; 2], stays: bool) {
     let Ok((hwnd, _)) = windows::parse(window) else {
       return;
     };
@@ -1017,9 +1011,13 @@ impl Cursors for Windows {
     }
     windows::raise(hwnd);
     self.fronts.excuse(&controller.key);
-    self.appear(controller, window);
+    self.join(controller, window);
     let [left, top, ..] = windows::bounds(hwnd);
     self.glide(&controller.key, [left + at[0], top + at[1]], false).await;
+    if stays {
+      let key = controller.key.clone();
+      self.screen.send(screen::Command::Stay { key });
+    }
   }
 
   fn leave(&self, controller: &str) {

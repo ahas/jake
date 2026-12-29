@@ -375,9 +375,9 @@ impl Hands for Pc {
 }
 
 impl Cursors for Pc {
-  fn appear(&self, _: &Controller, _: &str) {}
+  fn join(&self, _: &Controller, _: &str) {}
 
-  async fn present(&self, controller: &Controller, window: &str, _: [i32; 2]) {
+  async fn present(&self, controller: &Controller, window: &str, _: [i32; 2], _: bool) {
     self.note(format!("{} shows {window}", controller.key));
   }
 

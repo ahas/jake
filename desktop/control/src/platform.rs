@@ -250,13 +250,19 @@ pub trait Hands {
 }
 
 pub trait Cursors {
-  /// Show the controller's cursor and name by the window it takes; one already standing stays where it is.
-  fn appear(&self, controller: &Controller, window: &str);
+  /// Register the controller and the window it takes; its cursor comes up only once its mouse is used.
+  fn join(&self, controller: &Controller, window: &str);
 
   /// Bring the window forward, without the keyboard, and take the controller's cursor to `at` of its picture,
-  /// pressing nothing: what the person is asked about stands before them.
-  fn present(&self, controller: &Controller, window: &str, at: [i32; 2])
-  -> impl Future<Output = ()> + Send;
+  /// pressing nothing: what the person is asked about stands before them. Where `stays`, the cursor is kept up
+  /// while the person's yes is waited for.
+  fn present(
+    &self,
+    controller: &Controller,
+    window: &str,
+    at: [i32; 2],
+    stays: bool,
+  ) -> impl Future<Output = ()> + Send;
 
   /// The controller detached: its cursor goes, and whatever the platform keeps for it.
   fn leave(&self, controller: &str);
@@ -436,9 +442,9 @@ impl Hands for Unsupported {
 }
 
 impl Cursors for Unsupported {
-  fn appear(&self, _: &Controller, _: &str) {}
+  fn join(&self, _: &Controller, _: &str) {}
 
-  async fn present(&self, _: &Controller, _: &str, _: [i32; 2]) {}
+  async fn present(&self, _: &Controller, _: &str, _: [i32; 2], _: bool) {}
 
   fn leave(&self, _: &str) {}
 

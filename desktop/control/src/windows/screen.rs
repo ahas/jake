@@ -45,10 +45,9 @@ const WM_MOUSELEAVE: u32 = 0x02a3;
 const FRAME_MS: u32 = 15;
 
 pub enum Command {
-  Appear {
+  Join {
     key: String,
     label: String,
-    at: [i32; 2],
     /// The window it comes to work, left, top, right and bottom.
     window: [i32; 4],
   },
@@ -61,6 +60,10 @@ pub enum Command {
     at: [i32; 2],
     press: bool,
     done: Option<oneshot::Sender<()>>,
+  },
+  /// Keep the controller's cursor up while the person's yes is waited for.
+  Stay {
+    key: String,
   },
   Panel(Standing),
   Borrowing {
@@ -191,18 +194,15 @@ fn run(
   let mut panel = panel::Panel::new(ordered.clone());
   let mut tray = tray.then(tray::Tray::new).flatten();
   let mut timer = 0;
+  // Fires once, when a resting cursor is due to go.
+  let mut rest = 0;
   while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
     if message.hwnd.is_null() && message.message == WM_APP {
       while let Ok(command) = commands.try_recv() {
         match command {
-          Command::Appear {
-            key,
-            label,
-            at,
-            window,
-          } => {
+          Command::Join { key, label, window } => {
             let moved = panel.works(key.clone(), Some(window));
-            if cursors.appear(key, label, at) {
+            if cursors.join(key, label) {
               panel.refresh(|key| cursors.mark(key));
             } else if moved {
               panel.arrange();
@@ -223,7 +223,11 @@ fn run(
             panel.clear_of(at);
             cursors.glide(&key, at, press, done);
           }
+          Command::Stay { key } => cursors.stay(&key),
           Command::Panel(standing) => {
+            if standing.checks.is_empty() {
+              cursors.unstay();
+            }
             if let Some(tray) = &mut tray {
               tray.show(standing.visible);
             }
@@ -252,7 +256,11 @@ fn run(
         let _ = ordered.send(order);
       }
     } else if message.hwnd.is_null() && message.message == WM_TIMER {
-      if !panel.expired(message.wParam) {
+      if rest != 0 && message.wParam == rest {
+        unsafe { KillTimer(null_mut(), rest) };
+        rest = 0;
+        cursors.step();
+      } else if !panel.expired(message.wParam) {
         cursors.step();
       }
     } else {
@@ -266,6 +274,11 @@ fn run(
     } else if !cursors.moving() && timer != 0 {
       unsafe { KillTimer(null_mut(), timer) };
       timer = 0;
+    }
+    if rest == 0
+      && let Some(left) = cursors.rests()
+    {
+      rest = unsafe { SetTimer(null_mut(), 0, left.as_millis() as u32, None) };
     }
   }
 }

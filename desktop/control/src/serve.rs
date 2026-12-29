@@ -455,7 +455,8 @@ impl<P: Platform> Control<P> {
     let (shown, fresh) = self.checks.see(window, reading.check.clone(), controller)?;
     if fresh {
       let [x, y, width, height] = shown.rect;
-      self.platform.present(controller, window, [x + width / 2, y + height / 2]).await;
+      let at = [x + width / 2, y + height / 2];
+      self.platform.present(controller, window, at, shown.state == Stage::Waiting).await;
     }
     Some(shown)
   }
@@ -1077,7 +1078,7 @@ impl<P: Platform> Control<P> {
       let message = format!("The window {window} is worked by {holder}. Wait for it, or ask again.");
       Refusal::coded(Code::WindowBusy, message)
     })?;
-    self.platform.appear(controller, window);
+    self.platform.join(controller, window);
     Ok(())
   }
 

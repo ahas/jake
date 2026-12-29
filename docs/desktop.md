@@ -578,7 +578,9 @@ implements and the rules every system shares; Windows is the one implemented, an
   on, through one connection every controller shares. Where it is off, the app never turns it on: an address
   opens in a new tab, and only a tab the app opened itself is closed.
 - **Each controller has a cursor of its own** with its name, which moves to a place before anything is pressed
-  there, passes clicks through and goes when the controller detaches.
+  there and passes clicks through. A controller that only looks or chooses has none on the screen: it comes up
+  at the place of the first mouse action, goes once it has not moved for 5 seconds and comes back with the next
+  one. Over a check's box that waits for the person's yes it stays while the check waits.
 - **A check for a person is the person's to answer.** Before every input, before `open` goes elsewhere in a
   window and at every look, the window is read for a web page's "are you a person" box (reCAPTCHA, Turnstile,
   hCaptcha) or picture puzzle, recognised by what its controls are called; a puzzle's words count only inside a
