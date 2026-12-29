@@ -69,6 +69,8 @@ struct Pc {
   orders: Arc<Mutex<Option<mpsc::UnboundedReceiver<Order>>>>,
   /// How often a window was read.
   reads: Arc<AtomicUsize>,
+  /// Whether each screen asked for was the chosen window's, whatever is in front.
+  desks: Arc<Mutex<Vec<bool>>>,
   /// Since when each wait on the picture was asked to watch for what was done.
   waits: Arc<Mutex<Vec<Option<Instant>>>>,
   /// Whether a read of a window takes a second.
@@ -196,10 +198,6 @@ impl Screen for Pc {
     }
   }
 
-  async fn settled(&self, _: &str, _: &str, _: Option<Instant>) -> Result<(), Refusal> {
-    Ok(())
-  }
-
   async fn still(&self, window: &str, since: Option<Instant>) -> Result<(), Refusal> {
     self.waits.lock().unwrap().push(since);
     if window == "cover" && self.closing.load(Ordering::Relaxed) {
@@ -210,7 +208,8 @@ impl Screen for Pc {
   }
 
   // A monitor 100 pixels in from the desktop's left edge.
-  async fn desk(&self, _: &str, _: &str) -> Result<Monitor, Refusal> {
+  async fn desk(&self, _: &str, _: &str, beside: bool) -> Result<Monitor, Refusal> {
+    self.desks.lock().unwrap().push(beside);
     let mut picture = RgbImage::new(640, 480);
     for &[x, y] in self.painted.lock().unwrap().iter() {
       picture.put_pixel(x, y, Rgb([255, 0, 0]));
@@ -392,6 +391,18 @@ impl Cursors for Pc {
 
   fn returned(&self) {
     self.note("returned".into());
+  }
+
+  async fn watching(&self, controller: &Controller) -> Result<(), Refusal> {
+    if self.blind.load(Ordering::Relaxed) {
+      return Err(Refusal::coded(Code::NoticeNotShown, "no notice"));
+    }
+    self.note(format!("{} watched", controller.key));
+    Ok(())
+  }
+
+  fn unwatched(&self, controller: &str) {
+    self.note(format!("{controller} unwatched"));
   }
 
   fn panel(&self, _: &Standing) {}
@@ -1216,8 +1227,23 @@ async fn an_answer_tells_how_long_each_action_took_and_which_borrowed_the_real_h
 async fn watch(app: &App, key: &str) -> BufReader<DuplexStream> {
   app.ask(key, json!([{ "kind": "window", "id": "one" }])).await;
   let mut live = request(key, json!([]));
-  live["live"] = json!({ "seconds": 60, "width": 1280 });
+  live["live"] = json!({ "width": 1280 });
   app.send(live).await
+}
+
+fn pictures_alone(key: &str) -> Value {
+  let mut live = request(key, json!([]));
+  live["live"] = json!({ "width": 1280, "picturesOnly": true });
+  live
+}
+
+// A watching of pictures alone of window `one`, past its first picture.
+async fn sight(app: &App, key: &str) -> BufReader<DuplexStream> {
+  app.ask(key, json!([{ "kind": "window", "id": "one" }])).await;
+  let mut stream = app.send(pictures_alone(key)).await;
+  let first = heard(&mut stream).await;
+  assert_eq!((&first["live"], &first["n"]), (&json!("frame"), &json!(1)), "{first}");
+  stream
 }
 
 async fn heard(stream: &mut BufReader<DuplexStream>) -> Value {
@@ -1419,4 +1445,107 @@ async fn a_live_press_reaches_no_window_of_anothers_none_that_changed_and_none_w
   );
   assert!(ended["check"].is_object(), "{ended}");
   assert!(!app.pc.did().iter().any(|done| done.contains("presses")), "{:?}", app.pc.did());
+}
+
+#[tokio::test(start_paused = true)]
+async fn pictures_alone_go_on_beside_the_calls_that_act_and_hold_nothing_they_need() {
+  let app = app_on(kept("beside"));
+  let mut stream = sight(&app, "a").await;
+  app.pc.waits.lock().unwrap().clear();
+
+  // The same controller acts at once, and nothing waits for the screen to settle.
+  assert_eq!(app.ask("a", typing("one", &["x"])).await["ok"], true);
+  assert_eq!(app.pc.waits.lock().unwrap().as_slice(), [None]);
+  app.pc.painted.lock().unwrap().push([5, 5]);
+  say(&mut stream, json!({ "live": "seen", "frame": 1 })).await;
+  assert_eq!(heard(&mut stream).await["n"], 2);
+  assert!(app.pc.desks.lock().unwrap().iter().all(|&beside| beside));
+  assert!(app.pc.fronts.lock().unwrap().iter().all(|front| !front.contains("lent")));
+  assert!(app.pc.moved_windows.lock().unwrap().is_empty());
+
+  // The watching leaves while a borrowed action of the same controller goes on: nothing of it is let go.
+  let borrowing = app.send(request("a", typing("one", &["real-hang"]))).await;
+  app.pc.until("a borrows").await;
+  drop(stream);
+  app.pc.until("a unwatched").await;
+  assert!(!app.pc.did().iter().any(|done| done == "a halted" || done == "returned"));
+  assert_eq!(app.ask("b", typing("two", &["real"])).await["code"], "borrow-busy");
+  drop(borrowing);
+  app.pc.until("a halted").await;
+
+  app.pc.waits.lock().unwrap().clear();
+  app.ask("a", typing("one", &["x"])).await;
+  assert!(matches!(app.pc.waits.lock().unwrap().as_slice(), [Some(_)]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_watching_of_pictures_alone_ends_with_its_caller_the_person_or_silence_and_never_by_time() {
+  for way in ["end", "silence", "cut", "lock", "act"] {
+    let app = app_on(kept(&format!("sight-{way}")));
+    let mut stream = sight(&app, "a").await;
+
+    // Esc takes back what is borrowed, and nothing is.
+    app.pc.person.notify_waiters();
+    // Past ten minutes of a caller that is heard from, in one way: nothing but its words keeps the watching on.
+    say(&mut stream, json!({ "live": "seen", "frame": 1 })).await;
+    for _ in 0..if way == "end" { 70 } else { 0 } {
+      tokio::time::sleep(Duration::from_secs(9)).await;
+      say(&mut stream, json!({ "live": "seen", "frame": 1 })).await;
+    }
+    assert!(app.control.attached(), "{way}");
+
+    match way {
+      "end" => say(&mut stream, json!({ "live": "end" })).await,
+      "cut" => app.control.cut("a", "A").await.unwrap(),
+      "lock" => drop(app.lock.send_replace(true)),
+      "act" => act(&mut stream, 1, json!({ "kind": "click", "x": 1, "y": 2 })).await,
+      _ => {}
+    }
+    let began = Instant::now();
+    let ended = last(&mut stream).await;
+    let code = match way {
+      "cut" => json!("cut"),
+      "lock" => json!("locked"),
+      _ => Value::Null,
+    };
+    assert_eq!(
+      (&ended["ok"], &ended["code"]),
+      (&json!(way == "end" || way == "silence"), &code),
+      "{ended}"
+    );
+    assert!(way != "silence" || began.elapsed() <= Duration::from_secs(10), "{:?}", began.elapsed());
+    app.pc.until("a unwatched").await;
+    assert!(
+      !app.pc.did().iter().any(|done| done.contains("clicks") || done.contains("presses")),
+      "{way}"
+    );
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pictures_alone_are_refused_with_no_window_chosen_or_no_notice_shown() {
+  let app = app_on(kept("sight-refused"));
+  let unchosen = answer(app.send(pictures_alone("a")).await).await;
+  assert_eq!(unchosen["ok"], false, "{unchosen}");
+
+  app.ask("a", json!([{ "kind": "window", "id": "one" }])).await;
+  app.pc.blind.store(true, Ordering::Relaxed);
+  let refused = answer(app.send(pictures_alone("a")).await).await;
+  assert_eq!(
+    (&refused["code"], &refused["took"]["live"]["frames"]),
+    (&json!("notice-not-shown"), &json!(0)),
+    "{refused}"
+  );
+  assert!(app.pc.desks.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_yielding_engine_ends_a_watching_that_would_keep_it_for_good() {
+  let (_, _control, streams, serving) = engine("yield-watched");
+  answer(line(&streams, &wanting("new", "a", json!([{ "kind": "window", "id": "one" }]))).await).await;
+  let mut stream = line(&streams, &format!("{}\n", pictures_alone("a"))).await;
+  assert_eq!(heard(&mut stream).await["live"], "frame");
+  assert_eq!(answer(line(&streams, YIELD).await).await["ok"], true);
+  assert_eq!(last(&mut stream).await["code"], "engine-outdated");
+  serving.await.unwrap();
 }

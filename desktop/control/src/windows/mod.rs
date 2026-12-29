@@ -858,11 +858,6 @@ impl Screen for Windows {
     }
   }
 
-  async fn settled(&self, controller: &str, window: &str, since: Option<Instant>) -> Result<(), Refusal> {
-    let (hwnd, _) = windows::parse(window)?;
-    self.feed(window, hwnd).await?.settled(controller, since).await
-  }
-
   async fn still(&self, window: &str, since: Option<Instant>) -> Result<(), Refusal> {
     windows::refuse_on_secure_desktop()?;
     let (hwnd, _) = windows::parse(window)?;
@@ -872,8 +867,8 @@ impl Screen for Windows {
     self.feed(window, hwnd).await?.still(since).await
   }
 
-  async fn desk(&self, controller: &str, window: &str) -> Result<Monitor, Refusal> {
-    self.watched(controller, window).await
+  async fn desk(&self, controller: &str, window: &str, beside: bool) -> Result<Monitor, Refusal> {
+    self.watched(controller, window, beside).await
   }
 
   async fn pictures(&self, controller: &str, window: &str, whole: bool) -> Result<Pictures, Refusal> {
@@ -1035,7 +1030,7 @@ impl Cursors for Windows {
 
   // Nothing is borrowed before the person can see that it is.
   async fn borrowing(&self, controller: &Controller, watching: bool) -> Result<(), Refusal> {
-    borrow::refuse_on_full_screen()?;
+    borrow::refuse_on_full_screen("that the mouse and keyboard are borrowed")?;
     let (shown, on_screen) = oneshot::channel();
     let label = controller.label.clone();
     self.screen.send(screen::Command::Borrowing {
@@ -1054,6 +1049,26 @@ impl Cursors for Windows {
 
   fn returned(&self) {
     self.screen.send(screen::Command::Returned);
+  }
+
+  async fn watching(&self, controller: &Controller) -> Result<(), Refusal> {
+    borrow::refuse_on_full_screen("that the screen is seen")?;
+    let (shown, on_screen) = oneshot::channel();
+    let (key, label) = (controller.key.clone(), controller.label.clone());
+    self.screen.send(screen::Command::Seeing { key, label, shown });
+    if matches!(timeout(DRAWN_MOST, on_screen).await, Ok(Ok(true))) {
+      return Ok(());
+    }
+    let message = "The notice that the screen is seen could not be shown.";
+    Err(Refusal::coded(Code::NoticeNotShown, message))
+  }
+
+  fn unwatched(&self, controller: &str) {
+    self.streams.forget(&live::beside(controller));
+    if self.screen.started() {
+      let key = controller.to_owned();
+      self.screen.send(screen::Command::Unseeing { key });
+    }
   }
 
   fn panel(&self, standing: &Standing) {

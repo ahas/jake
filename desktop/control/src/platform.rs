@@ -162,23 +162,20 @@ pub trait Screen {
   /// What the window showed of the input within a moment.
   fn answered(&self, watch: Self::Watch) -> impl Future<Output = Effect> + Send;
 
-  /// Resolves once the window's picture has settled: one that differs from what `controller` last saw as it
-  /// stands, and one that does not at once, or where something was done at `since` once that had its moment.
-  fn settled(
-    &self,
-    controller: &str,
-    window: &str,
-    since: Option<Instant>,
-  ) -> impl Future<Output = Result<(), Refusal>> + Send;
-
   /// Resolves once the window's picture can be taken: at once where nothing was done, else once what was done
   /// from `since` on has had its moment to show.
   fn still(&self, window: &str, since: Option<Instant>)
   -> impl Future<Output = Result<(), Refusal>> + Send;
 
-  /// The monitor the window in front is on, or `window`'s where none is in front. It is captured from the first
-  /// call until the controller leaves.
-  fn desk(&self, controller: &str, window: &str) -> impl Future<Output = Result<Monitor, Refusal>> + Send;
+  /// The monitor the window in front is on, or `window`'s where none is in front; with `beside`, `window`'s
+  /// whatever is in front. It is captured from the first call until the controller leaves, and with `beside`
+  /// until `unwatched`, apart from what the controller's calls halt.
+  fn desk(
+    &self,
+    controller: &str,
+    window: &str,
+    beside: bool,
+  ) -> impl Future<Output = Result<Monitor, Refusal>> + Send;
 
   /// What `controller` has not seen of the window as it stands, the whole of it too where `whole` asks.
   fn pictures(
@@ -277,6 +274,13 @@ pub trait Cursors {
 
   /// Take the borrowing notice down.
   fn returned(&self);
+
+  /// Show that the controller sees the screen while nothing is borrowed; answers once the notice is on the
+  /// screen, where it stands beside any other until `unwatched`.
+  fn watching(&self, controller: &Controller) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// Take down the controller's notice that it sees the screen, and end what was captured for it.
+  fn unwatched(&self, controller: &str);
 
   /// Show the panel as it stands, or take it down.
   fn panel(&self, standing: &Standing);
@@ -380,15 +384,11 @@ impl Screen for Unsupported {
     Effect::Unknown
   }
 
-  async fn settled(&self, _: &str, _: &str, _: Option<Instant>) -> Result<(), Refusal> {
-    Err(unsupported())
-  }
-
   async fn still(&self, _: &str, _: Option<Instant>) -> Result<(), Refusal> {
     Err(unsupported())
   }
 
-  async fn desk(&self, _: &str, _: &str) -> Result<Monitor, Refusal> {
+  async fn desk(&self, _: &str, _: &str, _: bool) -> Result<Monitor, Refusal> {
     Err(unsupported())
   }
 
@@ -453,6 +453,12 @@ impl Cursors for Unsupported {
   }
 
   fn returned(&self) {}
+
+  async fn watching(&self, _: &Controller) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  fn unwatched(&self, _: &str) {}
 
   fn panel(&self, _: &Standing) {}
 

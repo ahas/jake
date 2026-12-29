@@ -472,9 +472,8 @@ implements and the rules every system shares; Windows is the one implemented, an
 - **A call is answered with the screen as it stands.** The chosen window is read once, for its controls and for
   what an input is judged by, and a call that only lists the windows reads none. The picture is waited for only
   after something was done, an input, an `open` or an `approve`: a moment for it to show, then until it has stood
-  200 ms, a second at most. The `wait` action lets a picture that differs from the one last answered settle; one
-  that does not has stood 400 ms already or is waited for that long, and after something done in the same request
-  its change is waited for until a second has passed since. A read is reused while its window
+  200 ms, a second at most. While a watching of pictures alone stands for the controller, that wait is left out,
+  since the watching tells what shows. A read is reused while its window
   stands where it was and looks as it did, a text caret aside; a web document's only for 5 seconds and uncovered,
   since a browser behind other windows may stop drawing. An input drops what was read of its window.
 - **A place is named by a control's id, its name or a point.** A name, with a role where given, is looked for in
@@ -551,10 +550,12 @@ implements and the rules every system shares; Windows is the one implemented, an
   places in the picture's pixels. Their mouse and keyboard are held only while an act moves the real ones or a
   stroke holds its button, on the terms of a borrowed action, a wheel going from behind as everywhere. The
   window it watches stays in front until the call ends, and the person's own comes back then. 10 seconds of one
-  hold let go of the button and the call goes on. It ends at Esc during a hold, a cut, a lock, `end`, its
-  seconds running out, the connection closing, or no `seen` or `act` for 5 seconds after the first picture and
-  10 after that. The button comes up, the notice goes and, where the caller is still there, the last line
-  answers with the screen as it stands.
+  hold let go of the button and the call goes on. It ends at Esc during a hold, a cut, a lock, `end`, the
+  connection closing, a resident engine leaving for another, or no `seen` or `act` for 5 seconds after the first
+  picture and 10 after that. The button comes up, the notice goes and, where the caller is still there, the last
+  line answers with the screen as it stands.
+  - **It has no time limit:** it lasts until one of those ends it. The silence limit ends a call whose caller
+    hangs, which would otherwise keep the person's screen watched with nobody reading it.
   - The notice says the screen is being watched. The monitor of the window
     in front is captured until the controller leaves, without the program's own drawings, and its pictures are
     kept nowhere.
@@ -566,6 +567,12 @@ implements and the rules every system shares; Windows is the one implemented, an
     where another has it. A check for a person in it ends the call with nothing pressed.
   - A stroke is drawn segment by segment, so a newer one takes the place of the points left. `stop` drops what
     is under way and what waits.
+- **A live call of pictures alone** (`live` with `picturesOnly`) sends the same pictures and takes no act. It
+  runs beside the controller's other calls: it takes no turn, moves no window, borrows nothing and reads no
+  control, and shows the monitor of the chosen window, whatever is in front. A notice of its own says the screen
+  is seen, and stands while the watching does; the call is refused `notice-not-shown` where it cannot be put up.
+  The controller counts as attached, so the panel names it and cuts it. It ends as the other live call does,
+  except that Esc, which takes back only what is borrowed, leaves it, and it answers without the screen.
 - **What the window cannot tell:** an input that was taken without showing anything within the second is sent a
   second time where it is borrowed for, a wheel through UI Automation, and is answered `no-effect` where it is
   not, a copy to the clipboard among those.

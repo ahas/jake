@@ -116,6 +116,8 @@ struct Words {
   borrowing: String,
   borrowing_hint: String,
   watching: String,
+  seeing: String,
+  seeing_hint: String,
   /// What the person's own remote debugging switch opens.
   debugging: Vec<String>,
 }
@@ -147,6 +149,11 @@ pub fn colour(at: usize) -> u32 {
 pub fn borrowing(label: &str, watching: bool) -> (String, &'static str) {
   let words = if watching { &WORDS.watching } else { &WORDS.borrowing };
   (words.replace("{name}", label), WORDS.borrowing_hint.as_str())
+}
+
+/// What the notice says while the controller named `label` only sees the screen, and what stops it.
+pub fn seeing(label: &str) -> (String, &'static str) {
+  (WORDS.seeing.replace("{name}", label), WORDS.seeing_hint.as_str())
 }
 
 /// How the panel's words are set.

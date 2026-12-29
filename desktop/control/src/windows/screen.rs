@@ -73,6 +73,15 @@ pub enum Command {
     shown: oneshot::Sender<bool>,
   },
   Returned,
+  /// Show that the controller sees the screen.
+  Seeing {
+    key: String,
+    label: String,
+    shown: oneshot::Sender<bool>,
+  },
+  Unseeing {
+    key: String,
+  },
   /// Keep every window drawn here out of screen capture, or stop doing so; each asking is counted.
   Unseen(bool),
   /// The main button or a dragged pointer anywhere, as the mouse hook heard it.
@@ -241,6 +250,10 @@ fn run(
             let _ = shown.send(panel.borrowing(&label, watching));
           }
           Command::Returned => panel.returned(),
+          Command::Seeing { key, label, shown } => {
+            let _ = shown.send(panel.seeing(key, &label));
+          }
+          Command::Unseeing { key } => panel.unseeing(&key),
           Command::Unseen(more) => unseen(more),
           Command::Pointer { act, at, flags } => panel.pointer(act, at, flags),
         }

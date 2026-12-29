@@ -15,8 +15,6 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use crate::platform::{Effect, Pictures, Refusal};
 use crate::wire::{Change, Code, Patch, Rect, Shot};
 
-/// How long a picture stays the same before a wait for it counts it as settled.
-const QUIET: Duration = Duration::from_millis(400);
 /// The longest a look waits for what was just done to show in the stream, a couple of its frames.
 const GRACE: Duration = Duration::from_millis(200);
 /// How long a picture stays the same before a look after something done takes it.
@@ -33,8 +31,6 @@ const AMBIENT: Duration = Duration::from_millis(500);
 const AMBIENT_PERCENT: usize = 50;
 /// The widest a text caret blinks, in pixels.
 const CARET: usize = 6;
-/// The longest a picture that keeps changing, a video's, is waited for.
-const SETTLE_MOST: Duration = Duration::from_secs(2);
 /// How long a new stream is given to deliver its first picture.
 const FIRST_MOST: Duration = Duration::from_secs(5);
 /// The side of the squares two pictures are compared in.
@@ -202,24 +198,6 @@ impl Feed {
         })
     });
     matches!(timeout(MOVE_MOST, answered).await, Ok(Ok(_)))
-  }
-
-  /// Resolves once the picture has settled. A picture that differs from what the controller last saw only has to
-  /// stand still; one that does not is taken as it stands, unless something was done at `since`, whose change is
-  /// waited for a moment from then.
-  pub async fn settled(&self, controller: &str, since: Option<Instant>) -> Result<(), Refusal> {
-    let seen = self.seen().get(controller).cloned();
-    let before = seen.or_else(|| self.latest.borrow().picture.clone());
-    // A new stream's first picture has stood no while yet; a window that delivers none is not waited on for it.
-    self.first().await;
-    let mut latest = self.latest.subscribe();
-    let differs = |latest: &Latest| latest.closed || latest.picture != before;
-    let until = since.map_or_else(Instant::now, |since| since + ACTED_MOST);
-    let came = timeout_at(until, latest.wait_for(differs)).await.is_ok();
-    if came || since.is_none() {
-      self.quiet(QUIET, SETTLE_MOST).await;
-    }
-    if self.closed() { Err(gone()) } else { Ok(()) }
   }
 
   // Waits out the changes under way, no longer than a picture that never settles is given.
@@ -636,24 +614,10 @@ mod tests {
   }
 
   #[tokio::test(start_paused = true)]
-  async fn a_look_waits_for_the_picture_to_settle_and_a_video_only_so_long() {
+  async fn a_look_after_an_input_waits_for_the_picture_to_stand_and_a_video_only_so_long() {
     let feed = Arc::new(Feed::default());
     feed.push(blank());
     feed.pictures("a", false).await.unwrap();
-
-    // A change that came before the wait counts, once the picture has been still.
-    let pushed = Instant::now();
-    feed.push(painted(0, 0, 10, 10));
-    feed.settled("a", None).await.unwrap();
-    assert_eq!(Instant::now() - pushed, QUIET);
-
-    // A picture that stands as it was last seen is waited for no longer, unless something was just done.
-    feed.pictures("a", false).await.unwrap();
-    let asked = Instant::now();
-    feed.settled("a", None).await.unwrap();
-    assert_eq!(Instant::now(), asked);
-    feed.settled("a", Some(asked)).await.unwrap();
-    assert_eq!(Instant::now() - asked, ACTED_MOST);
 
     // A look where nothing was done waits for nothing.
     let asked = Instant::now();
@@ -672,7 +636,7 @@ mod tests {
     assert!(!feed.pictures("a", false).await.unwrap().changes.is_empty());
 
     // What shows nothing is waited for no longer than its moment.
-    tokio::time::sleep(QUIET).await;
+    tokio::time::sleep(ACTED_MOST).await;
     let done = Instant::now();
     feed.still(Some(done)).await.unwrap();
     assert_eq!(Instant::now() - done, GRACE);
@@ -681,7 +645,7 @@ mod tests {
     let playing = tokio::spawn(async move {
       for frame in (1..600).cycle() {
         video.push(painted(frame, 0, 10, 10));
-        tokio::time::sleep(QUIET / 4).await;
+        tokio::time::sleep(ACTED_QUIET / 2).await;
       }
     });
     tokio::task::yield_now().await;
@@ -691,9 +655,6 @@ mod tests {
     feed.still(Some(asked)).await.unwrap();
     let waited = Instant::now() - asked;
     assert!((ACTED_MOST..=GRACE + ACTED_MOST).contains(&waited), "{waited:?}");
-    let asked = Instant::now();
-    feed.settled("a", None).await.unwrap();
-    assert_eq!(Instant::now() - asked, SETTLE_MOST);
     playing.abort();
 
     // A field counts as filled by more than a caret's width of change inside it.
@@ -704,17 +665,6 @@ mod tests {
     feed.push(painted(100, 100, 40, 20));
     assert!(feed.filled(&blank(), [90, 90, 100, 40]).await);
     assert!(!feed.filled(&blank(), [300, 300, 100, 40]).await);
-
-    // A new stream's first picture is waited for, and then has to stand.
-    let feed = Arc::new(Feed::default());
-    let late = Arc::clone(&feed);
-    let asked = Instant::now();
-    tokio::spawn(async move {
-      tokio::time::sleep(GRACE).await;
-      late.push(blank());
-    });
-    feed.settled("a", None).await.unwrap();
-    assert_eq!(Instant::now() - asked, GRACE + QUIET);
 
     // A still picture is watched without a wait, and what an earlier input left moving hides no later effect.
     let feed = Arc::new(Feed::default());

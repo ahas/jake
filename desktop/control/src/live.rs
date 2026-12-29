@@ -1,4 +1,5 @@
-// A watched screen: its pictures go out while the tool acts on what they show, over the one connection.
+// A watched screen: its pictures go out over the one connection, while the tool acts on what they show over it
+// or beside other calls that act.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,6 +50,8 @@ struct Shown {
   since: u64,
 }
 
+type Lines = mpsc::UnboundedReceiver<Option<PcLine>>;
+
 struct View {
   sending: Sending,
   shown: Option<Shown>,
@@ -56,6 +59,8 @@ struct View {
 
 /// What the parts of one live call share.
 struct Watched {
+  /// Whether only pictures are sent, of the chosen window's monitor.
+  beside: bool,
   out: mpsc::UnboundedSender<Option<PcLine>>,
   view: Arc<Mutex<View>>,
   /// Where the pen is while a stroke holds the button.
@@ -80,7 +85,8 @@ enum End {
   /// The caller said so, or what refused the watching.
   Done(Result<(), Refusal>),
   Silent,
-  TimedOut,
+  /// The engine here is leaving for another, which an unending watching would keep waiting.
+  Leaving,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -88,6 +94,43 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Watched {
+  fn new(live: Live) -> (Self, Lines) {
+    let (out, lines) = mpsc::unbounded_channel();
+    let watched = Self {
+      beside: live.pictures_only,
+      out,
+      view: Arc::new(Mutex::new(View {
+        sending: Sending::new(live.width),
+        shown: None,
+      })),
+      down: Mutex::default(),
+      under: Mutex::default(),
+      stops: watch::Sender::default(),
+      started: Notify::new(),
+      news: Notify::new(),
+      noticed: AtomicBool::new(false),
+      frames: AtomicU64::new(0),
+      acted: AtomicU64::new(0),
+    };
+    (watched, lines)
+  }
+
+  fn answer(&self, began: Instant) -> (Answer, Took) {
+    let answer = Answer {
+      ok: true,
+      ..Answer::default()
+    };
+    let took = Took {
+      live: Some(Lived {
+        ms: millis(began.elapsed()),
+        frames: self.frames.load(Ordering::Relaxed),
+        actions: self.acted.load(Ordering::Relaxed),
+      }),
+      ..Took::default()
+    };
+    (answer, took)
+  }
+
   fn did(&self, id: u64, began: Instant, refusal: Option<Refusal>) {
     let (code, message) = refusal.map_or((None, None), |refusal| (refusal.code, Some(refusal.message)));
     let line = PcLine::Did {
@@ -117,24 +160,9 @@ impl<P: Platform> Control<P> {
   {
     let began = Instant::now();
     let key = request.controller.key.as_str();
-    let (out, mut lines) = mpsc::unbounded_channel::<Option<PcLine>>();
+    let (watched, lines) = Watched::new(live);
     let (acts, taken) = mpsc::unbounded_channel();
-    let watched = Watched {
-      out,
-      view: Arc::new(Mutex::new(View {
-        sending: Sending::new(live.width),
-        shown: None,
-      })),
-      down: Mutex::default(),
-      under: Mutex::default(),
-      stops: watch::Sender::default(),
-      started: Notify::new(),
-      news: Notify::new(),
-      noticed: AtomicBool::new(false),
-      frames: AtomicU64::new(0),
-      acted: AtomicU64::new(0),
-    };
-    let listening = self.listen(request, &watched, reader, acts);
+    let listening = self.listen(request, &watched, reader, Some(acts));
     tokio::pin!(listening);
     let lane = self.registry.lane(key);
     let _lane = tokio::select! {
@@ -147,18 +175,7 @@ impl<P: Platform> Control<P> {
     self.registry.name(key, &request.controller.label);
     self.platform.settle(key, false).await;
 
-    let writing = async {
-      while let Some(Some(line)) = lines.recv().await {
-        let Ok(mut bytes) = serde_json::to_vec(&line) else {
-          return false;
-        };
-        bytes.push(b'\n');
-        if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
-          return false;
-        }
-      }
-      true
-    };
+    let writing = written(lines, writer);
     tokio::pin!(writing);
     let end = {
       let taken_back = self.platform.taken_back();
@@ -166,9 +183,10 @@ impl<P: Platform> Control<P> {
         biased;
         () = taken_back => End::Barred(interrupted(TAKEN_BACK)),
         refusal = self.barred(key) => End::Barred(refusal),
+        () = self.leaving() => End::Leaving,
         end = &mut listening => end,
         _ = &mut writing => End::Gone,
-        end = quiet(&watched, live) => end,
+        end = quiet(&watched) => end,
         end = self.session(request, &watched, taken) => end,
       }
     };
@@ -203,31 +221,8 @@ impl<P: Platform> Control<P> {
       return None;
     }
 
-    let mut answer = Answer {
-      ok: true,
-      ..Answer::default()
-    };
-    let ended = match end {
-      End::Barred(refusal) => Err(refusal),
-      End::Done(done) => done,
-      End::Silent => {
-        let note = "Nothing was heard from the caller, so the watching ended.";
-        answer.notes.push(note.to_owned());
-        Ok(())
-      }
-      End::TimedOut | End::Gone => {
-        answer.notes.push("The watching ran out its seconds.".to_owned());
-        Ok(())
-      }
-    };
-    let mut took = Took {
-      live: Some(Lived {
-        ms: millis(began.elapsed()),
-        frames: watched.frames.load(Ordering::Relaxed),
-        actions: watched.acted.load(Ordering::Relaxed),
-      }),
-      ..Took::default()
-    };
+    let (mut answer, mut took) = watched.answer(began);
+    let ended = ended(end, &mut answer);
     let seen = tokio::select! {
       biased;
       refusal = self.barred(key) => Err(refusal),
@@ -235,11 +230,80 @@ impl<P: Platform> Control<P> {
     };
     answer.took = Some(took);
     if let Err(refusal) = ended.and(lifted).and(seen) {
-      answer.ok = false;
-      answer.code = refusal.code;
-      answer.message = Some(refusal.message);
+      fail(&mut answer, refusal);
     }
     Some(answer)
+  }
+
+  /// Send pictures of the chosen window's monitor until something ends it, beside whatever calls of the
+  /// controller act meanwhile: no lane, turn, window order or borrowed hand is taken, and nothing of those calls
+  /// is halted or read. The answer says how it ended; none where the caller left.
+  pub(crate) async fn show_screen<R, W>(
+    &self,
+    request: &Request,
+    live: Live,
+    reader: &mut BufReader<R>,
+    writer: &mut W,
+  ) -> Option<Answer>
+  where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+  {
+    let began = Instant::now();
+    let controller = &request.controller;
+    let key = controller.key.as_str();
+    if let Err(refusal) = self.check(key) {
+      return Some(refused(refusal, 0));
+    }
+    if self.registry.remembered(key).is_none() {
+      let message = "No window is chosen: choose one with window or open.";
+      return Some(refused(Refusal::plain(message), 0));
+    }
+    let (watched, lines) = Watched::new(live);
+    let presence = self.registry.watch(key, &controller.label);
+    let writing = written(lines, writer);
+    tokio::pin!(writing);
+    let end = tokio::select! {
+      biased;
+      refusal = self.barred(key) => End::Barred(refusal),
+      () = self.leaving() => End::Leaving,
+      end = self.listen(request, &watched, reader, None) => end,
+      _ = &mut writing => End::Gone,
+      end = quiet(&watched) => end,
+      refusal = self.pictures_alone(request, &watched) => End::Done(Err(refusal)),
+    };
+    drop(presence);
+    // A newer watching of the controller keeps the notice.
+    if !self.registry.watched(key) {
+      self.platform.unwatched(key);
+    }
+    if matches!(end, End::Gone) {
+      return None;
+    }
+    let _ = watched.out.send(None);
+    if !matches!(timeout(CLOSE_MOST, &mut writing).await, Ok(true)) {
+      return None;
+    }
+    let (mut answer, took) = watched.answer(began);
+    answer.took = Some(took);
+    if let Err(refusal) = ended(end, &mut answer) {
+      fail(&mut answer, refusal);
+    }
+    Some(answer)
+  }
+
+  // The notice, then the pictures.
+  async fn pictures_alone(&self, request: &Request, watched: &Watched) -> Refusal {
+    if let Err(refusal) = self.platform.watching(&request.controller).await {
+      return refusal;
+    }
+    loop {
+      if let Err(refusal) = self.frame(request, watched).await {
+        return refusal;
+      }
+      watched.started.notify_one();
+      sleep(TICK).await;
+    }
   }
 
   async fn session(&self, request: &Request, watched: &Watched, acts: mpsc::UnboundedReceiver<Act>) -> End {
@@ -283,14 +347,14 @@ impl<P: Platform> Control<P> {
     Ok(())
   }
 
-  // The window chosen is the one whose monitor is shown where none is in front.
-  async fn monitor(&self, key: &str) -> Result<Monitor, Refusal> {
+  // The window chosen is the one whose monitor is shown where none is in front, and always where `beside`.
+  async fn monitor(&self, key: &str, beside: bool) -> Result<Monitor, Refusal> {
     let window = self.registry.remembered(key).map(|opened| opened.window).unwrap_or_default();
-    self.platform.desk(key, &window).await
+    self.platform.desk(key, &window, beside).await
   }
 
   async fn frame(&self, request: &Request, watched: &Watched) -> Result<(), Refusal> {
-    let monitor = self.monitor(&request.controller.key).await?;
+    let monitor = self.monitor(&request.controller.key, watched.beside).await?;
     let view = Arc::clone(&watched.view);
     let line = tokio::task::spawn_blocking(move || {
       let mut view = locked(&view);
@@ -336,7 +400,7 @@ impl<P: Platform> Control<P> {
     request: &Request,
     watched: &Watched,
     reader: &mut BufReader<R>,
-    acts: mpsc::UnboundedSender<Act>,
+    acts: Option<mpsc::UnboundedSender<Act>>,
   ) -> End {
     loop {
       let mut line = Vec::new();
@@ -353,6 +417,9 @@ impl<P: Platform> Control<P> {
           watched.news.notify_one();
         }
         Ok(ToolLine::Act { id, frame, action }) => {
+          let Some(acts) = &acts else {
+            return End::Done(Err(Refusal::plain("A watching of pictures alone takes no act.")));
+          };
           watched.news.notify_one();
           let arrived = Instant::now();
           let stops = *watched.stops.borrow();
@@ -397,7 +464,7 @@ impl<P: Platform> Control<P> {
     let [width, height] = shown.sent.map(|length| length as i32);
     within(places.iter().copied(), [width, height])?;
     if let Some(&at) = pressed {
-      let monitor = self.monitor(key).await?;
+      let monitor = self.monitor(key, false).await?;
       if monitor.number != shown.number || locked(&watched.view).sending.stale(&monitor.picture, at, frame)
       {
         return Err(stale());
@@ -660,7 +727,7 @@ impl<P: Platform> Control<P> {
     match input {
       Input::Move { .. } | Input::Release => {}
       Input::Type { .. } | Input::Keys { .. } => {
-        let front = self.monitor(key).await?.front;
+        let front = self.monitor(key, false).await?.front;
         let front = front.ok_or_else(|| Refusal::plain("No window is in front to type into."))?;
         if front.elevated {
           return Err(Refusal::coded(Code::Elevated, level::BLOCKED));
@@ -721,20 +788,51 @@ fn course(stroke: Input) -> (VecDeque<[i32; 2]>, bool) {
   (points.collect(), hold)
 }
 
-// Resolves once the watching has run its time, or the caller has not been heard from: counted from the first
-// picture on.
-async fn quiet(watched: &Watched, live: Live) -> End {
-  watched.started.notified().await;
-  let out = sleep(Duration::from_secs(live.seconds));
-  tokio::pin!(out);
-  let mut most = FIRST_WORD_MOST;
-  loop {
-    tokio::select! {
-      () = &mut out => return End::TimedOut,
-      heard = timeout(most, watched.news.notified()) => match heard {
-        Ok(()) => most = SILENCE_MOST,
-        Err(_) => return End::Silent,
-      },
+// Write the lines out until the last is told; false where the caller takes no more.
+async fn written(mut lines: Lines, writer: &mut (impl AsyncWrite + Unpin)) -> bool {
+  while let Some(Some(line)) = lines.recv().await {
+    let Ok(mut bytes) = serde_json::to_vec(&line) else {
+      return false;
+    };
+    bytes.push(b'\n');
+    if writer.write_all(&bytes).await.is_err() || writer.flush().await.is_err() {
+      return false;
     }
   }
+  true
+}
+
+// What the answer says of how the watching ended; a caller that left takes none.
+fn ended(end: End, answer: &mut Answer) -> Result<(), Refusal> {
+  match end {
+    End::Barred(refusal) => Err(refusal),
+    End::Done(done) => done,
+    End::Silent => {
+      let note = "Nothing was heard from the caller, so the watching ended.";
+      answer.notes.push(note.to_owned());
+      Ok(())
+    }
+    End::Leaving => Err(Refusal::coded(
+      Code::EngineOutdated,
+      "The engine here is another version and is leaving, so the watching ended.",
+    )),
+    End::Gone => Ok(()),
+  }
+}
+
+fn fail(answer: &mut Answer, refusal: Refusal) {
+  answer.ok = false;
+  answer.code = refusal.code;
+  answer.message = Some(refusal.message);
+}
+
+// Resolves once the caller has not been heard from, counted from the first picture on. A watching has no time
+// limit, so this silence is what ends one whose caller hangs.
+async fn quiet(watched: &Watched) -> End {
+  watched.started.notified().await;
+  let mut most = FIRST_WORD_MOST;
+  while timeout(most, watched.news.notified()).await.is_ok() {
+    most = SILENCE_MOST;
+  }
+  End::Silent
 }

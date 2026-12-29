@@ -10,7 +10,6 @@ use crate::check::Shown;
 const VERSION: u32 = 1;
 const WAIT_MOST_MS: u64 = 600_000;
 const STROKE_POINTS: RangeInclusive<usize> = 2..=200;
-const LIVE_MOST_SECONDS: u64 = 600;
 /// What every line of a live call but its last starts with, which is all a relay reads of one.
 pub const LIVE_LINE: &str = "{\"live\":";
 
@@ -32,11 +31,13 @@ pub struct Request {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Live {
-  /// The longest the watching lasts.
-  pub seconds: u64,
   /// The widest a picture of the screen is sent.
   pub width: u32,
+  /// Only pictures are sent: no act is taken and nothing of the PC is borrowed, moved or held.
+  #[serde(default)]
+  pub pictures_only: bool,
 }
 
 /// A line the PC sends while it is watched.
@@ -152,8 +153,8 @@ impl Request {
       if !request.actions.is_empty() {
         return Err("A live request carries no actions.".to_owned());
       }
-      if !(1..=LIVE_MOST_SECONDS).contains(&live.seconds) || live.width == 0 {
-        return Err(format!("live takes 1 to {LIVE_MOST_SECONDS} seconds and a width above 0."));
+      if live.width == 0 {
+        return Err("live takes a width above 0.".to_owned());
       }
     }
     for action in &request.actions {
@@ -204,7 +205,6 @@ pub enum Role {
 pub enum Action {
   Windows,
   View,
-  Wait,
   Done,
   /// The person's yes for one check, given in the room: the message it was said in and how long ago.
   Approve {
@@ -550,7 +550,6 @@ mod tests {
     let sent = [
       (json!({ "kind": "windows" }), format!("{:?}", Action::Windows)),
       (json!({ "kind": "view" }), format!("{:?}", Action::View)),
-      (json!({ "kind": "wait" }), format!("{:?}", Action::Wait)),
       (json!({ "kind": "done" }), format!("{:?}", Action::Done)),
       (json!({ "kind": "front", "id": "w" }), format!("{:?}", Action::Front { id: "w".into() })),
       (json!({ "kind": "back", "id": "w" }), format!("{:?}", Action::Back { id: "w".into() })),
@@ -672,28 +671,28 @@ mod tests {
 
   #[test]
   fn a_live_request_carries_no_actions_and_a_live_line_acts_only_within_bounds() {
-    let request = |actions: Value, seconds: u64, width: u32| {
+    let request = |actions: Value, live: Value| {
       let request = json!({
         "version": 1,
         "controller": { "key": "a", "label": "A", "role": "worker" },
         "actions": actions,
         "waitMs": 0,
-        "live": { "seconds": seconds, "width": width },
+        "live": live,
       });
       Request::read(request.to_string().as_bytes())
     };
-    let live = request(json!([]), 600, 1280).unwrap().live;
+    let driving = request(json!([]), json!({ "width": 1280 })).unwrap().live;
     assert_eq!(
-      live,
+      driving,
       Some(Live {
-        seconds: 600,
-        width: 1280
+        width: 1280,
+        pictures_only: false
       })
     );
-    assert!(request(json!([{ "kind": "view" }]), 600, 1280).is_err());
-    assert!(request(json!([]), 0, 1280).is_err());
-    assert!(request(json!([]), 601, 1280).is_err());
-    assert!(request(json!([]), 600, 0).is_err());
+    let watching = request(json!([]), json!({ "width": 640, "picturesOnly": true })).unwrap().live;
+    assert!(watching.is_some_and(|live| live.pictures_only));
+    assert!(request(json!([{ "kind": "view" }]), json!({ "width": 1280 })).is_err());
+    assert!(request(json!([]), json!({ "width": 0 })).is_err());
 
     let act = |action: Value| json!({ "live": "act", "id": 1, "frame": 2, "action": action }).to_string();
     let held = json!({ "kind": "stroke", "points": vec![json!({ "x": 1, "y": 2 }); 2], "hold": true });

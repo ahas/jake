@@ -13,5 +13,7 @@
   "borrowing": "{name} · 마우스와 키보드 사용 중",
   "borrowingHint": "Esc를 누르면 바로 돌려받습니다",
   "watching": "{name} · 화면을 보며 마우스와 키보드 사용 중",
+  "seeing": "{name} · 화면 보는 중",
+  "seeingHint": "패널에서 연결을 해제하면 멈춥니다",
   "debugging": ["브라우저의 원격 디버깅을 켜면", "로그인한 페이지에도 조작이 도달합니다."]
 }

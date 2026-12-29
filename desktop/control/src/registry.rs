@@ -49,6 +49,8 @@ struct Remembered {
 struct Present {
   label: String,
   calls: usize,
+  // Watchings standing, which keep the controller attached and nothing else.
+  watches: usize,
   until: Option<Instant>,
   done: bool,
 }
@@ -110,6 +112,24 @@ impl Registry {
       registry: self,
       key: key.to_owned(),
     }
+  }
+
+  /// A watching of the controller's screen: it stays attached while this stands, and holds no turn and nothing
+  /// borrowed, whatever its calls do beside it.
+  pub fn watch(&self, key: &str, label: &str) -> Watch<'_> {
+    let mut state = self.state();
+    let present = state.present.entry(key.to_owned()).or_default();
+    present.watches += 1;
+    present.done = false;
+    label.clone_into(&mut present.label);
+    Watch {
+      registry: self,
+      key: key.to_owned(),
+    }
+  }
+
+  pub fn watched(&self, key: &str) -> bool {
+    self.state().present.get(key).is_some_and(|present| present.watches > 0)
   }
 
   /// Take the window for the controller, waiting in the order of asking for up to `wait`; the holder where it
@@ -215,7 +235,9 @@ impl Registry {
     let gone: Vec<String> = state
       .present
       .iter()
-      .filter(|(_, present)| present.calls == 0 && present.until.is_none_or(|until| until <= now))
+      .filter(|(_, present)| {
+        present.calls == 0 && present.watches == 0 && present.until.is_none_or(|until| until <= now)
+      })
       .map(|(key, _)| key.clone())
       .collect();
     for key in &gone {
@@ -255,7 +277,9 @@ impl Registry {
     state
       .present
       .iter()
-      .filter(|(_, present)| present.calls > 0 || present.until.is_some_and(|until| until > now))
+      .filter(|(_, present)| {
+        present.calls > 0 || present.watches > 0 || present.until.is_some_and(|until| until > now)
+      })
       .map(|(key, _)| key.clone())
       .collect()
   }
@@ -385,7 +409,29 @@ impl Drop for Call<'_> {
     if let Some(present) = state.present.get_mut(&self.key) {
       present.calls = present.calls.saturating_sub(1);
       present.until = Some(now + PRESENCE);
-      if present.calls == 0 && present.done {
+      if present.calls == 0 && present.watches == 0 && present.done {
+        state.detach(&self.key);
+      }
+    }
+    drop(state);
+    self.registry.changed.notify_waiters();
+  }
+}
+
+/// One watching under way; dropped, the controller's presence counts down where nothing else keeps it.
+pub struct Watch<'a> {
+  registry: &'a Registry,
+  key: String,
+}
+
+impl Drop for Watch<'_> {
+  fn drop(&mut self) {
+    let mut state = self.registry.state();
+    // A cut may have detached it already.
+    if let Some(present) = state.present.get_mut(&self.key) {
+      present.watches = present.watches.saturating_sub(1);
+      present.until = Some(Instant::now() + PRESENCE);
+      if present.calls == 0 && present.watches == 0 && present.done {
         state.detach(&self.key);
       }
     }

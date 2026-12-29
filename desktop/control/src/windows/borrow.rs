@@ -386,14 +386,15 @@ pub fn taken_back() -> impl Future<Output = ()> + Send {
   TAKEN_BACK.notified()
 }
 
-/// A full-screen game draws over everything, a notice included, so nothing is borrowed for it.
-pub fn refuse_on_full_screen() -> Result<(), Refusal> {
+/// A full-screen game draws over everything, a notice included, so nothing is borrowed or seen under it; `notice`
+/// says what would be hidden.
+pub fn refuse_on_full_screen(notice: &str) -> Result<(), Refusal> {
   let mut state = 0;
   let asked = unsafe { SHQueryUserNotificationState(&mut state) };
   if asked == 0 && state != QUNS_RUNNING_D3D_FULL_SCREEN {
     return Ok(());
   }
-  let message = "A full-screen program would hide the notice that the mouse and keyboard are borrowed.";
+  let message = format!("A full-screen program would hide the notice {notice}.");
   Err(Refusal::coded(Code::NoticeNotShown, message))
 }
 

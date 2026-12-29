@@ -1,5 +1,5 @@
-// The panel and the notice that the real mouse and keyboard are borrowed. The panel is pressed only through the
-// mouse hook, which tells the person's press from one a program made.
+// The panel and the notices that the real mouse and keyboard are borrowed or the screen seen. The panel is
+// pressed only through the mouse hook, which tells the person's press from one a program made.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use super::screen::{self, Window, scaled};
 use super::shared_folder;
 use crate::draw::{self, Theme};
 use crate::input::persons_own;
-use crate::panel::{Layout, Order, Press, Rect, Standing, borrowing, layout};
+use crate::panel::{Layout, Order, Press, Rect, Standing, borrowing, layout, seeing};
 use crate::place::{self, Kept, Monitor};
 
 // Between the notice and the screen's top, and between a tip and what it names, at 100% scale.
@@ -61,6 +61,8 @@ pub struct Panel {
   // The tip on screen and what it names, within the panel.
   tip: Option<(Rect, Window)>,
   notice: Option<Window>,
+  /// The notice of each controller that only sees the screen, by its key.
+  seen: Vec<(String, Window)>,
   /// When the notice went up, and the timer that takes it down where that was asked too soon.
   noticed: Instant,
   leaving: usize,
@@ -84,6 +86,7 @@ impl Panel {
       drag: None,
       tip: None,
       notice: None,
+      seen: Vec::new(),
       noticed: Instant::now(),
       leaving: 0,
     }
@@ -333,29 +336,28 @@ impl Panel {
 
   /// Put the notice up over the monitor the person's pointer is on; whether it is on the screen.
   pub fn borrowing(&mut self, label: &str, watching: bool) -> bool {
-    let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    let Some(window) = Window::new(style) else {
-      return false;
-    };
-    let mut pointer = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut pointer) };
-    let scale = screen::scale_at([pointer.x, pointer.y]);
-    let area = monitor_area(pointer);
     let (words, hint) = borrowing(label, watching);
-    let Some(picture) = draw::notice(&words, hint, scale, &screen::Gdi) else {
+    let shown = notice(&words, hint, self.seen.len() as i32);
+    self.stays();
+    let up = shown.is_some();
+    self.notice = shown;
+    self.noticed = Instant::now();
+    up
+  }
+
+  /// Put up the controller's notice that it sees the screen, under those of others; whether it is on the screen.
+  pub fn seeing(&mut self, key: String, label: &str) -> bool {
+    self.unseeing(&key);
+    let (words, hint) = seeing(label);
+    let Some(window) = notice(&words, hint, self.seen.len() as i32) else {
       return false;
     };
-    let [width, height] = [picture.width() as i32, picture.height() as i32];
-    let corner = [area[0] + (area[2] - area[0] - width) / 2, area[1] + scaled(EDGE, scale)];
-    if !window.picture(corner, &picture) {
-      return false;
-    }
-    window.place([corner[0], corner[1], width, height]);
-    let shown = unsafe { DwmFlush() } == 0 && unsafe { IsWindowVisible(window.handle()) } != 0;
-    self.stays();
-    self.notice = shown.then_some(window);
-    self.noticed = Instant::now();
-    shown
+    self.seen.push((key, window));
+    true
+  }
+
+  pub fn unseeing(&mut self, key: &str) {
+    self.seen.retain(|(by, _)| by != key);
   }
 
   /// Take the notice down, once it has been up long enough to be read.
@@ -387,6 +389,27 @@ impl Panel {
       self.leaving = 0;
     }
   }
+}
+
+// A notice at the top of the monitor the person's pointer is on, below `over` others; none where it is not on the
+// screen.
+fn notice(words: &str, hint: &str, over: i32) -> Option<Window> {
+  let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+  let window = Window::new(style)?;
+  let mut pointer = POINT { x: 0, y: 0 };
+  unsafe { GetCursorPos(&mut pointer) };
+  let scale = screen::scale_at([pointer.x, pointer.y]);
+  let area = monitor_area(pointer);
+  let picture = draw::notice(words, hint, scale, &screen::Gdi)?;
+  let [width, height] = [picture.width() as i32, picture.height() as i32];
+  let edge = scaled(EDGE, scale);
+  let corner = [area[0] + (area[2] - area[0] - width) / 2, area[1] + edge + over * (height + edge)];
+  if !window.picture(corner, &picture) {
+    return None;
+  }
+  window.place([corner[0], corner[1], width, height]);
+  let shown = unsafe { DwmFlush() } == 0 && unsafe { IsWindowVisible(window.handle()) } != 0;
+  shown.then_some(window)
 }
 
 fn under([x, y]: [i32; 2]) -> HWND {

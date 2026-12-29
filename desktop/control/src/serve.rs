@@ -594,6 +594,9 @@ impl<P: Platform> Control<P> {
       Ok(request) if self.outdated(request.engine.as_deref()) => Some(refused(outdated(), 0)),
       Ok(request) => {
         let answer = match request.live {
+          Some(live) if live.pictures_only => {
+            self.show_screen(&request, live, &mut reader, &mut writer).await
+          }
           Some(live) => self.watch(&request, live, &mut reader, &mut writer).await,
           None => self.carry_out(&request, gone(&mut reader)).await,
         };
@@ -615,7 +618,7 @@ impl<P: Platform> Control<P> {
       *self.cut_at() = Some(Instant::now());
       self.registry.release(key);
     }
-    if !self.registry.present(key) {
+    if !self.registry.present(key) && !self.registry.watched(key) {
       self.platform.leave(key);
       return;
     }
@@ -671,7 +674,7 @@ impl<P: Platform> Control<P> {
     }
   }
 
-  fn check(&self, key: &str) -> Result<(), Refusal> {
+  pub(crate) fn check(&self, key: &str) -> Result<(), Refusal> {
     if self.cuts.is_cut(key) {
       return Err(cut());
     }
@@ -739,7 +742,7 @@ impl<P: Platform> Control<P> {
       self.check(&request.controller.key)?;
       let mut told = Told::default();
       let began = Instant::now();
-      let done = self.act(request, action, *acted, &mut ahead, &mut told).await;
+      let done = self.act(request, action, &mut ahead, &mut told).await;
       if told.effect == Some(Effect::Unknown) {
         unclear.push(number);
       }
@@ -774,7 +777,6 @@ impl<P: Platform> Control<P> {
     &self,
     request: &Request,
     action: &Action,
-    acted: Option<Instant>,
     ahead: &mut Option<Ahead>,
     told: &mut Told,
   ) -> Result<Option<Opening>, Refusal> {
@@ -818,16 +820,6 @@ impl<P: Platform> Control<P> {
           self.checks.unsaid(message);
         }
         pressed?;
-      }
-      Action::Wait => {
-        let window = self.chosen(key).await?.window;
-        // A screen that stays as it was is waited for no longer than asked, and is no failure. Nor is a covering
-        // window that goes while it is waited on.
-        if let Ok(Err(refusal)) = timeout(wait, self.platform.settled(key, &window, acted)).await
-          && !self.uncovered(key).await?
-        {
-          return Err(refusal);
-        }
       }
       Action::Window { id } => {
         let covers = self.take_open(controller, id, wait).await?;
@@ -1284,6 +1276,8 @@ impl<P: Platform> Control<P> {
       return Ok(());
     }
     let window = chosen.window.as_str();
+    // A watching tells what an input brings about as it shows, so nothing waits for it here.
+    let acted = acted.filter(|_| !self.registry.watched(key));
     let ((contents, read), (still, settled)) = tokio::join!(
       timed(self.platform.contents(key, window, false)),
       timed(self.platform.still(window, acted))

@@ -13,6 +13,11 @@ use crate::wire::{Button, Code, Input, Spot, Window};
 /// What the taskbar and the desktop are taken as.
 const DESK: &str = "desktop";
 
+// What a watching of the controller's chosen monitor captures under.
+pub(super) fn beside(controller: &str) -> String {
+  format!("{controller}\nbeside")
+}
+
 fn foreground() -> u64 {
   unsafe { GetForegroundWindow() as usize as u64 }
 }
@@ -26,22 +31,30 @@ fn front() -> Result<Option<Window>, Refusal> {
 }
 
 impl Windows {
-  // The monitor of the window in front, or of `window` where no program's is; where that has gone too, as after
-  // a press that closed it, the one already watched.
-  pub(super) async fn watched(&self, controller: &str, window: &str) -> Result<Monitor, Refusal> {
+  // The monitor of the window in front, or of `window` where no program's is or where `apart` asks for it; where
+  // that has gone too, as after a press that closed it, the one already watched.
+  pub(super) async fn watched(
+    &self,
+    controller: &str,
+    window: &str,
+    apart: bool,
+  ) -> Result<Monitor, Refusal> {
     windows::refuse_on_secure_desktop()?;
     let ahead = foreground();
     let none = ahead == 0 || windows::pid(ahead) == std::process::id() || desktop(&windows::class(ahead));
-    let hwnd = if none { windows::parse(window).ok().map(|(hwnd, _)| hwnd) } else { Some(ahead) };
+    let chosen = windows::parse(window).ok().map(|(hwnd, _)| hwnd);
+    let hwnd = if apart || none { chosen } else { Some(ahead) };
+    // Captured under a name of its own, which a halt of the controller's calls leaves standing.
+    let name = if apart { beside(controller) } else { controller.to_owned() };
     let monitor = match hwnd.filter(|&hwnd| windows::exists(hwnd)) {
       Some(hwnd) => windows::monitor_of(hwnd),
       None => {
         let gone = || Refusal::plain("No window is left whose screen to watch.");
-        self.streams.watched_by(controller).ok_or_else(gone)? as HMONITOR
+        self.streams.watched_by(&name).ok_or_else(gone)? as HMONITOR
       }
     };
     let (number, origin) = windows::monitor_place(monitor)?;
-    let feed = self.streams.monitor(controller, monitor as usize, || self.screen.unseen()).await?;
+    let feed = self.streams.monitor(&name, monitor as usize, || self.screen.unseen()).await?;
     let unread = || Refusal::plain("The screen's picture cannot be read.");
     let picture = feed.first().await.ok_or_else(unread)?;
     let pointer = borrow::pointer().ok_or_else(|| Refusal::plain("Where the mouse is cannot be read."))?;
