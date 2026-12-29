@@ -62,6 +62,7 @@ struct Roll {
 struct Press {
   hwnd: u64,
   at: Rect,
+  role: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -172,13 +173,13 @@ fn rolled(Roll { hwnd, at, dx, dy }: Roll) -> Reply {
 }
 
 // A control that is not found is one the real mouse alone reaches.
-fn pressed(Press { hwnd, at }: Press) -> Reply {
+fn pressed(Press { hwnd, at, role }: Press) -> Reply {
   let failed = |structured, text| Reply {
     ok: false,
     structured,
     text,
   };
-  match press::press(hwnd, at) {
+  match press::press(hwnd, at, &role) {
     Ok(true) => Reply {
       ok: true,
       structured: Value::Null,
@@ -401,8 +402,9 @@ impl Engines {
   }
 
   /// Press the control that stands in `at` of the screen, in the controller's engine.
-  pub async fn press(&self, controller: &str, hwnd: u64, at: Rect) -> Result<(), Failure> {
-    self.call(controller, PRESS, json!(Press { hwnd, at }), None).await.map(drop)
+  pub async fn press(&self, controller: &str, hwnd: u64, at: Rect, role: &str) -> Result<(), Failure> {
+    let role = role.to_owned();
+    self.call(controller, PRESS, json!(Press { hwnd, at, role }), None).await.map(drop)
   }
 
   /// Post a click at `at` of the screen as window messages, in the controller's engine.

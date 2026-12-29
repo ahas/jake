@@ -42,7 +42,9 @@ pub use resident::engine_main;
 use crate::changes::{Desk, Feed, Kept, Watch, effect};
 use crate::check;
 use crate::controls::{address_bar, bare, elements, pressable, web_document};
-use crate::input::{NOTCHES_MOST, Place, Way, pointer_call, sent, turns, unperformed, way, within, xaml};
+use crate::input::{
+  NOTCHES_MOST, Place, Pressable, Way, pointer_call, sent, turns, unperformed, way, within, xaml,
+};
 use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
 use crate::platform::{
@@ -340,8 +342,15 @@ impl Windows {
         posted.await.map_err(unperformed)?;
         Sent::Posted
       }
-      (Way::Press([x, y, width, height]), _) => {
-        let pressed = self.engines.press(controller, open.hwnd, [left + x, top + y, width, height]);
+      (
+        Way::Press(Pressable {
+          rect: [x, y, width, height],
+          role,
+        }),
+        _,
+      ) => {
+        let at = [left + x, top + y, width, height];
+        let pressed = self.engines.press(controller, open.hwnd, at, role);
         pressed.await.map_err(unperformed)?;
         Sent::Acted
       }

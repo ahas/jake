@@ -85,6 +85,13 @@ pub struct Surface {
   pub drag_dropped: bool,
 }
 
+/// A button-like control, told apart from another in the same place by its role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pressable {
+  pub rect: Rect,
+  pub role: &'static str,
+}
+
 /// How a pointer input goes in from behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Way {
@@ -92,14 +99,14 @@ pub enum Way {
   Driver,
   /// As a window message, at its place.
   Message,
-  /// By the own action of the control that stands in this rectangle of the picture.
-  Press(Rect),
+  /// By the own action of this control, its rectangle one of the picture.
+  Press(Pressable),
 }
 
 /// The way an input goes into a window, none where only the real mouse takes it without pen or touch. `control`
 /// is the button-like control with an action at its place, and `strayed` whether the window has moved the
 /// person's cursor.
-pub fn way(input: &Input, surface: Surface, control: Option<Rect>, strayed: bool) -> Option<Way> {
+pub fn way(input: &Input, surface: Surface, control: Option<Pressable>, strayed: bool) -> Option<Way> {
   match input {
     Input::Drag { .. } => (!surface.drag_dropped).then_some(Way::Driver),
     Input::Click { at, button, count } => {
@@ -414,8 +421,12 @@ mod tests {
       chromium: false,
       ..chromium
     };
-    let control = Some([0, 0, 9, 9]);
-    let press = Some(Way::Press([0, 0, 9, 9]));
+    let button = Pressable {
+      rect: [0, 0, 9, 9],
+      role: "Button",
+    };
+    let control = Some(button);
+    let press = Some(Way::Press(button));
     let (left, right, middle) = (Button::Left, Button::Right, Button::Middle);
     for (button, count, on_chromium, on_dropping) in [
       (left, 1, Way::Driver, press),

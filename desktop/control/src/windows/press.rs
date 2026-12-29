@@ -10,10 +10,12 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
   CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
   IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-  TreeScope_Subtree, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,
+  TreeScope_Subtree, UIA_ButtonControlTypeId, UIA_CONTROLTYPE_ID, UIA_CheckBoxControlTypeId,
+  UIA_ExpandCollapsePatternId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId,
   UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
   UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
-  UIA_SelectionItemPatternId, UIA_TabItemControlTypeId, UIA_TogglePatternId,
+  UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId,
+  UIA_SplitButtonControlTypeId, UIA_TabItemControlTypeId, UIA_TogglePatternId,
 };
 
 use crate::wire::Rect;
@@ -21,12 +23,16 @@ use crate::wire::Rect;
 /// How long a control is waited for; one that opens a dialog answers only once that is closed.
 const ANSWER_MOST: Duration = Duration::from_secs(5);
 
-/// Press the control of the window that stands in `at` of the screen: false where none with an action does.
-pub fn press(hwnd: u64, at: Rect) -> Result<bool, String> {
+/// Press the window's control of this role that stands in `at` of the screen: false where none with an action
+/// does.
+pub fn press(hwnd: u64, at: Rect, role: &str) -> Result<bool, String> {
+  let Some(kind) = control_type(role) else {
+    return Ok(false);
+  };
   let (done, answer) = channel();
   // Left to itself where the control does not answer, so the engine takes its next order.
   std::thread::spawn(move || {
-    let _ = done.send(pressed(hwnd, at).map_err(|error| error.to_string()));
+    let _ = done.send(pressed(hwnd, at, kind).map_err(|error| error.to_string()));
   });
   match answer.recv_timeout(ANSWER_MOST) {
     Ok(pressed) => pressed.map_err(|why| format!("The control did not take the press: {why}.")),
@@ -36,7 +42,20 @@ pub fn press(hwnd: u64, at: Rect) -> Result<bool, String> {
   }
 }
 
-fn pressed(hwnd: u64, at: Rect) -> windows::core::Result<bool> {
+fn control_type(role: &str) -> Option<UIA_CONTROLTYPE_ID> {
+  Some(match role {
+    "Button" => UIA_ButtonControlTypeId,
+    "CheckBox" => UIA_CheckBoxControlTypeId,
+    "Hyperlink" => UIA_HyperlinkControlTypeId,
+    "MenuItem" => UIA_MenuItemControlTypeId,
+    "RadioButton" => UIA_RadioButtonControlTypeId,
+    "SplitButton" => UIA_SplitButtonControlTypeId,
+    "TabItem" => UIA_TabItemControlTypeId,
+    _ => return None,
+  })
+}
+
+fn pressed(hwnd: u64, at: Rect, kind: UIA_CONTROLTYPE_ID) -> windows::core::Result<bool> {
   let automation: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)? };
   let found = unsafe {
     let window = automation.ElementFromHandle(HWND(hwnd as usize as *mut _))?;
@@ -54,14 +73,16 @@ fn pressed(hwnd: u64, at: Rect) -> windows::core::Result<bool> {
   };
   for index in 0..unsafe { found.Length()? } {
     // One that went away since it was found is not the one.
-    let read = || -> windows::core::Result<(IUIAutomationElement, RECT)> {
+    let read = || -> windows::core::Result<(IUIAutomationElement, RECT, UIA_CONTROLTYPE_ID)> {
       unsafe {
         let element = found.GetElement(index)?;
         let rect = element.CurrentBoundingRectangle()?;
-        Ok((element, rect))
+        let kind = element.CurrentControlType()?;
+        Ok((element, rect, kind))
       }
     };
-    if let Ok((element, rect)) = read()
+    if let Ok((element, rect, found_kind)) = read()
+      && found_kind == kind
       && stands_in(rect, at)
     {
       act(&element)?;

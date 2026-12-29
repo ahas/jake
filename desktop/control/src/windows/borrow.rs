@@ -215,14 +215,18 @@ impl PointerKept {
     if borrowed || !HOOKED.load(Ordering::Acquire) {
       return false;
     }
-    let Some(cursor) = pointer() else {
-      return false;
+    // Read under the lock, so no move of the person's comes between the hand and the cursor but the one the
+    // hand allows for.
+    let (cursor, home) = {
+      let behind = behind();
+      let cursor = pointer();
+      (cursor, cursor.and_then(|cursor| behind.hand.astray(cursor)))
     };
-    let Some([x, y]) = behind().hand.astray(cursor) else {
+    let Some([x, y]) = home else {
       return false;
     };
     unsafe { SetCursorPos(x, y) };
-    pointer() != Some(cursor)
+    pointer() != cursor
   }
 }
 
@@ -509,6 +513,10 @@ impl Drop for Lent {
     self.keys.iter().copied().filter(|key| down(*key)).for_each(key_up);
     if let Some((_, up)) = self.button.filter(|(key, _)| down(*key)) {
       button_up(up);
+    }
+    // An input from behind still under way goes on from where the borrowing left the cursor.
+    if let Some(cursor) = pointer() {
+      behind().hand = Hand::at(cursor);
     }
     LENT.fetch_sub(1, Ordering::AcqRel);
   }

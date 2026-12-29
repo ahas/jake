@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
+use crate::input::Pressable;
 use crate::open::web_address;
 use crate::wire::{Element, Rect, Spot};
 
@@ -67,7 +68,7 @@ const PRESSED_ROLES: [&str; 7] =
 
 /// The button-like control with an action that a click at `at` presses: the one named, else the smallest control
 /// there, where a button's own caption or icon is none.
-pub fn pressable(read: &[Element], at: &Spot) -> Option<Rect> {
+pub fn pressable(read: &[Element], at: &Spot) -> Option<Pressable> {
   let area = |element: &&Element| i64::from(element.rect[2]) * i64::from(element.rect[3]);
   let found = match at {
     Spot::Control(id) => read.iter().find(|element| element.id == *id),
@@ -81,9 +82,12 @@ pub fn pressable(read: &[Element], at: &Spot) -> Option<Rect> {
       .min_by_key(area),
     Spot::Named { .. } => None,
   };
-  found
-    .filter(|element| element.acts && PRESSED_ROLES.contains(&element.role.as_str()))
-    .map(|element| element.rect)
+  let found = found.filter(|element| element.acts)?;
+  let role = PRESSED_ROLES.into_iter().find(|role| *role == found.role)?;
+  Some(Pressable {
+    rect: found.rect,
+    role,
+  })
 }
 
 // Parts every window has or is, none of them a control of what it shows.
@@ -201,14 +205,27 @@ mod tests {
       row("button", "Button", &["invoke"], 40),
       row("caption", "Text", &["text"], 30),
       row("dead", "Button", &[], 10),
+      { "element_token": "item", "role": "ListItem", "actions": ["select"],
+        "frame": { "x": 100, "y": 0, "w": 20, "h": 20 } },
+      { "element_token": "filling", "role": "Button", "actions": ["invoke"],
+        "frame": { "x": 100, "y": 0, "w": 20, "h": 19 } },
     ] });
     let read = elements(&state, [0, 0], 1);
     let at = |place: i32| pressable(&read, &Spot::Point { x: place, y: place });
-    assert_eq!(at(20), Some([0, 0, 40, 40]));
+    let pressed = |role, side| {
+      Some(Pressable {
+        rect: [0, 0, side, side],
+        role,
+      })
+    };
+    assert_eq!(at(20), pressed("Button", 40));
+    // A button that fills its list item is told from it by its role.
+    let filling = pressable(&read, &Spot::Point { x: 110, y: 10 });
+    assert_eq!(filling.map(|control| control.role), Some("Button"));
     // Under a field or a button with no action, what lies behind is not pressed in its place.
     assert_eq!((at(50), at(5)), (None, None));
-    assert_eq!(at(70), Some([0, 0, 90, 90]));
-    assert_eq!(pressable(&read, &Spot::Control("1.button".into())), Some([0, 0, 40, 40]));
+    assert_eq!(at(70), pressed("MenuItem", 90));
+    assert_eq!(pressable(&read, &Spot::Control("1.button".into())), pressed("Button", 40));
   }
 
   #[test]
