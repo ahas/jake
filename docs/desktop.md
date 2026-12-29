@@ -514,12 +514,13 @@ implements and the rules every system shares; Windows is the one implemented, an
   the actions after it are still carried out. Where it cannot be told, as in a picture that moves all over or a
   browser's behind other windows, the answer notes that.
 - **The real mouse and keyboard are borrowed** where the engine answers `background_unavailable`, and where an
-  input that showed nothing is safe to send twice: a click or drag in a window that reads and shows no web
-  page, unless it named a control the engine worked itself, a right click in a web page, and text or a shortcut
-  in a window that reports no controls, as a game's does. A click or drag at a point of a window that covers a monitor goes to the real mouse
-  from the first, as every `stroke` does, and so does one in a window where a press or drag sent from behind showed nothing and the
-  real mouse then took it for that controller, until it leaves or the window closes; a web page's right click
-  marks no window. No caller asks for borrowing, and it is one controller's at a time.
+  input that showed nothing is safe to send twice: a click or drag in a window that reads and shows no web page,
+  unless it named a control the engine worked itself, a right click in a web page, and text or a shortcut in a
+  window that reports no controls, as a game's does. A click or drag at a point of a window that covers a
+  monitor goes to the real mouse from the first, as every `stroke` does, and so does one in a window where a
+  press or drag sent from behind showed nothing and the real mouse then took it for that controller, until it
+  leaves or the window closes; a web page's right click marks no window. No caller asks for borrowing, and it is
+  one controller's at a time.
 - **The person's input is held for the one action that borrows,** not waited out. Their moves, wheel and presses
   go nowhere, a release of what was down before the hold passes, and input a program made always passes. Esc
   gives it back at once, and 10 seconds give it back in any case; either ends the action, answered
@@ -534,11 +535,12 @@ implements and the rules every system shares; Windows is the one implemented, an
   or of their Alt or Windows key; one that rose while they typed or moved the mouse is not. A menu or popup the
   input opened is left up to 30 seconds or until they press or type. A window brought forward to show the person
   a check stays.
-- **A stroke** holds the main button along 2 to 200 places, `{"kind": "stroke", "points": [{"x", "y"}, …]}`, none
-  outside the window. The button comes up however the stroke ends.
+- **A stroke** holds the main button along 2 to 200 places, `{"kind": "stroke", "points": [{"x", "y"}, …]}`,
+  none outside the window. The button comes up however the stroke ends.
 - **`front` and `back`** take a window's id and its turn. `front` restores a minimized window, brings it to the
-  front under the same hold and notice as a borrowed action and leaves it chosen. `back` sends a window behind the others without taking the keyboard, and is refused `person-active`
-  for the window in front while the person's hand moved within three seconds.
+  front under the same hold and notice as a borrowed action and leaves it chosen. `back` sends a window behind
+  the others without taking the keyboard, and is refused `person-active` for the window in front while the
+  person's hand moved within three seconds.
 - **A live call** (`live`, on a request of no actions) keeps its connection. It begins only once the person's
   mouse and keyboard have been still for three seconds, and holds nothing of theirs: the chosen window's turn, a
   borrowing under the notice and the window in front come first, then pictures of the whole monitor, at most two
@@ -546,8 +548,9 @@ implements and the rules every system shares; Windows is the one implemented, an
   ends at the person's first input, a cut, a lock, `end`, its seconds running out, the connection closing, or no
   `seen` or `act` for 5 seconds after the first picture and 10 after that. The button comes up, the notice goes
   and, where the caller is still there, the last line answers with the screen as it stands.
-  - The notice says the screen is being watched. The monitor of the window in front is captured until the
-    controller leaves, without the program's own drawings, and its pictures are kept nowhere.
+  - The notice says the screen is being watched and that any input of theirs stops it. The monitor of the window
+    in front is captured until the controller leaves, without the program's own drawings, and its pictures are
+    kept nowhere.
   - A press on a dialog or a menu counts as one on its program's window, the taskbar and the desktop as one
     window, `desktop`; this program's own windows and an elevated program's take none.
   - A press is refused `stale` where the screen around it changed after the picture it was chosen by; a stroke
