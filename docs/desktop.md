@@ -500,7 +500,8 @@ implements and the rules every system shares; Windows is the one implemented, an
   drags the person's cursor with it: a click the driver would send so goes as a window message or works the
   button's own action, and what has neither way, a drag among them, takes the real mouse. The app keeps where
   the person's own hand has the cursor, puts a cursor that an input moved back there and notes it; a window that
-  did so takes a left click at a point as a window message while the controller stays attached.
+  did so takes a left click at a point as a window message, where it takes one, while the controller stays
+  attached.
 - **A wheel never takes the real mouse.** It is posted to the innermost window under its place, one message a
   notch and at most 100 notches an axis in one input, more being noted. Where the window shows nothing of it,
   the smallest part there that UI Automation can scroll is scrolled instead, and that way is taken first where
@@ -514,10 +515,11 @@ implements and the rules every system shares; Windows is the one implemented, an
   browser's behind other windows, the answer notes that.
 - **The real mouse and keyboard are borrowed** where the engine answers `background_unavailable`, and where an
   input that showed nothing is safe to send twice: a click or drag in a window that reads and shows no web
-  page, unless it named a control the engine worked itself, and text or a shortcut in a window that reports no
-  controls, as a game's does. A click or drag at a point of a window that covers a monitor goes to the real mouse
-  from the first, as every `stroke` does, and so does one in a window where a place pressed or dragged took it for that controller,
-  until it leaves or the window closes. No caller asks for borrowing, and it is one controller's at a time.
+  page, unless it named a control the engine worked itself, a right click in a web page, and text or a shortcut
+  in a window that reports no controls, as a game's does. A click or drag at a point of a window that covers a monitor goes to the real mouse
+  from the first, as every `stroke` does, and so does one in a window where a press or drag sent from behind showed nothing and the
+  real mouse then took it for that controller, until it leaves or the window closes; a web page's right click
+  marks no window. No caller asks for borrowing, and it is one controller's at a time.
 - **The person's input is held for the one action that borrows,** not waited out. Their moves, wheel and presses
   go nowhere, a release of what was down before the hold passes, and input a program made always passes. Esc
   gives it back at once, answered `person-active`, and 10 seconds give it back in any case, as does the end of

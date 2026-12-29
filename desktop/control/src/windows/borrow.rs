@@ -3,13 +3,16 @@
 
 use std::collections::HashMap;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+  GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
   GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
@@ -26,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::windows;
-use crate::input::persons_own;
+use crate::input::{Hand, persons_own};
 use crate::platform::Refusal;
 use crate::wire::{Button, Code, Input};
 
@@ -50,6 +53,24 @@ pub enum Act {
   Down,
   Up,
   Move,
+}
+
+/// The inputs from behind under way, and where the person's hand has the pointer through them.
+struct Behind {
+  under_way: usize,
+  hand: Hand,
+}
+
+static BEHIND: Mutex<Behind> = Mutex::new(Behind {
+  under_way: 0,
+  hand: Hand::at([0, 0]),
+});
+// The borrowings standing, and all there have been.
+static LENT: AtomicUsize = AtomicUsize::new(0);
+static LENDINGS: AtomicUsize = AtomicUsize::new(0);
+
+fn behind() -> MutexGuard<'static, Behind> {
+  BEHIND.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 type Tap = Box<dyn Fn(Act, [i32; 2], u32) + Send + Sync>;
@@ -115,8 +136,13 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
 unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
   if code >= 0 {
     let event = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-    if persons_own(event.flags, LLMHF_INJECTED) {
+    // A press made of a touch or a pen carries no sure mark of who made it.
+    let touch = event.dwExtraInfo & TOUCH_MASK == TOUCH_MARK;
+    if persons_own(event.flags, LLMHF_INJECTED) && !(touch && behind().under_way > 0) {
       person();
+      if wparam as u32 == WM_MOUSEMOVE {
+        carry([event.pt.x, event.pt.y]);
+      }
     }
     // The hook hears the buttons as the hand has them, swapped or not.
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
@@ -128,13 +154,83 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
       _ => None,
     };
     if let Some((tap, act)) = TAP.get().zip(act) {
-      // A press made of a touch or a pen carries no sure mark of who made it, so it counts as made.
-      let touch = event.dwExtraInfo & TOUCH_MASK == TOUCH_MARK;
+      // One of unsure making counts as made.
       let flags = if touch { event.flags | LLMHF_INJECTED } else { event.flags };
       tap(act, [event.pt.x, event.pt.y], flags);
     }
   }
   unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+// The cursor still stands where it did ahead of the move heard here.
+fn carry(to: [i32; 2]) {
+  let mut behind = behind();
+  if behind.under_way > 0
+    && let Some(from) = pointer()
+  {
+    behind.hand.carry(from, to, on_screens);
+  }
+}
+
+// The place held to the screen nearest it, as the system holds the cursor.
+fn on_screens([x, y]: [i32; 2]) -> [i32; 2] {
+  let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+  info.cbSize = size_of::<MONITORINFO>() as u32;
+  let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+  if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+    return [x, y];
+  }
+  let area = info.rcMonitor;
+  [x.clamp(area.left, area.right - 1), y.clamp(area.top, area.bottom - 1)]
+}
+
+/// The person's cursor kept while an input goes in from behind. Dropped, however the input ended, it puts back
+/// a cursor something else moved.
+pub struct PointerKept {
+  lent: bool,
+  lendings: usize,
+}
+
+impl PointerKept {
+  pub fn begin() -> Self {
+    // Without the hooks the hand is not followed, and nothing is put back.
+    heard();
+    let mut behind = behind();
+    if behind.under_way == 0
+      && let Some(cursor) = pointer()
+    {
+      behind.hand = Hand::at(cursor);
+    }
+    behind.under_way += 1;
+    Self {
+      lent: LENT.load(Ordering::Acquire) > 0,
+      lendings: LENDINGS.load(Ordering::Acquire),
+    }
+  }
+
+  /// Take the cursor back to where the hand has it: whether it had been moved. A borrowing meanwhile moves it
+  /// by right.
+  pub fn put_back(&self) -> bool {
+    let borrowed = self.lent || LENDINGS.load(Ordering::Acquire) != self.lendings;
+    if borrowed || !HOOKED.load(Ordering::Acquire) {
+      return false;
+    }
+    let Some(cursor) = pointer() else {
+      return false;
+    };
+    let Some([x, y]) = behind().hand.astray(cursor) else {
+      return false;
+    };
+    unsafe { SetCursorPos(x, y) };
+    pointer() != Some(cursor)
+  }
+}
+
+impl Drop for PointerKept {
+  fn drop(&mut self) {
+    self.put_back();
+    behind().under_way -= 1;
+  }
 }
 
 /// How long the person's own mouse and keyboard have been still; not at all where they cannot be heard.
@@ -402,6 +498,8 @@ impl Lent {
         .collect(),
       _ => Vec::new(),
     };
+    LENT.fetch_add(1, Ordering::AcqRel);
+    LENDINGS.fetch_add(1, Ordering::AcqRel);
     Self { keys, button }
   }
 }
@@ -412,5 +510,6 @@ impl Drop for Lent {
     if let Some((_, up)) = self.button.filter(|(key, _)| down(*key)) {
       button_up(up);
     }
+    LENT.fetch_sub(1, Ordering::AcqRel);
   }
 }

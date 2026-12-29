@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 
 use crate::level;
 use crate::platform::{Refusal, Sent, Unperformed};
-use crate::wire::{Button, Code, Element, Input, Spot};
+use crate::wire::{Button, Code, Element, Input, Rect, Spot};
 
 /// Why the engine did not do what it was asked: its structured answer and its words.
 #[derive(Debug, Default)]
@@ -44,6 +44,78 @@ impl From<Failure> for Refusal {
 /// Whether an input a hook heard is the person's own: the system marks the ones a program made with a flag.
 pub fn persons_own(flags: u32, made: u32) -> bool {
   flags & made == 0
+}
+
+/// The pointer as the person's hand has it while an input goes in from behind, whatever else moves the cursor.
+#[derive(Clone, Copy, Debug)]
+pub struct Hand {
+  at: [i32; 2],
+  // Where it stood ahead of their last move, which the system tells of before the cursor makes it.
+  before: [i32; 2],
+}
+
+impl Hand {
+  pub const fn at(cursor: [i32; 2]) -> Self {
+    Self {
+      at: cursor,
+      before: cursor,
+    }
+  }
+
+  /// A move of the person's that takes the cursor from `from` to `to` carries the hand as far; `held` keeps a
+  /// place on the screens.
+  pub fn carry(&mut self, from: [i32; 2], to: [i32; 2], held: impl Fn([i32; 2]) -> [i32; 2]) {
+    let to = held(to);
+    self.before = self.at;
+    self.at = held([0, 1].map(|axis| self.at[axis] + to[axis] - from[axis]));
+  }
+
+  /// Where the cursor goes back to; none where it stands with the hand.
+  pub fn astray(&self, cursor: [i32; 2]) -> Option<[i32; 2]> {
+    (cursor != self.at && cursor != self.before).then_some(self.at)
+  }
+}
+
+/// What a window does with input from behind.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Surface {
+  pub chromium: bool,
+  /// Whether it drops a posted click, or a posted drag, which the driver would then send as pen or touch.
+  pub click_dropped: bool,
+  pub drag_dropped: bool,
+}
+
+/// How a pointer input goes in from behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+  /// As the driver sends it.
+  Driver,
+  /// As a window message, at its place.
+  Message,
+  /// By the own action of the control that stands in this rectangle of the picture.
+  Press(Rect),
+}
+
+/// The way an input goes into a window, none where only the real mouse takes it without pen or touch. `control`
+/// is the button-like control with an action at its place, and `strayed` whether the window has moved the
+/// person's cursor.
+pub fn way(input: &Input, surface: Surface, control: Option<Rect>, strayed: bool) -> Option<Way> {
+  match input {
+    Input::Drag { .. } => (!surface.drag_dropped).then_some(Way::Driver),
+    Input::Click { at, button, count } => {
+      let single_left = *button == Button::Left && *count == 1;
+      if surface.chromium {
+        Some(if single_left { Way::Driver } else { Way::Message })
+      } else if surface.click_dropped {
+        control.filter(|_| *count == 1 && *button != Button::Right).map(Way::Press)
+      } else if strayed && single_left && matches!(at, Spot::Point { .. }) {
+        Some(Way::Message)
+      } else {
+        Some(Way::Driver)
+      }
+    }
+    _ => Some(Way::Driver),
+  }
 }
 
 /// What a failed background delivery means: only the engine's own word that the window cannot be reached from
@@ -197,6 +269,14 @@ pub fn xaml(class: &str) -> bool {
   XAML_CLASSES.contains(&class)
 }
 
+pub fn button_name(button: Button) -> &'static str {
+  match button {
+    Button::Left => "left",
+    Button::Right => "right",
+    Button::Middle => "middle",
+  }
+}
+
 /// The engine's call that carries out a click or a drag on the window `target` names, with `places` in the order
 /// the input names them. A move is the cursor's alone and a wheel is turned without the engine's tools.
 pub fn pointer_call(
@@ -208,12 +288,7 @@ pub fn pointer_call(
   match (input, places) {
     (Input::Click { button, count, .. }, [place]) => {
       pointed(&mut args, place);
-      let button = match button {
-        Button::Left => "left",
-        Button::Right => "right",
-        Button::Middle => "middle",
-      };
-      args.insert("button".into(), json!(button));
+      args.insert("button".into(), json!(button_name(*button)));
       args.insert("count".into(), json!(count));
       Some(("click", args))
     }
@@ -258,6 +333,7 @@ mod tests {
       rect: [0; 4],
       label: label.into(),
       text,
+      acts: false,
     };
     let read = [
       one("field", "Width: 33", "Width", false),
@@ -304,6 +380,71 @@ mod tests {
     assert_eq!(turns(-2, 0), (vec![turn(true, false, 2)], false));
     assert_eq!(turns(5, -100), (vec![turn(false, false, 100), turn(true, true, 5)], false));
     assert_eq!(turns(i32::MIN, 101), (vec![turn(false, true, 100), turn(true, false, 100)], true));
+  }
+
+  #[test]
+  fn the_cursor_goes_back_to_where_the_hand_went_however_far_it_was_taken() {
+    let screen = |[x, y]: [i32; 2]| [x.clamp(0, 999), y.clamp(0, 999)];
+    let mut hand = Hand::at([100, 100]);
+    assert_eq!(hand.astray([100, 100]), None);
+    assert_eq!(hand.astray([900, 900]), Some([100, 100]));
+    // The person moves on from where the cursor was taken to.
+    hand.carry([900, 900], [910, 905], screen);
+    assert_eq!(hand.astray([910, 905]), Some([110, 105]));
+    // A move told of before the cursor made it strays nowhere, and one past the edge stops there.
+    let mut hand = Hand::at([990, 5]);
+    hand.carry([990, 5], [1200, -3], screen);
+    assert_eq!((hand.astray([990, 5]), hand.astray([999, 0])), (None, None));
+  }
+
+  #[test]
+  fn no_input_is_left_for_the_driver_to_send_as_pen_or_touch() {
+    let click = |button, count| Input::Click {
+      at: Spot::Point { x: 1, y: 1 },
+      button,
+      count,
+    };
+    let posted = Surface::default();
+    let chromium = Surface {
+      chromium: true,
+      click_dropped: true,
+      drag_dropped: true,
+    };
+    let dropping = Surface {
+      chromium: false,
+      ..chromium
+    };
+    let control = Some([0, 0, 9, 9]);
+    let press = Some(Way::Press([0, 0, 9, 9]));
+    let (left, right, middle) = (Button::Left, Button::Right, Button::Middle);
+    for (button, count, on_chromium, on_dropping) in [
+      (left, 1, Way::Driver, press),
+      (middle, 1, Way::Message, press),
+      (right, 1, Way::Message, None),
+      (left, 2, Way::Message, None),
+    ] {
+      let input = click(button, count);
+      assert_eq!(way(&input, posted, control, false), Some(Way::Driver), "{button:?} {count}");
+      assert_eq!(way(&input, chromium, control, false), Some(on_chromium), "{button:?} {count}");
+      assert_eq!(way(&input, dropping, control, false), on_dropping, "{button:?} {count}");
+      assert_eq!(way(&input, dropping, None, false), None, "{button:?} {count}");
+    }
+    // A window that moved the cursor takes a left click at a point as a message, where it takes one.
+    assert_eq!(way(&click(left, 1), posted, None, true), Some(Way::Message));
+    assert_eq!(way(&click(right, 1), posted, None, true), Some(Way::Driver));
+    assert_eq!(way(&click(left, 1), dropping, control, true), press);
+    let named = Input::Click {
+      at: Spot::Control("1.a".into()),
+      button: left,
+      count: 1,
+    };
+    assert_eq!(way(&named, posted, control, true), Some(Way::Driver));
+    let drag = Input::Drag {
+      from: Spot::Point { x: 1, y: 1 },
+      to: Spot::Point { x: 2, y: 2 },
+    };
+    assert_eq!(way(&drag, posted, None, false), Some(Way::Driver));
+    assert_eq!(way(&drag, dropping, None, false), None);
   }
 
   #[test]

@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 
 use crate::open::web_address;
-use crate::wire::{Element, Rect};
+use crate::wire::{Element, Rect, Spot};
 
 pub(crate) fn rows<'a>(state: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
   state[key].as_array().into_iter().flatten()
@@ -36,6 +36,8 @@ pub(crate) fn element(row: &Value, id: String, origin: [i32; 2]) -> Option<Eleme
     name: name(row),
     label: text(row, "label").to_owned(),
     text: false,
+    acts: rows(row, "actions")
+      .any(|action| matches!(action.as_str(), Some("invoke" | "toggle" | "select" | "expand"))),
     rect: [frame("x")? - origin[0], frame("y")? - origin[1], width, height],
   })
 }
@@ -57,6 +59,31 @@ pub fn elements(state: &Value, origin: [i32; 2], generation: u64) -> Vec<Element
     .chain(texts)
     .filter(|one| told.insert((one.role.clone(), one.name.clone(), one.rect)))
     .collect()
+}
+
+// The roles of controls that are pressed like a button.
+const PRESSED_ROLES: [&str; 7] =
+  ["Button", "CheckBox", "Hyperlink", "MenuItem", "RadioButton", "SplitButton", "TabItem"];
+
+/// The button-like control with an action that a click at `at` presses: the one named, else the smallest control
+/// there, where a button's own caption or icon is none.
+pub fn pressable(read: &[Element], at: &Spot) -> Option<Rect> {
+  let area = |element: &&Element| i64::from(element.rect[2]) * i64::from(element.rect[3]);
+  let found = match at {
+    Spot::Control(id) => read.iter().find(|element| element.id == *id),
+    Spot::Point { x, y } => read
+      .iter()
+      .filter(|element| !element.text && !matches!(element.role.as_str(), "Text" | "Image"))
+      .filter(|element| {
+        let [left, top, width, height] = element.rect;
+        (left..left + width).contains(x) && (top..top + height).contains(y)
+      })
+      .min_by_key(area),
+    Spot::Named { .. } => None,
+  };
+  found
+    .filter(|element| element.acts && PRESSED_ROLES.contains(&element.role.as_str()))
+    .map(|element| element.rect)
 }
 
 // Parts every window has or is, none of them a control of what it shows.
@@ -160,6 +187,28 @@ mod tests {
     assert_eq!(found([5, 5]).as_deref(), Some("inner"));
     assert_eq!(found([70, 70]).as_deref(), Some("outer"));
     assert_eq!(found([95, 5]), None);
+  }
+
+  #[test]
+  fn a_click_presses_the_smallest_button_there_that_acts_and_never_one_behind_a_field() {
+    let row = |token: &str, role: &str, actions: &[&str], side: i32| {
+      json!({ "element_token": token, "role": role, "actions": actions,
+        "frame": { "x": 0, "y": 0, "w": side, "h": side } })
+    };
+    let state = json!({ "elements": [
+      row("menu", "MenuItem", &["invoke"], 90),
+      row("field", "Edit", &["set_value"], 60),
+      row("button", "Button", &["invoke"], 40),
+      row("caption", "Text", &["text"], 30),
+      row("dead", "Button", &[], 10),
+    ] });
+    let read = elements(&state, [0, 0], 1);
+    let at = |place: i32| pressable(&read, &Spot::Point { x: place, y: place });
+    assert_eq!(at(20), Some([0, 0, 40, 40]));
+    // Under a field or a button with no action, what lies behind is not pressed in its place.
+    assert_eq!((at(50), at(5)), (None, None));
+    assert_eq!(at(70), Some([0, 0, 90, 90]));
+    assert_eq!(pressable(&read, &Spot::Control("1.button".into())), Some([0, 0, 40, 40]));
   }
 
   #[test]

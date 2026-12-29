@@ -13,6 +13,7 @@ mod live;
 mod overlay;
 mod panel;
 pub mod pipe;
+mod press;
 mod resident;
 mod screen;
 pub(crate) mod session;
@@ -24,7 +25,7 @@ mod wheel;
 #[allow(clippy::module_inception)]
 mod windows;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -40,8 +41,8 @@ pub use resident::engine_main;
 
 use crate::changes::{Desk, Feed, Kept, Watch, effect};
 use crate::check;
-use crate::controls::{address_bar, bare, elements, web_document};
-use crate::input::{NOTCHES_MOST, Place, pointer_call, sent, turns, unperformed, within, xaml};
+use crate::controls::{address_bar, bare, elements, pressable, web_document};
+use crate::input::{NOTCHES_MOST, Place, Way, pointer_call, sent, turns, unperformed, way, within, xaml};
 use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
 use crate::platform::{
@@ -89,6 +90,8 @@ pub struct Windows {
   /// The place of each controller's last left click, by window: where its text goes.
   pointed: Mutex<HashMap<String, (String, [i32; 2])>>,
   notes: Mutex<HashMap<String, Vec<String>>>,
+  /// The controllers and windows where an input moved the person's cursor.
+  strayed: Mutex<HashSet<(String, String)>>,
 }
 
 fn locked<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -120,6 +123,41 @@ impl Windows {
     locked(&self.focus).remove(controller);
     locked(&self.pointed).remove(controller);
     locked(&self.notes).remove(controller);
+  }
+
+  // Run an input that goes in from behind, the person's cursor left where their hand has it, and give the
+  // window time to take it.
+  async fn keeping<T, E>(
+    &self,
+    controller: &str,
+    open: &windows::Open,
+    act: impl Future<Output = Result<T, E>>,
+  ) -> Result<T, E> {
+    let kept = borrow::PointerKept::begin();
+    let done = act.await;
+    let mut moved = kept.put_back();
+    if done.is_ok() {
+      input::taken(open.hwnd).await;
+      moved |= kept.put_back();
+    }
+    if moved {
+      locked(&self.strayed).insert((controller.to_owned(), open.window.id.clone()));
+      self.note(
+        controller,
+        "An input moved the person's cursor; it was put back where their hand had it.",
+      );
+    }
+    done
+  }
+
+  // The way a pointer input goes into the window from behind.
+  fn way(&self, controller: &str, open: &windows::Open, input: &Input) -> Option<Way> {
+    let control = match (input, locked(&self.read).get(controller)) {
+      (Input::Click { at, .. }, Some((window, read))) if *window == open.window.id => pressable(read, at),
+      _ => None,
+    };
+    let strayed = locked(&self.strayed).contains(&(controller.to_owned(), open.window.id.clone()));
+    way(input, engine::surface(open.hwnd), control, strayed)
   }
 
   // The window's feed; the program's own drawings are kept out of a picture of the monitor under it.
@@ -254,6 +292,11 @@ impl Windows {
   ) -> Result<Sent, Unperformed> {
     let foreground = mode == "foreground";
     let places = self.places(controller, open, input, foreground).map_err(Unperformed::Refused)?;
+    // The real mouse goes as the driver sends it; from behind, nothing is sent that the driver would pen.
+    let way = match foreground {
+      true => Way::Driver,
+      false => self.way(controller, open, input).ok_or(Unperformed::NeedsRealInput)?,
+    };
     let [left, top, right, bottom] = windows::bounds(open.hwnd);
     let tokens = places.iter().any(|place| place.token.is_some());
     // A control is asked of the engine that read it, and of no other.
@@ -288,6 +331,51 @@ impl Windows {
     if let Some(first) = on_screen.first().filter(|_| mode == "foreground") {
       borrow::travel(*first).await;
     }
+    let by = match (way, input) {
+      (Way::Message, Input::Click { button, count, .. }) => {
+        // A control may stand scrolled out of the window, where a message would press its edge.
+        let size = [right - left, bottom - top];
+        within(places.iter().map(|place| place.at), size).map_err(Unperformed::Refused)?;
+        let posted = self.engines.post(controller, open.hwnd, on_screen[0], *button, *count);
+        posted.await.map_err(unperformed)?;
+        Sent::Posted
+      }
+      (Way::Press([x, y, width, height]), _) => {
+        let pressed = self.engines.press(controller, open.hwnd, [left + x, top + y, width, height]);
+        pressed.await.map_err(unperformed)?;
+        Sent::Acted
+      }
+      _ => self.drive(controller, open, input, mode, &places, generation).await?,
+    };
+    if let (
+      Input::Click {
+        button: Button::Left,
+        ..
+      },
+      Some(place),
+    ) = (input, places.first())
+    {
+      let pointed = (open.window.id.clone(), place.at);
+      locked(&self.pointed).insert(controller.to_owned(), pointed);
+    }
+    if let Some((generation, token)) = input::clicked(input) {
+      let focus = (open.window.id.clone(), generation, token);
+      locked(&self.focus).insert(controller.to_owned(), focus);
+    }
+    Ok(by)
+  }
+
+  // Carry a click or a drag out as the driver's own tool.
+  async fn drive(
+    &self,
+    controller: &str,
+    open: &windows::Open,
+    input: &Input,
+    mode: &str,
+    places: &[Place],
+    generation: Option<u64>,
+  ) -> Result<Sent, Unperformed> {
+    let [left, top, ..] = windows::bounds(open.hwnd);
     // The engine counts a place from the window's frame, which the picture of a monitor need not begin at.
     let [frame_left, frame_top, ..] = windows::frame(open.hwnd);
     let framed: Vec<Place> = places
@@ -316,21 +404,6 @@ impl Windows {
     }
     if let Some(dragging) = &mut dragging {
       dragging.done = true;
-    }
-    if let (
-      Input::Click {
-        button: Button::Left,
-        ..
-      },
-      Some(place),
-    ) = (input, places.first())
-    {
-      let pointed = (open.window.id.clone(), place.at);
-      locked(&self.pointed).insert(controller.to_owned(), pointed);
-    }
-    if let Some((generation, token)) = input::clicked(input) {
-      let focus = (open.window.id.clone(), generation, token);
-      locked(&self.focus).insert(controller.to_owned(), focus);
     }
     Ok(by)
   }
@@ -789,21 +862,20 @@ impl Hands for Windows {
   async fn perform(&self, controller: &str, window: &str, input: &Input) -> Result<Sent, Unperformed> {
     let open = input::target(window).map_err(Unperformed::Refused)?;
     self.drop_kept(window);
-    let done = match input {
-      Input::Type { text } => self.enter(controller, &open, text).await.map(|()| Sent::Posted),
-      Input::Keys { keys } => {
-        locked(&self.focus).remove(controller);
-        locked(&self.pointed).remove(controller);
-        self.press(controller, &open, keys).await.map(|()| Sent::Posted)
+    let act = async {
+      match input {
+        Input::Type { text } => self.enter(controller, &open, text).await.map(|()| Sent::Posted),
+        Input::Keys { keys } => {
+          locked(&self.focus).remove(controller);
+          locked(&self.pointed).remove(controller);
+          self.press(controller, &open, keys).await.map(|()| Sent::Posted)
+        }
+        Input::Stroke { .. } | Input::Release => Err(Unperformed::NeedsRealInput),
+        Input::Wheel { .. } => self.turn(controller, &open, input).await,
+        _ => self.point(controller, &open, input, "background").await,
       }
-      Input::Stroke { .. } | Input::Release => Err(Unperformed::NeedsRealInput),
-      Input::Wheel { .. } => self.turn(controller, &open, input).await,
-      _ => self.point(controller, &open, input, "background").await,
     };
-    if done.is_ok() {
-      input::taken(open.hwnd).await;
-    }
-    done
+    self.keeping(controller, &open, act).await
   }
 
   async fn scroll(&self, controller: &str, window: &str, input: &Input) -> Result<bool, Refusal> {
@@ -813,9 +885,8 @@ impl Hands for Windows {
     let Input::Wheel { dx, dy, .. } = input else {
       return Ok(false);
     };
-    let moved = self.engines.roll(controller, open.hwnd, at, [*dx, *dy]).await?;
-    input::taken(open.hwnd).await;
-    Ok(moved)
+    let rolled = self.engines.roll(controller, open.hwnd, at, [*dx, *dy]);
+    Ok(self.keeping(controller, &open, rolled).await?)
   }
 
   async fn front(&self, controller: &str, window: &str) -> Result<(), Refusal> {
@@ -917,6 +988,8 @@ impl Cursors for Windows {
   fn leave(&self, controller: &str) {
     self.fronts.give_back(controller);
     self.forget(controller);
+    // Kept through a halt, which the controller comes back from.
+    locked(&self.strayed).retain(|(by, _)| by != controller);
     if self.screen.started() {
       let key = controller.to_owned();
       self.screen.send(screen::Command::Leave { key });

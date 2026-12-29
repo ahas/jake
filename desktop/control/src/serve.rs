@@ -84,9 +84,32 @@ enum Judged {
 }
 
 impl Judged {
+  /// Whether a window that dropped `input` takes its later pointer inputs from the real mouse. A web page's
+  /// dropped right click says nothing of its left clicks.
+  fn marks(self, input: &Input) -> bool {
+    let right = matches!(
+      input,
+      Input::Click {
+        button: Button::Right,
+        ..
+      }
+    );
+    match self {
+      Self::Whole(sees) => !(right && sees.is_some_and(|sees| sees.web)),
+      Self::At(_) => false,
+    }
+  }
+
   /// Whether an input that went as `by` and showed `effect` is sent again with the real mouse and keyboard. What
   /// may have been taken unseen is not, since a payment or a message would go twice.
   fn again(self, input: &Input, by: Sent, effect: Effect) -> bool {
+    let right = matches!(
+      input,
+      Input::Click {
+        button: Button::Right,
+        ..
+      }
+    );
     let sees = match self {
       // A browser may drop a click from behind, behind other windows too.
       Self::At(_) => return effect != Effect::Shown,
@@ -100,7 +123,8 @@ impl Judged {
       Input::Move { .. } => false,
       _ => {
         let worked = by == Sent::Acted && !at_a_point(input);
-        !sees.web && !worked
+        // A browser may drop a posted right click, which opens a menu and sends nothing.
+        (!sees.web || right) && !worked
       }
     }
   }
@@ -1051,6 +1075,8 @@ impl<P: Platform> Control<P> {
     // whose pointer input once did.
     let real =
       placed(input) && (self.registry.lies_over(key, window) || self.registry.takes_real(key, window));
+    // Whether it went in from behind and showed nothing, which the window then does again.
+    let mut dropped = false;
     if !real {
       let watch = self.watched(key, window, input, judged).await;
       match self.platform.perform(key, window, input).await {
@@ -1070,6 +1096,7 @@ impl<P: Platform> Control<P> {
           if !judged.again(input, by, effect) {
             return Ok(());
           }
+          dropped = true;
         }
         Err(Unperformed::Refused(refusal)) => return Err(refusal),
         Err(Unperformed::NeedsRealInput) => {}
@@ -1081,9 +1108,7 @@ impl<P: Platform> Control<P> {
     }
     let done = self.borrowed(controller, window, input, judged, sent, told).await;
     let worked = done.is_ok() && told.effect != Some(Effect::Nothing);
-    // A stroke takes the real mouse in every window, so it tells nothing of this one.
-    let tells = placed(input) && !matches!(input, Input::Stroke { .. });
-    if worked && tells && matches!(judged, Judged::Whole(_)) {
+    if worked && dropped && placed(input) && judged.marks(input) {
       self.registry.needs_real(key, window);
     }
     self.registry.give_back(key);

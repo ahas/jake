@@ -720,6 +720,15 @@ async fn a_stroke_stops_at_the_persons_touch() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_right_click_a_web_page_showed_nothing_of_borrows_and_leaves_its_left_clicks_behind() {
+  let app = app_on(kept("web-right"));
+  app.pc.dropped.store(true, Ordering::Relaxed);
+  let right = json!({ "kind": "click", "x": 1, "y": 1, "button": "right" });
+  assert_eq!(tried(&app, "web", right).await.1, ["a clicks", "a borrows", "returned"]);
+  assert_eq!(tried(&app, "web", json!({ "kind": "click", "x": 1, "y": 1 })).await.1, ["a clicks"]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_wheel_that_shows_nothing_is_scrolled_and_never_takes_the_real_mouse() {
   let app = app_on(kept("wheel"));
   let wheel = json!({ "kind": "wheel", "x": 1, "y": 1, "dy": 10 });
@@ -1051,6 +1060,7 @@ fn button(id: &str, name: &str) -> Element {
     rect: [0, 0, 9, 9],
     label: name.into(),
     text: false,
+    acts: true,
   }
 }
 

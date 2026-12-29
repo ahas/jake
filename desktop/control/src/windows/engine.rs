@@ -26,8 +26,9 @@ use windows_sys::Win32::UI::HiDpi::{
   DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
-use super::wheel;
-use crate::input::{Failure, turns};
+use super::{press, wheel};
+use crate::input::{Failure, Surface, button_name, turns};
+use crate::wire::{Button, Rect};
 
 const ENGINE_ARG: &str = "--control-engine";
 /// The tools this app asks Cua for; the engine runs no other.
@@ -45,6 +46,9 @@ const ALLOWED: [&str; 10] = [
 ];
 /// The engine's own order, no tool of Cua's: a wheel turned through UI Automation.
 const ROLL: &str = "uia_scroll";
+/// And the two presses the driver would send with a pen where they fail or are dropped.
+const PRESS: &str = "uia_press";
+const POST: &str = "post_click";
 
 #[derive(Serialize, Deserialize)]
 struct Roll {
@@ -52,6 +56,20 @@ struct Roll {
   at: [i32; 2],
   dx: i32,
   dy: i32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Press {
+  hwnd: u64,
+  at: Rect,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Post {
+  hwnd: u64,
+  at: [i32; 2],
+  button: String,
+  count: usize,
 }
 
 /// The longest one tool call may take before its engine is given up.
@@ -100,6 +118,10 @@ fn serve() -> std::io::Result<()> {
     let order: Order = serde_json::from_str(&line?)?;
     let reply = if order.tool == ROLL {
       rolled(serde_json::from_value(order.args)?)
+    } else if order.tool == PRESS {
+      pressed(serde_json::from_value(order.args)?)
+    } else if order.tool == POST {
+      posted(serde_json::from_value(order.args)?)
     } else if ALLOWED.contains(&order.tool.as_str()) {
       // Places are pixels of the window itself, not of a screenshot the engine took.
       let result = runtime.block_on(registry.invoke_with_native_window_pixels(&order.tool, order.args));
@@ -146,6 +168,52 @@ fn rolled(Roll { hwnd, at, dx, dy }: Roll) -> Reply {
       structured: Value::Null,
       text: format!("The window could not be scrolled: {error}."),
     },
+  }
+}
+
+// A control that is not found is one the real mouse alone reaches.
+fn pressed(Press { hwnd, at }: Press) -> Reply {
+  let failed = |structured, text| Reply {
+    ok: false,
+    structured,
+    text,
+  };
+  match press::press(hwnd, at) {
+    Ok(true) => Reply {
+      ok: true,
+      structured: Value::Null,
+      text: String::new(),
+    },
+    Ok(false) => failed(json!({ "code": "background_unavailable" }), String::new()),
+    Err(why) => failed(Value::Null, why),
+  }
+}
+
+// The driver's own posting of a click, asked without the tool that may choose a pen instead. Its words are
+// passed on as they are, which tell an elevated window apart.
+fn posted(
+  Post {
+    hwnd,
+    at: [x, y],
+    button,
+    count,
+  }: Post,
+) -> Reply {
+  let posted = platform_windows::input::post_click_screen(hwnd, x, y, count, &button);
+  Reply {
+    ok: posted.is_ok(),
+    structured: Value::Null,
+    text: posted.err().map(|error| error.to_string()).unwrap_or_default(),
+  }
+}
+
+/// What the window does with input from behind, as the driver would judge it.
+pub fn surface(hwnd: u64) -> Surface {
+  use platform_windows::input::delivery::{EventKind, would_be_silently_dropped};
+  Surface {
+    chromium: platform_windows::input::is_chromium_target_window(hwnd),
+    click_dropped: would_be_silently_dropped(hwnd, EventKind::MouseClick),
+    drag_dropped: would_be_silently_dropped(hwnd, EventKind::MouseMove),
   }
 }
 
@@ -330,6 +398,30 @@ impl Engines {
     let args = json!(Roll { hwnd, at, dx, dy });
     let (_, answer) = self.call(controller, ROLL, args, None).await?;
     Ok(answer["moved"] == true)
+  }
+
+  /// Press the control that stands in `at` of the screen, in the controller's engine.
+  pub async fn press(&self, controller: &str, hwnd: u64, at: Rect) -> Result<(), Failure> {
+    self.call(controller, PRESS, json!(Press { hwnd, at }), None).await.map(drop)
+  }
+
+  /// Post a click at `at` of the screen as window messages, in the controller's engine.
+  pub async fn post(
+    &self,
+    controller: &str,
+    hwnd: u64,
+    at: [i32; 2],
+    button: Button,
+    count: u8,
+  ) -> Result<(), Failure> {
+    let button = button_name(button).to_owned();
+    let args = json!(Post {
+      hwnd,
+      at,
+      button,
+      count: usize::from(count),
+    });
+    self.call(controller, POST, args, None).await.map(drop)
   }
 
   /// Start the spare engine where none stands.

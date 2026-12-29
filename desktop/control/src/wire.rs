@@ -426,6 +426,9 @@ pub struct Element {
   /// A text the window only shows, which takes nothing.
   #[serde(skip)]
   pub text: bool,
+  /// Whether it has an action of its own that presses it.
+  #[serde(skip)]
+  pub acts: bool,
 }
 
 /// One place that changed, cut from the picture before and after; both base64 JPEG.
