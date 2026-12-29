@@ -413,6 +413,28 @@ pub fn end_programs_in(folders: &[PathBuf]) {
   unsafe { CloseHandle(snapshot) };
 }
 
+/// Whether the window can be given the front: shown, and not minimized.
+pub fn returnable(hwnd: u64) -> bool {
+  shown(handle(hwnd)) && !minimized(hwnd)
+}
+
+/// The menus and popups of the window's program: what it shows that the list of windows does not name, its
+/// tooltips and the frames drawn around a window aside.
+pub fn popups(hwnd: u64) -> BTreeSet<u64> {
+  let mut handles: Vec<u64> = Vec::new();
+  unsafe { EnumWindows(Some(collect_window), (&raw mut handles) as LPARAM) };
+  let pid = process_of(hwnd);
+  let listed: BTreeSet<u64> = list().unwrap_or_default().into_iter().map(|open| open.hwnd).collect();
+  handles
+    .into_iter()
+    .filter(|&window| process_of(window) == pid && shown(handle(window)) && !listed.contains(&window))
+    .filter(|&window| {
+      let class = class(window).to_ascii_lowercase();
+      !class.contains("tooltip") && !class.contains("bordereffect")
+    })
+    .collect()
+}
+
 /// The path of the program a window is of, empty where the system does not tell it.
 pub fn program_path(hwnd: u64) -> String {
   process(process_of(hwnd)).path

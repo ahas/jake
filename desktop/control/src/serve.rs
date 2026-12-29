@@ -435,6 +435,7 @@ impl<P: Platform> Control<P> {
     };
     if stopped {
       self.platform.halt(&key).await;
+      self.platform.settle(&key, true).await;
       if self.registry.borrows(&key) {
         self.platform.returned();
       }
@@ -650,6 +651,7 @@ impl<P: Platform> Control<P> {
       answer = self.run(request, &did) => return Some(answer),
     };
     self.platform.halt(key).await;
+    self.platform.settle(key, true).await;
     if self.registry.borrows(key) {
       self.platform.returned();
     }
@@ -685,6 +687,7 @@ impl<P: Platform> Control<P> {
     let mut acted = None;
     let mut took = Took::default();
     let mut unclear = Vec::new();
+    self.platform.settle(&request.controller.key, false).await;
     let done = self
       .act_all(request, did, &mut opened, &mut acted, &mut took.actions, &mut unclear)
       .await;
@@ -856,6 +859,7 @@ impl<P: Platform> Control<P> {
         }
         let before = self.platform.windows().await?;
         let opened = self.platform.open(key, target, found.as_ref()).await?;
+        self.platform.settle(key, true).await;
         self.take(controller, &opened.window, wait).await?;
         // A window found may hand over to a new one, and one started may be one that was already open.
         let stood = before.iter().any(|window| window.id == opened.window);
@@ -957,6 +961,10 @@ impl<P: Platform> Control<P> {
         }
       }
     };
+    // What did not end by itself has not given the front back.
+    if done.is_err() {
+      self.platform.settle(controller.key.as_str(), true).await;
+    }
     drop(held);
     self.platform.returned();
     done
@@ -1085,6 +1093,21 @@ impl<P: Platform> Control<P> {
     sent: &AtomicBool,
     told: &mut Told,
   ) -> Result<(), Refusal> {
+    let done = self.sent_in(controller, window, input, judged, sent, told).await;
+    // A window may bring itself forward at an input from behind, as a dialog it opens does.
+    self.platform.settle(controller.key.as_str(), true).await;
+    done
+  }
+
+  async fn sent_in(
+    &self,
+    controller: &Controller,
+    window: &str,
+    input: &Input,
+    judged: Judged,
+    sent: &AtomicBool,
+    told: &mut Told,
+  ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     told.road = Some(Road::Virtual);
     if matches!(input, Input::Wheel { .. }) {
@@ -1190,21 +1213,22 @@ impl<P: Platform> Control<P> {
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     let lent = async {
-      self.platform.front(key, window).await?;
+      self.platform.lend_front(key, window).await?;
       let watch = self.watched(key, window, input, judged).await;
       sent.store(true, Ordering::Relaxed);
       told.road = Some(Road::Real);
       self.platform.borrow(key, window, input).await?;
-      Ok(watch)
+      // Judged while the window still stands where the input reached it.
+      if !matches!(input, Input::Move { .. }) {
+        told.effect = Some(match watch {
+          Some(watch) => self.platform.answered(watch).await,
+          None => Effect::Unknown,
+        });
+      }
+      self.platform.settle(key, true).await;
+      Ok(())
     };
-    let watch = self.with_hand(controller, lent).await?;
-    if !matches!(input, Input::Move { .. }) {
-      told.effect = Some(match watch {
-        Some(watch) => self.platform.answered(watch).await,
-        None => Effect::Unknown,
-      });
-    }
-    Ok(())
+    self.with_hand(controller, lent).await
   }
 
   // The screen as it stands after the actions; `acted` is when the last one that reaches a window ended.

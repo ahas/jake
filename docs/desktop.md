@@ -530,16 +530,19 @@ implements and the rules every system shares; Windows is the one implemented, an
   borrowed where it cannot be shown, a full-screen program among the reasons. The window is brought to the
   front, the input made and the cursor put back before the hold ends; one that will not come to the front is
   refused as `covered`.
-- **The window the person chose comes back in front** once a real input is done, after `open`, and after a
-  window put itself forward. Their choice is the last window that came forward within a second of their press,
-  or of their Alt or Windows key; one that rose while they typed or moved the mouse is not. A menu or popup the
-  input opened is left up to 30 seconds or until they press or type. A window brought forward to show the person
-  a check stays.
+- **The window the person chose comes back in front** once a real input is done, before the hold ends, after
+  `open`, and after a window of the program a controller opened or worked put itself forward; one that comes
+  forward late is given back as the next call starts. It is the window they had before, or the one they chose
+  meanwhile: what came forward within a second of their press, or of their Alt or Windows key, or stood in
+  front as they let go of one. A window that rose while they typed or moved the mouse is not their choice. A menu
+  or popup an input opened is left up to 30 seconds or until they press or type. A window brought forward to
+  show the person a check stays.
 - **A stroke** holds the main button along 2 to 200 places, `{"kind": "stroke", "points": [{"x", "y"}, …]}`,
   none outside the window. The button comes up however the stroke ends.
 - **`front` and `back`** take a window's id and its turn. `front` restores a minimized window, brings it to the
-  front under the same hold and notice as a borrowed action and leaves it chosen; the person's window comes back
-  when the controller leaves, unless they have used the mouse or keyboard since. `back` sends a window behind
+  front under the same hold and notice as a borrowed action and leaves it chosen; it stays there until the
+  controller leaves, an input into it not giving the front back, and the person's window then comes back unless
+  they have chosen it or another since. `back` sends a window behind
   the others without taking the keyboard, and is refused `person-active` for the window in front while the
   person's hand moved within three seconds.
 - **A live call** (`live`, on a request of no actions) keeps its connection while the person goes on using the

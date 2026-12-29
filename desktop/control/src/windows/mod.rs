@@ -135,6 +135,8 @@ impl Windows {
     open: &windows::Open,
     act: impl Future<Output = Result<T, E>>,
   ) -> Result<T, E> {
+    let had = self.fronts.had();
+    let popups = windows::popups(open.hwnd);
     let kept = borrow::PointerKept::begin();
     let done = act.await;
     let mut moved = kept.put_back();
@@ -142,6 +144,7 @@ impl Windows {
       input::taken(open.hwnd).await;
       moved |= kept.put_back();
     }
+    self.fronts.owe(controller, had, open.hwnd, Some(popups));
     if moved {
       locked(&self.strayed).insert((controller.to_owned(), open.window.id.clone()));
       self.note(
@@ -645,8 +648,6 @@ impl Launch for Launcher<'_> {
     let before = self.platform.own_shown(self.controller, window).await;
     let titles: HashMap<&str, &str> =
       open.iter().map(|one| (one.window.id.as_str(), one.window.title.as_str())).collect();
-    // Held to the end: the browser comes forward some time after it is asked.
-    let _front = browser.through_shell.then(|| borrow::Front::keep(&browser.path));
     if browser.through_shell {
       let handed = shell::hand(browser.path.clone(), open::argument(address)).await;
       handed.map_err(|why| {
@@ -740,7 +741,13 @@ impl Desktop for Windows {
       platform: self,
       controller,
     };
+    let had = self.fronts.had();
     let opened = open::bring_up(&launcher, target, found).await;
+    // The window may come forward after it is found, or after a wait for it was given up.
+    let window = opened.as_ref().ok().or(found).map(|opened| windows::parse(&opened.window));
+    if let Some(Ok((hwnd, _))) = window {
+      self.fronts.owe(controller, had, hwnd, None);
+    }
     locked(&self.kept).clear();
     opened
   }
@@ -895,7 +902,16 @@ impl Hands for Windows {
 
   async fn front(&self, controller: &str, window: &str) -> Result<(), Refusal> {
     let open = input::target(window)?;
-    self.fronts.bring(controller, open.hwnd).await
+    self.fronts.bring(controller, open.hwnd, false).await
+  }
+
+  async fn lend_front(&self, controller: &str, window: &str) -> Result<(), Refusal> {
+    let open = input::target(window)?;
+    self.fronts.bring(controller, open.hwnd, true).await
+  }
+
+  async fn settle(&self, controller: &str, again: bool) {
+    self.fronts.settle(controller, again).await;
   }
 
   async fn unminimize(&self, window: &str) -> Result<(), Refusal> {
@@ -979,6 +995,7 @@ impl Cursors for Windows {
       windows::restore(hwnd);
     }
     windows::raise(hwnd);
+    self.fronts.excuse(&controller.key);
     self.appear(controller, window);
     let [left, top, ..] = windows::bounds(hwnd);
     self.glide(&controller.key, [left + at[0], top + at[1]], false).await;
@@ -986,6 +1003,8 @@ impl Cursors for Windows {
 
   fn leave(&self, controller: &str) {
     self.fronts.give_back(controller);
+    let (fronts, by) = (self.fronts.clone(), controller.to_owned());
+    tokio::spawn(async move { fronts.settle(&by, false).await });
     self.forget(controller);
     // Kept through a halt, which the controller comes back from.
     locked(&self.strayed).retain(|(by, _)| by != controller);

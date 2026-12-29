@@ -214,6 +214,14 @@ pub trait Hands {
   /// controller leaves, and a halt leaves the front as it is.
   fn front(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
 
+  /// Bring the window to the front for one borrowed input, after which `settle` gives the person theirs back.
+  fn lend_front(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+  /// Give the person back the window in front where a borrowed input, a background one or `open` put another
+  /// there. A menu or popup that came up keeps it for a while. With `again` unset this is the last look for
+  /// what has not come forward yet.
+  fn settle(&self, controller: &str, again: bool) -> impl Future<Output = ()> + Send;
+
   /// Bring a minimized window back; any other is left as it is.
   fn unminimize(&self, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
 
@@ -400,6 +408,12 @@ impl Hands for Unsupported {
   async fn front(&self, _: &str, _: &str) -> Result<(), Refusal> {
     Err(unsupported())
   }
+
+  async fn lend_front(&self, _: &str, _: &str) -> Result<(), Refusal> {
+    Err(unsupported())
+  }
+
+  async fn settle(&self, _: &str, _: bool) {}
 
   async fn unminimize(&self, _: &str) -> Result<(), Refusal> {
     Err(unsupported())

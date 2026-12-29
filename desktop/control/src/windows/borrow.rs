@@ -1,10 +1,10 @@
 // The real mouse and keyboard lent: hearing the person's own input apart from made input, holding theirs off,
 // bringing a window to the front, and putting back what was held and where the cursor was.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
@@ -14,6 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{
   GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
   GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
   KEYEVENTF_KEYUP, LASTINPUTINFO, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP,
@@ -22,16 +23,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT,
-  LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SM_SWAPBUTTON, SetCursorPos,
-  SetForegroundWindow, SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-  WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-  WM_XBUTTONDOWN, WM_XBUTTONUP,
+  CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GetCursorPos, GetForegroundWindow, GetMessageW,
+  GetSystemMetrics, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT,
+  SM_SWAPBUTTON, SetCursorPos, SetForegroundWindow, SetWindowsHookExW, WH_KEYBOARD_LL, WH_MOUSE_LL,
+  WINEVENT_OUTOFCONTEXT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+  WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
 };
 
-use super::{hand, windows};
+use super::{hand, input, windows};
 use crate::hold::{Event, Hold, Verdict};
 use crate::input::{Hand, persons_own};
+use crate::listed::{self, Choice};
 use crate::platform::Refusal;
 use crate::wire::{Button, Code, Input};
 
@@ -47,10 +49,16 @@ const UNRELEASED: [u16; 2] = [0x15, 0x19];
 // How often, and how many times, a window asked to the front is looked for there.
 const FRONT_POLL: Duration = Duration::from_millis(50);
 const FRONT_LOOKS: u32 = 10;
+const GIVE_ASKS: u32 = 3;
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
 static DRAGGING: AtomicBool = AtomicBool::new(false);
 static HOLD: Mutex<Hold> = Mutex::new(Hold::new());
+static CHOICE: Mutex<Choice> = Mutex::new(Choice::new());
+// The window this program last asked to the front, whose coming there is no choice of the person's.
+static ASKED: AtomicU64 = AtomicU64::new(0);
+// A virtual key no keyboard has and no program reads.
+const UNASSIGNED: u16 = 0xE8;
 static TAKEN_BACK: Notify = Notify::const_new();
 
 /// What the main button or, while something is dragged, the pointer did.
@@ -121,11 +129,50 @@ fn listen(ready: std::sync::mpsc::Sender<bool>) {
   let set = unsafe {
     let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), null_mut(), 0);
     let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), null_mut(), 0);
+    // Without it a window the person switches to is known by their clicks and keys alone.
+    let flags = WINEVENT_OUTOFCONTEXT;
+    SetWinEventHook(
+      EVENT_SYSTEM_FOREGROUND,
+      EVENT_SYSTEM_FOREGROUND,
+      null_mut(),
+      Some(on_front),
+      0,
+      0,
+      flags,
+    );
     !keyboard.is_null() && !mouse.is_null()
   };
   let _ = ready.send(set);
   let mut message: MSG = unsafe { std::mem::zeroed() };
   while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {}
+}
+
+fn choice() -> MutexGuard<'static, Choice> {
+  CHOICE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// The window as one the person can have chosen, or 0.
+fn choosable(hwnd: u64) -> u64 {
+  let theirs = windows::pid(hwnd) != std::process::id() && listed::choosable(&windows::class(hwnd));
+  if theirs { hwnd } else { 0 }
+}
+
+fn chose(event: Event) {
+  let front = match event {
+    Event::Release(_) => choosable(foreground()),
+    _ => 0,
+  };
+  choice().heard(event, front, std::time::Instant::now());
+}
+
+unsafe extern "system" fn on_front(_: HWINEVENTHOOK, _: u32, window: HWND, _: i32, _: i32, _: u32, _: u32) {
+  let window = window as usize as u64;
+  if ASKED.compare_exchange(window, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    || choosable(window) == 0
+  {
+    return;
+  }
+  choice().fronted(window, std::time::Instant::now());
 }
 
 fn person() {
@@ -156,6 +203,7 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
       if eaten(event) {
         return 1;
       }
+      chose(event);
       person();
     }
   }
@@ -168,8 +216,12 @@ unsafe extern "system" fn on_mouse(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     // A press made of a touch or a pen carries no sure mark of who made it.
     let touch = event.dwExtraInfo & TOUCH_MASK == TOUCH_MARK;
     if persons_own(event.flags, LLMHF_INJECTED) && !(touch && behind().under_way > 0) {
-      if mouse_event(wparam as u32, event.mouseData).is_some_and(eaten) {
+      let heard = mouse_event(wparam as u32, event.mouseData);
+      if heard.is_some_and(eaten) {
         return 1;
+      }
+      if let Some(heard) = heard {
+        chose(heard);
       }
       person();
       if wparam as u32 == WM_MOUSEMOVE {
@@ -381,11 +433,13 @@ fn foreground() -> u64 {
   unsafe { GetForegroundWindow() as usize as u64 }
 }
 
-// Windows lets only a program whose input came last move the front, so alt is held while it is asked.
+// Windows lets only a program whose input came last move the front, so a key is held while it is asked: one
+// that means nothing, where alt would turn what the person is typing into shortcuts.
 fn ask_front(window: u64) {
-  key_down(VK_MENU);
+  ASKED.store(window, Ordering::Release);
+  key_down(UNASSIGNED);
   unsafe { SetForegroundWindow(window as usize as HWND) };
-  key_up(VK_MENU);
+  key_up(UNASSIGNED);
 }
 
 fn button_up(flags: u32) {
@@ -433,57 +487,130 @@ pub fn pointer() -> Option<[i32; 2]> {
   (unsafe { GetCursorPos(&mut at) } != 0).then_some([at.x, at.y])
 }
 
-/// The window the person has in front, kept while a program is asked to show something: dropped, it gives the
-/// front back where a window of that program has taken it.
-pub struct Front {
-  person: u64,
-  program: String,
-}
-
-impl Front {
-  pub fn keep(program: &str) -> Self {
-    Self {
-      person: unsafe { GetForegroundWindow() } as usize as u64,
-      program: program.to_owned(),
-    }
-  }
-}
-
-impl Drop for Front {
-  fn drop(&mut self) {
-    let front = unsafe { GetForegroundWindow() } as usize as u64;
-    if front != self.person && self.person != 0 && windows::program_path(front) == self.program {
-      unsafe { SetForegroundWindow(self.person as usize as HWND) };
-    }
-  }
-}
-
-/// The window brought to the front for a controller, and the one the person had there.
-struct Brought {
+/// What the person had in front, and since when.
+#[derive(Clone, Copy)]
+pub struct Had {
   window: u64,
-  person: u64,
-  at: Instant,
+  at: std::time::Instant,
+}
+
+/// A window something of a controller's put, or may yet put, in front of the person's.
+#[derive(Clone)]
+struct Brought {
+  /// The window brought or worked in.
+  window: u64,
+  /// Its program, whose other windows that come forward are the controller's doing too; empty where only the
+  /// window itself is.
+  program: String,
+  had: Had,
+  /// The menus and popups the program showed beforehand, where one that comes up is waited on.
+  popups: Option<BTreeSet<u64>>,
+  turn: u64,
+  watched: bool,
+}
+
+#[derive(Default)]
+struct Standing {
+  /// Brought to stay until the controller leaves.
+  kept: HashMap<String, Brought>,
+  /// To give back as soon as they stand in front.
+  owed: HashMap<String, Brought>,
+  turns: u64,
+}
+
+enum Owed {
+  Give(u64),
+  /// A menu or popup has the front for now.
+  Stays,
+  Nothing,
+}
+
+impl Standing {
+  fn turn(&mut self) -> u64 {
+    self.turns += 1;
+    self.turns
+  }
+
+  // The person's window as it is now: what they had before a controller's where one stands in front.
+  fn had(&self) -> Had {
+    let front = foreground();
+    let brought = self.kept.values().chain(self.owed.values()).find(|one| one.window == front);
+    brought.map_or(
+      Had {
+        window: front,
+        at: std::time::Instant::now(),
+      },
+      |one| one.had,
+    )
+  }
+
+  fn look(&self, brought: &Brought) -> Owed {
+    let front = foreground();
+    // What a controller brought to stay, this one's too, and its dialogs stay where they are.
+    let staying = self.kept.values().any(|one| input::in_front(one.window));
+    let ours = !staying
+      && !input::in_front(brought.had.window)
+      && (input::in_front(brought.window)
+        || !brought.program.is_empty() && windows::program_path(front) == brought.program);
+    let chosen = choice().since(brought.had.at);
+    let Some(theirs) = listed::returns(front, ours, brought.had.window, chosen) else {
+      return Owed::Nothing;
+    };
+    let waits = brought.popups.as_ref().is_some_and(|before| {
+      let popup = !windows::popups(front).is_subset(before);
+      listed::stays(popup, brought.had.at.elapsed(), choice().pressed_since(brought.had.at))
+    });
+    match waits {
+      true => Owed::Stays,
+      false if windows::returnable(theirs) => Owed::Give(theirs),
+      false => Owed::Nothing,
+    }
+  }
+}
+
+// Windows may refuse at first, as while a menu is up.
+async fn give(window: u64) {
+  for _ in 0..GIVE_ASKS {
+    ask_front(window);
+    sleep(FRONT_POLL).await;
+    if foreground() == window {
+      return;
+    }
+  }
 }
 
 /// The windows brought to the front, by controller.
-#[derive(Default)]
-pub struct Fronts(Mutex<HashMap<String, Brought>>);
+#[derive(Clone, Default)]
+pub struct Fronts(Arc<Mutex<Standing>>);
 
 impl Fronts {
-  fn brought(&self) -> MutexGuard<'_, HashMap<String, Brought>> {
+  fn standing(&self) -> MutexGuard<'_, Standing> {
     self.0.lock().unwrap_or_else(PoisonError::into_inner)
   }
 
-  pub async fn bring(&self, controller: &str, window: u64) -> Result<(), Refusal> {
+  /// What the person has in front, taken ahead of what may change it.
+  pub fn had(&self) -> Had {
+    heard();
+    self.standing().had()
+  }
+
+  /// Bring the window to the front to stay, or where `lent` for one borrowed input.
+  pub async fn bring(&self, controller: &str, window: u64, lent: bool) -> Result<(), Refusal> {
+    heard();
     let front = foreground();
-    // What stands in front is the person's own choice unless a controller brought it, or it came up while the
-    // person touched nothing.
-    let earlier = {
-      let brought = self.brought();
-      let of_front = brought.values().find(|one| one.window == front).map(|one| one.person);
-      let untouched = brought.get(controller).filter(|one| *heard().borrow() < one.at);
-      of_front.or(untouched.map(|one| one.person))
+    // What stands in front is the person's own choice unless a controller brought it, or they have chosen
+    // nothing since this one did.
+    let (earlier, staying) = {
+      let standing = self.standing();
+      let brought = standing.kept.values().chain(standing.owed.values()).find(|one| one.window == front);
+      let own = standing.kept.get(controller).filter(|one| choice().since(one.had.at).is_none());
+      let staying = standing.kept.get(controller).is_some_and(|one| one.window == window);
+      (brought.or(own).map(|one| one.had), staying)
     };
+    let had = earlier.unwrap_or(Had {
+      window: front,
+      at: std::time::Instant::now(),
+    });
     if front != window {
       ask_front(window);
       let mut looks = 0;
@@ -498,40 +625,132 @@ impl Fronts {
     } else if earlier.is_none() {
       return Ok(());
     }
+    // One brought to stay is not given back after an input into it.
+    if lent && staying {
+      return Ok(());
+    }
+    // Read once the window is in front, so what its activation draws counts as standing already.
+    let popups = lent.then(|| windows::popups(window));
+    let mut standing = self.standing();
     let brought = Brought {
       window,
-      person: earlier.unwrap_or(front),
-      at: Instant::now(),
+      program: if lent { windows::program_path(window) } else { String::new() },
+      had,
+      popups,
+      turn: standing.turn(),
+      watched: false,
     };
-    self.brought().insert(controller.to_owned(), brought);
+    let into = if lent { &mut standing.owed } else { &mut standing.kept };
+    into.insert(controller.to_owned(), brought);
     Ok(())
   }
 
-  /// Give the person their window back, where the one brought is still in front, no other controller has taken
-  /// it over and the person has touched nothing since.
-  pub fn give_back(&self, controller: &str) {
-    let mut fronts = self.brought();
-    let Some(brought) = fronts.remove(controller) else {
-      return;
+  /// A window of `program`, `window` of it worked in, may come forward over what the person had.
+  pub fn owe(&self, controller: &str, had: Had, window: u64, popups: Option<BTreeSet<u64>>) {
+    let program = windows::program_path(window);
+    let mut standing = self.standing();
+    // What is still owed them stands for what they had then.
+    let had = standing.owed.get(controller).map_or(had, |one| one.had);
+    let brought = Brought {
+      window,
+      program,
+      had,
+      popups,
+      turn: standing.turn(),
+      watched: false,
     };
-    let shared = fronts.values().any(|other| other.window == brought.window);
-    drop(fronts);
-    let touched = *heard().borrow() >= brought.at;
-    if brought.person != 0 && !shared && !touched && foreground() == brought.window {
-      ask_front(brought.person);
+    standing.owed.insert(controller.to_owned(), brought);
+  }
+
+  /// Give back what is owed the person, keeping it where `again` and nothing has come forward yet.
+  pub async fn settle(&self, controller: &str, again: bool) {
+    let given = {
+      let mut standing = self.standing();
+      let Some(brought) = standing.owed.get(controller).cloned() else {
+        return;
+      };
+      match standing.look(&brought) {
+        Owed::Give(theirs) => {
+          standing.owed.remove(controller);
+          Some(theirs)
+        }
+        Owed::Stays => {
+          if !brought.watched
+            && let Some(brought) = standing.owed.get_mut(controller)
+          {
+            brought.watched = true;
+            tokio::spawn(self.clone().watch(controller.to_owned(), brought.turn));
+          }
+          None
+        }
+        Owed::Nothing => {
+          if !again {
+            standing.owed.remove(controller);
+          }
+          None
+        }
+      }
+    };
+    if let Some(theirs) = given {
+      give(theirs).await;
     }
+  }
+
+  // Until the menu or popup has gone or had its time, or the person presses something.
+  async fn watch(self, controller: String, turn: u64) {
+    loop {
+      sleep(LET_GO_POLL).await;
+      let given = {
+        let mut standing = self.standing();
+        let Some(brought) = standing.owed.get(&controller).filter(|one| one.turn == turn).cloned() else {
+          return;
+        };
+        match standing.look(&brought) {
+          Owed::Stays => continue,
+          owed => {
+            standing.owed.remove(&controller);
+            match owed {
+              Owed::Give(theirs) => theirs,
+              _ => return,
+            }
+          }
+        }
+      };
+      return give(given).await;
+    }
+  }
+
+  /// Give the person their window back where the one brought to stay is still in front, no other controller has
+  /// taken it over and they have chosen nothing since.
+  pub fn give_back(&self, controller: &str) {
+    let theirs = {
+      let mut standing = self.standing();
+      let Some(brought) = standing.kept.remove(controller) else {
+        return;
+      };
+      match standing.look(&brought) {
+        Owed::Give(theirs) => theirs,
+        _ => return,
+      }
+    };
+    ask_front(theirs);
   }
 
   /// Give the person their window back where `window` is the one brought for the controller.
   pub fn give_back_from(&self, controller: &str, window: u64) {
-    if self.brought().get(controller).is_some_and(|brought| brought.window == window) {
+    if self.standing().kept.get(controller).is_some_and(|brought| brought.window == window) {
       self.give_back(controller);
     }
   }
 
-  /// Leave the front as it is: the person has taken over.
+  /// Leave what was brought to stay where it is: the person has taken over.
   pub fn forget(&self, controller: &str) {
-    self.brought().remove(controller);
+    self.standing().kept.remove(controller);
+  }
+
+  /// Owe the person nothing: what stands before them now is there for them to see.
+  pub fn excuse(&self, controller: &str) {
+    self.standing().owed.remove(controller);
   }
 }
 

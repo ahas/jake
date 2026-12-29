@@ -31,6 +31,8 @@ struct Pc {
   fronted: Arc<Mutex<Option<String>>>,
   /// What was brought to the front or sent behind, apart from what was done in a window.
   moved_windows: Arc<Mutex<Vec<String>>>,
+  /// The fronts lent, kept and settled, in order.
+  fronts: Arc<Mutex<Vec<String>>>,
   did: Arc<Mutex<Vec<String>>>,
   person: Arc<Notify>,
   happened: Arc<Notify>,
@@ -287,6 +289,17 @@ impl Hands for Pc {
   async fn scroll(&self, key: &str, _: &str, _: &Input) -> Result<bool, Refusal> {
     self.note(format!("{key} scrolls"));
     Ok(!self.unmoved.load(Ordering::Relaxed))
+  }
+
+  async fn lend_front(&self, key: &str, window: &str) -> Result<(), Refusal> {
+    self.fronts.lock().unwrap().push(format!("{key} lent {window}"));
+    self.front(key, window).await
+  }
+
+  async fn settle(&self, key: &str, again: bool) {
+    let held = if self.held.load(Ordering::Relaxed) { " held" } else { "" };
+    let last = if again { "" } else { " last" };
+    self.fronts.lock().unwrap().push(format!("{key} settles{held}{last}"));
   }
 
   async fn front(&self, key: &str, window: &str) -> Result<(), Refusal> {
@@ -595,6 +608,30 @@ async fn a_caller_that_leaves_has_its_action_stopped() {
   drop(stream);
   app.pc.until("a halted").await;
   assert_eq!(app.pc.did(), ["a types hang", "a halted"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_persons_window_goes_back_while_their_input_is_held_and_after_whatever_else_brought_another() {
+  let app = app_on(kept("settle"));
+  let fronts = || std::mem::take(&mut *app.pc.fronts.lock().unwrap());
+
+  assert_eq!(app.ask("a", typing("one", &["real"])).await["ok"], true);
+  // The last look at the call's start, the loan, the return under the hold and one after the input.
+  assert_eq!(fronts(), ["a settles last", "a lent one", "a settles held", "a settles"]);
+
+  app.ask("a", json!([{ "kind": "open", "program": "editor" }])).await;
+  assert_eq!(fronts(), ["a settles last", "a settles"]);
+
+  // A front asked for stays.
+  app.ask("a", json!([{ "kind": "front", "id": "one" }])).await;
+  assert_eq!(fronts(), ["a settles last"]);
+
+  // What Esc ended gives it back too.
+  let stream = app.send(request("a", typing("one", &["real-hang"]))).await;
+  app.pc.until("a borrows").await;
+  app.pc.person.notify_waiters();
+  assert_eq!(answer(stream).await["code"], "person-active");
+  assert_eq!(fronts(), ["a settles last", "a lent one", "a settles held", "a settles"]);
 }
 
 #[tokio::test(start_paused = true)]

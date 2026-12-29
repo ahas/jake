@@ -145,6 +145,7 @@ impl<P: Platform> Control<P> {
     };
     let _call = self.registry.enter(key);
     self.registry.name(key, &request.controller.label);
+    self.platform.settle(key, false).await;
 
     let writing = async {
       while let Some(Some(line)) = lines.recv().await {
