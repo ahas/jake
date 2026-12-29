@@ -40,8 +40,8 @@ impl Pc {
       }
       sent.fetch_add(1, Ordering::Relaxed);
       if answer == Some("live") {
-        let mut far = far.into_inner();
-        let (from, mut to) = tokio::io::split(&mut far);
+        // Split with its buffer, which may hold the next line already.
+        let (from, mut to) = tokio::io::split(far);
         let mut from = BufReader::new(from).lines();
         let _ = to.write_all(b"{\"live\":\"frame\"}\n").await;
         while let Ok(Some(said)) = from.next_line().await {
