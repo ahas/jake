@@ -127,8 +127,9 @@ pub fn listed(seen: Seen<'_>, monitor: [i32; 4]) -> Option<Listed> {
 const CHOICE_WITHIN: Duration = Duration::from_secs(1);
 /// How long a window stays in front for a menu or popup that came up.
 const POPUP_MOST: Duration = Duration::from_secs(30);
-// The mouse buttons, Alt and the Windows keys by virtual key.
-const POINTING: [u16; 10] = [0x01, 0x02, 0x04, 0x05, 0x06, 0x12, 0xA4, 0xA5, 0x5B, 0x5C];
+// The mouse buttons, and Alt and the Windows keys, by virtual key.
+const BUTTONS: [u16; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+const SWITCHING: [u16; 5] = [0x12, 0xA4, 0xA5, 0x5B, 0x5C];
 // The Start menu and the switchers of windows, which stand in front only on the way to another.
 const PASSING: [&str; 3] =
   ["Windows.UI.Core.CoreWindow", "MultitaskingViewFrame", "XamlExplorerHostIslandWindow"];
@@ -155,8 +156,9 @@ impl Choice {
     }
   }
 
-  /// The person's own input; `front` is the choosable window in front at that moment, or 0.
-  pub fn heard(&mut self, event: Event, front: u64, now: Instant) {
+  /// The person's own input. `at` is the choosable window a button was pressed on, or the one in front as Alt
+  /// or a Windows key was let go; 0 where there is none.
+  pub fn heard(&mut self, event: Event, at: u64, now: Instant) {
     let key = match event {
       Event::Press(key) => {
         self.pressed = Some(now);
@@ -165,14 +167,25 @@ impl Choice {
       Event::Release(key) => key,
       Event::Move | Event::Wheel => return,
     };
-    if !POINTING.contains(&key) {
+    let button = BUTTONS.contains(&key);
+    if !button && !SWITCHING.contains(&key) {
       return;
     }
     self.pointed = Some(now);
-    // By the release what they clicked or switched to stands in front, a window already there too.
-    if matches!(event, Event::Release(_)) && front != 0 {
-      self.window = Some((front, now));
+    // A press chooses what it lands on, a window already in front too; by the release of Alt or the Windows key
+    // what they switched to stands there.
+    let chooses = match event {
+      Event::Press(_) => button,
+      _ => !button,
+    };
+    if chooses && at != 0 {
+      self.window = Some((at, now));
     }
+  }
+
+  /// The window they chose last.
+  pub fn last(&self) -> Option<u64> {
+    self.window.map(|(window, _)| window)
   }
 
   /// A choosable window came to the front by another's asking than this program's.
@@ -191,6 +204,39 @@ impl Choice {
   pub fn pressed_since(&self, at: Instant) -> bool {
     self.pressed.is_some_and(|pressed| pressed > at)
   }
+}
+
+/// What a controller owes the person of their front, as of its latest input.
+#[derive(Clone, Debug)]
+pub struct Debt<M> {
+  /// The window brought or worked in.
+  pub window: u64,
+  /// The window the person had, and since when.
+  pub had: u64,
+  pub since: Instant,
+  pub latest: Instant,
+  /// The menus and popups that stood ahead of the inputs, where one that comes up is waited on.
+  pub before: Option<M>,
+}
+
+impl<M> Debt<M> {
+  /// This input's debt on top of what an earlier one still owes: what the person had then stands, and so does
+  /// what stood ahead of the first input into the window, so a menu it opened stays one that came up.
+  pub fn after(mut self, earlier: Option<Self>) -> Self {
+    let Some(earlier) = earlier else {
+      return self;
+    };
+    (self.had, self.since) = (earlier.had, earlier.since);
+    if earlier.window == self.window && earlier.before.is_some() {
+      self.before = earlier.before;
+    }
+    self
+  }
+}
+
+/// Whether a window brought to stay is no longer held there: the person has chosen another since.
+pub fn lapsed(window: u64, chosen: Option<u64>) -> bool {
+  chosen.is_some_and(|chosen| chosen != window)
 }
 
 /// The window the person is given back where what stands in front is the controller's doing: the one they chose
@@ -332,9 +378,13 @@ mod tests {
     choice.fronted(3, after(3));
     assert_eq!(choice.since(start), Some(2));
 
-    // A click inside the window already in front, and Alt held long while tabbing.
-    choice.heard(Event::Release(BUTTON), 4, after(5));
+    // A press inside the window already in front counts at once; one on nothing choosable does not.
+    choice.heard(Event::Press(BUTTON), 4, after(5));
     assert_eq!(choice.since(after(4)), Some(4));
+    choice.heard(Event::Press(BUTTON), 0, after(6));
+    choice.heard(Event::Release(BUTTON), 9, after(6));
+    assert_eq!(choice.last(), Some(4));
+    // Alt held long while tabbing.
     choice.heard(Event::Press(ALT), 4, after(6));
     choice.heard(Event::Release(ALT), 0, after(20));
     choice.fronted(5, after(20));
@@ -350,6 +400,31 @@ mod tests {
     assert_eq!(returns(2, true, 0, None), None);
     assert!(!choosable("Shell_TrayWnd"));
     assert!(choosable("Notepad"));
+  }
+
+  #[test]
+  fn a_later_input_keeps_what_the_person_had_and_what_stood_before_the_first() {
+    let (start, later) = (Instant::now(), Instant::now() + Duration::from_secs(60));
+    let owed = |window, had, at, before| Debt {
+      window,
+      had,
+      since: at,
+      latest: at,
+      before: Some(before),
+    };
+
+    let second = owed(2, 7, later, "with the menu").after(Some(owed(2, 1, start, "bare")));
+    assert_eq!(
+      (second.had, second.since, second.latest, second.before),
+      (1, start, later, Some("bare"))
+    );
+    // Another window's popups are its own.
+    let other = owed(3, 7, later, "its own").after(Some(owed(2, 1, start, "bare")));
+    assert_eq!((other.had, other.before), (1, Some("its own")));
+
+    assert!(lapsed(2, Some(3)));
+    assert!(!lapsed(2, Some(2)));
+    assert!(!lapsed(2, None));
   }
 
   #[test]

@@ -533,10 +533,10 @@ implements and the rules every system shares; Windows is the one implemented, an
 - **The window the person chose comes back in front** once a real input is done, before the hold ends, after
   `open`, and after a window of the program a controller opened or worked put itself forward; one that comes
   forward late is given back as the next call starts. It is the window they had before, or the one they chose
-  meanwhile: what came forward within a second of their press, or of their Alt or Windows key, or stood in
-  front as they let go of one. A window that rose while they typed or moved the mouse is not their choice. A menu
-  or popup an input opened is left up to 30 seconds or until they press or type. A window brought forward to
-  show the person a check stays.
+  meanwhile: one they pressed a button on, or that came forward within a second of their press, or of their Alt
+  or Windows key, or stood in front as they let go of that key. A window that rose while they typed or moved the
+  mouse is not their choice. A menu or popup an input opened is left up to 30 seconds or until they press or
+  type. A window brought forward to show the person a check stays.
 - **A stroke** holds the main button along 2 to 200 places, `{"kind": "stroke", "points": [{"x", "y"}, …]}`,
   none outside the window. The button comes up however the stroke ends.
 - **`front` and `back`** take a window's id and its turn. `front` restores a minimized window, brings it to the

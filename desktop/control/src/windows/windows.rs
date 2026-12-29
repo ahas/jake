@@ -435,6 +435,11 @@ pub fn popups(hwnd: u64) -> BTreeSet<u64> {
     .collect()
 }
 
+/// The path of a program by its process, empty where the system does not tell it.
+pub fn path_of(pid: u32) -> String {
+  process(pid).path
+}
+
 /// The path of the program a window is of, empty where the system does not tell it.
 pub fn program_path(hwnd: u64) -> String {
   process(process_of(hwnd)).path

@@ -135,8 +135,10 @@ impl Windows {
     open: &windows::Open,
     act: impl Future<Output = Result<T, E>>,
   ) -> Result<T, E> {
-    let had = self.fronts.had();
-    let popups = windows::popups(open.hwnd);
+    // Owed ahead of the input, so one cancelled part way leaves nothing unowed.
+    let (had, popups) = (self.fronts.had(), windows::popups(open.hwnd));
+    let program = windows::program_path(open.hwnd);
+    self.fronts.owe(controller, had, open.hwnd, program, Some(popups));
     let kept = borrow::PointerKept::begin();
     let done = act.await;
     let mut moved = kept.put_back();
@@ -144,7 +146,6 @@ impl Windows {
       input::taken(open.hwnd).await;
       moved |= kept.put_back();
     }
-    self.fronts.owe(controller, had, open.hwnd, Some(popups));
     if moved {
       locked(&self.strayed).insert((controller.to_owned(), open.window.id.clone()));
       self.note(
@@ -566,6 +567,8 @@ fn web(hwnd: u64, state: &Value) -> bool {
 struct Launcher<'a> {
   platform: &'a Windows,
   controller: &'a str,
+  /// What the person had in front ahead of the launch.
+  had: borrow::Had,
 }
 
 impl Launcher<'_> {
@@ -593,6 +596,10 @@ impl Launch for Launcher<'_> {
       .flatten()
       .filter_map(|window| window["window_id"].as_u64())
       .collect();
+    // Owed from the launch's answer on: a slow start shows its window after the wait for it is given up.
+    let window = named.first().copied().unwrap_or(0);
+    let program = pid.and_then(|pid| u32::try_from(pid).ok()).map(windows::path_of).unwrap_or_default();
+    self.platform.fronts.owe(self.controller, self.had, window, program, None);
     let deadline = Instant::now() + WINDOW_MOST;
     while Instant::now() < deadline {
       let open = windows::list()?;
@@ -740,14 +747,18 @@ impl Desktop for Windows {
     let launcher = Launcher {
       platform: self,
       controller,
+      had: self.fronts.had(),
     };
-    let had = self.fronts.had();
+    // The window may come forward after it is found, or while it is still waited for.
+    let owe = |opened: Option<&Opened>| {
+      if let Some(Ok((hwnd, _))) = opened.map(|opened| windows::parse(&opened.window)) {
+        let program = windows::program_path(hwnd);
+        self.fronts.owe(controller, launcher.had, hwnd, program, None);
+      }
+    };
+    owe(found);
     let opened = open::bring_up(&launcher, target, found).await;
-    // The window may come forward after it is found, or after a wait for it was given up.
-    let window = opened.as_ref().ok().or(found).map(|opened| windows::parse(&opened.window));
-    if let Some(Ok((hwnd, _))) = window {
-      self.fronts.owe(controller, had, hwnd, None);
-    }
+    owe(opened.as_ref().ok());
     locked(&self.kept).clear();
     opened
   }
