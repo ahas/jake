@@ -159,17 +159,51 @@ fn pointed(args: &mut Map<String, Value>, place: &Place) {
   }
 }
 
-/// One notch of a wheel, in the lines Windows scrolls for it.
-const NOTCH: u32 = 3;
-const LINES_MOST: u32 = 50;
+/// The most notches one input turns a wheel along an axis.
+pub const NOTCHES_MOST: u32 = 100;
 
-/// The engine's calls that carry out a pointer input on the window `target` names, with `places` in the order
-/// the input names them. A move is the cursor's alone and calls nothing.
-pub fn pointer_calls(
+/// The notches of a wheel along one axis; `forward` is down or to the right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Turn {
+  pub horizontal: bool,
+  pub forward: bool,
+  pub notches: u32,
+}
+
+/// A wheel's turns, the vertical first, and whether it asked for more than one input turns.
+pub fn turns(dx: i32, dy: i32) -> (Vec<Turn>, bool) {
+  let asked = [(dy, false), (dx, true)];
+  let turns = asked
+    .into_iter()
+    .filter(|(notches, _)| *notches != 0)
+    .map(|(notches, horizontal)| Turn {
+      horizontal,
+      forward: notches > 0,
+      notches: notches.unsigned_abs().min(NOTCHES_MOST),
+    })
+    .collect();
+  (turns, asked.into_iter().any(|(notches, _)| notches.unsigned_abs() > NOTCHES_MOST))
+}
+
+// Window classes of XAML, which takes no posted wheel.
+const XAML_CLASSES: [&str; 4] = [
+  "ApplicationFrameWindow",
+  "Windows.UI.Core.CoreWindow",
+  "Windows.UI.Input.InputSite.WindowClass",
+  "WinUIDesktopWin32WindowClass",
+];
+
+pub fn xaml(class: &str) -> bool {
+  XAML_CLASSES.contains(&class)
+}
+
+/// The engine's call that carries out a click or a drag on the window `target` names, with `places` in the order
+/// the input names them. A move is the cursor's alone and a wheel is turned without the engine's tools.
+pub fn pointer_call(
   input: &Input,
   target: &Map<String, Value>,
   places: &[Place],
-) -> Vec<(&'static str, Map<String, Value>)> {
+) -> Option<(&'static str, Map<String, Value>)> {
   let mut args = target.clone();
   match (input, places) {
     (Input::Click { button, count, .. }, [place]) => {
@@ -181,22 +215,7 @@ pub fn pointer_calls(
       };
       args.insert("button".into(), json!(button));
       args.insert("count".into(), json!(count));
-      vec![("click", args)]
-    }
-    (Input::Wheel { dx, dy, .. }, [place]) => {
-      pointed(&mut args, place);
-      [(*dy, "down", "up"), (*dx, "right", "left")]
-        .into_iter()
-        .filter(|(notches, ..)| *notches != 0)
-        .map(|(notches, forth, back)| {
-          let mut args = args.clone();
-          args.insert("direction".into(), json!(if notches > 0 { forth } else { back }));
-          args.insert("by".into(), json!("line"));
-          let lines = notches.unsigned_abs().saturating_mul(NOTCH).min(LINES_MOST);
-          args.insert("amount".into(), json!(lines));
-          ("scroll", args)
-        })
-        .collect()
+      Some(("click", args))
     }
     (Input::Drag { .. }, [from, to]) => {
       for (name, at) in
@@ -204,9 +223,9 @@ pub fn pointer_calls(
       {
         args.insert(name.into(), json!(inside(at)));
       }
-      vec![("drag", args)]
+      Some(("drag", args))
     }
-    _ => Vec::new(),
+    _ => None,
   }
 }
 
@@ -271,6 +290,20 @@ mod tests {
     for path in [Some("post_message"), Some("pixel"), None] {
       assert_eq!(sent(path), Sent::Posted, "{path:?}");
     }
+  }
+
+  #[test]
+  fn a_wheel_turns_each_axis_its_own_way_and_no_further_than_a_hundred_notches() {
+    let turn = |horizontal, forward, notches| Turn {
+      horizontal,
+      forward,
+      notches,
+    };
+    assert_eq!(turns(0, 3), (vec![turn(false, true, 3)], false));
+    assert_eq!(turns(0, -3), (vec![turn(false, false, 3)], false));
+    assert_eq!(turns(-2, 0), (vec![turn(true, false, 2)], false));
+    assert_eq!(turns(5, -100), (vec![turn(false, false, 100), turn(true, true, 5)], false));
+    assert_eq!(turns(i32::MIN, 101), (vec![turn(false, true, 100), turn(true, false, 100)], true));
   }
 
   #[test]

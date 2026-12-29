@@ -110,11 +110,11 @@ fn at_a_point(input: &Input) -> bool {
   input.spots().iter().any(|spot| matches!(spot, Spot::Point { .. }))
 }
 
-// Whether the input is the pointer's at a place of the picture: a click or wheel at a point, any drag or stroke.
+// Whether the input presses or drags at a place of the picture: a click at a point, or any drag or stroke.
 fn placed(input: &Input) -> bool {
   match input {
     Input::Drag { .. } | Input::Stroke { .. } => true,
-    Input::Click { .. } | Input::Wheel { .. } => at_a_point(input),
+    Input::Click { .. } => at_a_point(input),
     _ => false,
   }
 }
@@ -1044,10 +1044,13 @@ impl<P: Platform> Control<P> {
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     told.road = Some(Road::Virtual);
+    if matches!(input, Input::Wheel { .. }) {
+      return self.wheel(key, window, input, judged, sent, told).await;
+    }
     // A covering window takes a place pressed or dragged to from the real mouse alone, and so does a window
     // whose pointer input once did.
-    let covering = !matches!(input, Input::Wheel { .. }) && self.registry.lies_over(key, window);
-    let real = placed(input) && (covering || self.registry.takes_real(key, window));
+    let real =
+      placed(input) && (self.registry.lies_over(key, window) || self.registry.takes_real(key, window));
     if !real {
       let watch = self.watched(key, window, input, judged).await;
       match self.platform.perform(key, window, input).await {
@@ -1085,6 +1088,41 @@ impl<P: Platform> Control<P> {
     }
     self.registry.give_back(key);
     done
+  }
+
+  // A wheel goes from behind or not at all: posted to the window, and where that shows nothing, or the window
+  // takes no posted wheel, through the system's interface for programs.
+  async fn wheel(
+    &self,
+    key: &str,
+    window: &str,
+    input: &Input,
+    judged: Judged,
+    sent: &AtomicBool,
+    told: &mut Told,
+  ) -> Result<(), Refusal> {
+    let watch = self.watched(key, window, input, judged).await;
+    match self.platform.perform(key, window, input).await {
+      Ok(_) => {
+        sent.store(true, Ordering::Relaxed);
+        let effect = match watch {
+          Some(watch) => self.platform.answered(watch).await,
+          None => Effect::Unknown,
+        };
+        told.effect = Some(effect);
+        // What may have turned unseen is not turned twice.
+        if effect != Effect::Nothing {
+          return Ok(());
+        }
+      }
+      Err(Unperformed::Refused(refusal)) => return Err(refusal),
+      Err(Unperformed::NeedsRealInput) => {}
+    }
+    // The position tells what the picture of a browser behind other windows would not.
+    let moved = self.platform.scroll(key, window, input).await?;
+    sent.store(true, Ordering::Relaxed);
+    told.effect = Some(if moved { Effect::Shown } else { Effect::Nothing });
+    Ok(())
   }
 
   // The window watched ahead of an input, where the input reaches it.

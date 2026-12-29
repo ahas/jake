@@ -56,6 +56,8 @@ struct Pc {
   stuck: Arc<AtomicBool>,
   /// Whether an input from behind works a control itself.
   acts: Arc<AtomicBool>,
+  /// Whether nothing at a wheel's place scrolls.
+  unmoved: Arc<AtomicBool>,
   /// Lets typed `held` end.
   release: Arc<Notify>,
   /// When the person's hand last moved; long ago where it never did.
@@ -231,7 +233,7 @@ impl Screen for Pc {
 }
 
 impl Hands for Pc {
-  async fn perform(&self, key: &str, _: &str, input: &Input) -> Result<Sent, Unperformed> {
+  async fn perform(&self, key: &str, window: &str, input: &Input) -> Result<Sent, Unperformed> {
     let by = match self.acts.load(Ordering::Relaxed) {
       true => Sent::Acted,
       false => Sent::Posted,
@@ -248,6 +250,13 @@ impl Hands for Pc {
     }
     if let Input::Stroke { .. } = input {
       return Err(Unperformed::NeedsRealInput);
+    }
+    if let Input::Wheel { .. } = input {
+      if window == "game" {
+        return Err(Unperformed::NeedsRealInput);
+      }
+      self.unseen.store(self.dropped.load(Ordering::Relaxed), Ordering::Relaxed);
+      self.note(format!("{key} turns"));
     }
     let Input::Type { text } = input else {
       return Ok(by);
@@ -269,6 +278,11 @@ impl Hands for Pc {
       std::future::pending::<()>().await;
     }
     Ok(by)
+  }
+
+  async fn scroll(&self, key: &str, _: &str, _: &Input) -> Result<bool, Refusal> {
+    self.note(format!("{key} scrolls"));
+    Ok(!self.unmoved.load(Ordering::Relaxed))
   }
 
   async fn front(&self, key: &str, window: &str) -> Result<(), Refusal> {
@@ -703,6 +717,33 @@ async fn a_stroke_stops_at_the_persons_touch() {
   app.pc.person.notify_waiters();
   assert_eq!(answer(stream).await["code"], "person-active");
   assert_eq!(app.pc.did(), ["a borrows", "a halted", "returned"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wheel_that_shows_nothing_is_scrolled_and_never_takes_the_real_mouse() {
+  let app = app_on(kept("wheel"));
+  let wheel = json!({ "kind": "wheel", "x": 1, "y": 1, "dy": 10 });
+  assert_eq!(tried(&app, "one", wheel.clone()).await.1, ["a turns"]);
+
+  app.pc.dropped.store(true, Ordering::Relaxed);
+  let (answer, did) = tried(&app, "one", wheel.clone()).await;
+  assert_eq!((&answer["ok"], &answer["took"]["actions"][1]["effect"]), (&json!(true), &json!(true)));
+  assert_eq!(did, ["a turns", "a scrolls"]);
+  // A window that takes no posted wheel is scrolled at once.
+  assert_eq!(tried(&app, "game", wheel.clone()).await.1, ["a scrolls"]);
+
+  // Nor where a press took the real mouse, or in a covering window.
+  app.pc.unmoved.store(true, Ordering::Relaxed);
+  app.pc.covered.store(true, Ordering::Relaxed);
+  let click = json!({ "kind": "click", "x": 1, "y": 1 });
+  app.pc.dropped.store(false, Ordering::Relaxed);
+  assert_eq!(tried(&app, "cover", click).await.1, ["a borrows", "returned"]);
+  app.pc.dropped.store(true, Ordering::Relaxed);
+  for window in ["cover", "one"] {
+    let (answer, did) = tried(&app, window, wheel.clone()).await;
+    assert_eq!(answer["code"], "no-effect", "{window} {answer}");
+    assert_eq!(did, ["a turns", "a scrolls"], "{window}");
+  }
 }
 
 fn clicks(app: &App) -> usize {

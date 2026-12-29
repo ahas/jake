@@ -20,6 +20,7 @@ mod sessions;
 mod shell;
 mod text;
 mod tray;
+mod wheel;
 #[allow(clippy::module_inception)]
 mod windows;
 
@@ -40,7 +41,7 @@ pub use resident::engine_main;
 use crate::changes::{Desk, Feed, Kept, Watch, effect};
 use crate::check;
 use crate::controls::{address_bar, bare, elements, web_document};
-use crate::input::{Place, pointer_calls, sent, unperformed, within};
+use crate::input::{NOTCHES_MOST, Place, pointer_call, sent, turns, unperformed, within, xaml};
 use crate::open::{self, Candidate, Launch};
 use crate::panel::{Order, Standing};
 use crate::platform::{
@@ -182,7 +183,68 @@ impl Windows {
     }
   }
 
-  // Carry a pointer input out as the engine's calls, in the delivery `mode` names.
+  // The places of a pointer input in the window's picture, held to the window.
+  fn places(
+    &self,
+    controller: &str,
+    open: &windows::Open,
+    input: &Input,
+    foreground: bool,
+  ) -> Result<Vec<Place>, Refusal> {
+    let (window, read) = locked(&self.read).get(controller).cloned().unwrap_or_default();
+    // Without its own window's controls, an input resolves only where it names none.
+    if window != open.window.id && input::places(input, &[], false).is_err() {
+      let message = "That control was read in another window; look at this one first.";
+      return Err(Refusal::coded(Code::Stale, message));
+    }
+    // LibreOffice's controls are clicked by moving the person's cursor, so it is given places alone.
+    let tokens = !windows::class(open.hwnd).starts_with("SAL");
+    let places = input::places(input, &read, tokens)?;
+    // The real mouse would press whatever stands outside the window.
+    let [left, top, right, bottom] = windows::bounds(open.hwnd);
+    // A control the engine acts on by name may stand scrolled out of the window; a wheel goes to a pixel.
+    let wheel = matches!(input, Input::Wheel { .. });
+    let pointed = places.iter().filter(|place| place.token.is_none() || foreground || wheel);
+    within(pointed.map(|place| place.at), [right - left, bottom - top])?;
+    Ok(places)
+  }
+
+  // Take the cursor to a wheel's place, ahead of either way of turning it: that place on the screen.
+  async fn aim(&self, controller: &str, open: &windows::Open, input: &Input) -> Result<[i32; 2], Refusal> {
+    let places = self.places(controller, open, input, false)?;
+    let (Some(place), Input::Wheel { dx, dy, .. }) = (places.first(), input) else {
+      return Err(Refusal::plain("A wheel turns at one place."));
+    };
+    locked(&self.focus).remove(controller);
+    locked(&self.pointed).remove(controller);
+    if turns(*dx, *dy).1 {
+      let note = format!("A wheel turns at most {NOTCHES_MOST} notches at once; the rest was not turned.");
+      self.note(controller, &note);
+    }
+    let [left, top, ..] = windows::bounds(open.hwnd);
+    let at = [left + place.at[0], top + place.at[1]];
+    self.glide(controller, at, true).await;
+    Ok(at)
+  }
+
+  // Post a wheel to the window at its place.
+  async fn turn(&self, controller: &str, open: &windows::Open, input: &Input) -> Result<Sent, Unperformed> {
+    let at = self.aim(controller, open, input).await.map_err(Unperformed::Refused)?;
+    let Input::Wheel { dx, dy, .. } = input else {
+      return Ok(Sent::Posted);
+    };
+    let child = wheel::innermost(open.hwnd, at);
+    let dropped = [open.hwnd, child].iter().any(|one| xaml(&windows::class(*one)))
+      || engine::wpf(open.hwnd)
+      || hidden_browser(open.hwnd, windows::desk(open.hwnd).1);
+    if dropped {
+      return Err(Unperformed::NeedsRealInput);
+    }
+    wheel::post(child, at, &turns(*dx, *dy).0).map_err(Unperformed::Refused)?;
+    Ok(Sent::Posted)
+  }
+
+  // Carry a click, a drag or a move out as the engine's call, in the delivery `mode` names.
   async fn point(
     &self,
     controller: &str,
@@ -190,21 +252,13 @@ impl Windows {
     input: &Input,
     mode: &str,
   ) -> Result<Sent, Unperformed> {
-    // LibreOffice's controls are clicked by moving the person's cursor, so it is given places alone.
-    let tokens = !windows::class(open.hwnd).starts_with("SAL");
-    let places = self.places(controller, open, input, tokens)?;
-    // The real mouse would press whatever stands outside the window.
+    let foreground = mode == "foreground";
+    let places = self.places(controller, open, input, foreground).map_err(Unperformed::Refused)?;
     let [left, top, right, bottom] = windows::bounds(open.hwnd);
-    // A control the engine acts on by name may stand scrolled out of the window.
-    let pointed = places.iter().filter(|place| place.token.is_none() || mode == "foreground");
-    within(pointed.map(|place| place.at), [right - left, bottom - top]).map_err(Unperformed::Refused)?;
+    let tokens = places.iter().any(|place| place.token.is_some());
     // A control is asked of the engine that read it, and of no other.
     let generation = match input {
       Input::Click {
-        at: Spot::Control(id),
-        ..
-      }
-      | Input::Wheel {
         at: Spot::Control(id),
         ..
       } if tokens => {
@@ -247,7 +301,7 @@ impl Windows {
     target.insert("delivery_mode".to_owned(), json!(mode));
     let mut dragging = matches!(input, Input::Drag { .. }).then(|| input::Dragging::new(open.hwnd));
     let mut by = Sent::Posted;
-    for (at, (tool, args)) in pointer_calls(input, &target, &framed).into_iter().enumerate() {
+    if let Some((tool, args)) = pointer_call(input, &target, &framed) {
       let args = Value::Object(args);
       let mut done =
         self.engines.call(controller, tool, args.clone(), generation).await.map_err(unperformed);
@@ -258,15 +312,7 @@ impl Windows {
         input::uncover(open.hwnd, first.at).map_err(Unperformed::Refused)?;
         done = self.engines.call(controller, tool, args, generation).await.map_err(unperformed);
       }
-      if at > 0 && matches!(done, Err(Unperformed::NeedsRealInput)) {
-        // The real wheel would turn again what has turned.
-        let message = "The window stopped taking the wheel part way through.";
-        return Err(Unperformed::Refused(Refusal::plain(message)));
-      }
-      // One call that worked a control is enough to keep the input from being sent again.
-      if sent(done?.1["path"].as_str()) == Sent::Acted {
-        by = Sent::Acted;
-      }
+      by = sent(done?.1["path"].as_str());
     }
     if let Some(dragging) = &mut dragging {
       dragging.done = true;
@@ -289,29 +335,10 @@ impl Windows {
     Ok(by)
   }
 
-  // The places the input names, against the controls the controller read of this window.
-  fn places(
-    &self,
-    controller: &str,
-    open: &windows::Open,
-    input: &Input,
-    tokens: bool,
-  ) -> Result<Vec<Place>, Unperformed> {
-    let (window, read) = locked(&self.read).get(controller).cloned().unwrap_or_default();
-    // Without its own window's controls, an input resolves only where it names none.
-    if window != open.window.id && input::places(input, &[], false).is_err() {
-      let message = "That control was read in another window; look at this one first.";
-      return Err(Unperformed::Refused(Refusal::coded(Code::Stale, message)));
-    }
-    input::places(input, &read, tokens).map_err(Unperformed::Refused)
-  }
-
   // The real mouse held along the points, none of which lies outside the window.
   async fn stroke(&self, controller: &str, open: &windows::Open, input: &Input) -> Result<(), Unperformed> {
-    let places = self.places(controller, open, input, false)?;
-    let [left, top, right, bottom] = windows::bounds(open.hwnd);
-    within(places.iter().map(|place| place.at), [right - left, bottom - top])
-      .map_err(Unperformed::Refused)?;
+    let places = self.places(controller, open, input, false).map_err(Unperformed::Refused)?;
+    let [left, top, ..] = windows::bounds(open.hwnd);
     locked(&self.focus).remove(controller);
     locked(&self.pointed).remove(controller);
     let points: Vec<[i32; 2]> =
@@ -440,6 +467,13 @@ fn judged(hwnd: u64, state: &Value) -> Option<Reading> {
     web: web(hwnd, state),
     check,
   })
+}
+
+// A browser's window behind another, which may stop drawing and drops a posted wheel.
+fn hidden_browser(hwnd: u64, covered: bool) -> bool {
+  let program = windows::program_path(hwnd);
+  let program = program.rsplit('\\').next().unwrap_or_default();
+  covered && (open::is_browser(program) || windows::holds_browser(hwnd))
 }
 
 // Whether the window shows a web page or may: what it reads of one, its program, or a browser's window within it.
@@ -688,14 +722,12 @@ impl Screen for Windows {
     let picture = feed.watch(over).await?;
     let (desk, covered) = windows::desk(hwnd);
     let desk = over.is_none().then_some(desk);
-    let program = windows::program_path(hwnd);
-    let program = program.rsplit('\\').next().unwrap_or_default();
     Some(Watched {
       hwnd,
       feed,
       picture,
       desk,
-      hidden: covered && (open::is_browser(program) || windows::holds_browser(hwnd)),
+      hidden: hidden_browser(hwnd, covered),
     })
   }
 
@@ -765,12 +797,25 @@ impl Hands for Windows {
         self.press(controller, &open, keys).await.map(|()| Sent::Posted)
       }
       Input::Stroke { .. } | Input::Release => Err(Unperformed::NeedsRealInput),
+      Input::Wheel { .. } => self.turn(controller, &open, input).await,
       _ => self.point(controller, &open, input, "background").await,
     };
     if done.is_ok() {
       input::taken(open.hwnd).await;
     }
     done
+  }
+
+  async fn scroll(&self, controller: &str, window: &str, input: &Input) -> Result<bool, Refusal> {
+    let open = input::target(window)?;
+    self.drop_kept(window);
+    let at = self.aim(controller, &open, input).await?;
+    let Input::Wheel { dx, dy, .. } = input else {
+      return Ok(false);
+    };
+    let moved = self.engines.roll(controller, open.hwnd, at, [*dx, *dy]).await?;
+    input::taken(open.hwnd).await;
+    Ok(moved)
   }
 
   async fn front(&self, controller: &str, window: &str) -> Result<(), Refusal> {

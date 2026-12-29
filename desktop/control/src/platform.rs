@@ -41,7 +41,7 @@ impl Refusal {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unperformed {
   Refused(Refusal),
-  /// The window takes no virtual input, only the real mouse and keyboard.
+  /// The window takes no virtual input, only the real mouse and keyboard; of a wheel, it takes no posted one.
   NeedsRealInput,
 }
 
@@ -201,6 +201,14 @@ pub trait Hands {
     window: &str,
     input: &Input,
   ) -> impl Future<Output = Result<Sent, Unperformed>> + Send;
+
+  /// Turn a wheel through the system's interface for programs: whether the place's scroll position moved.
+  fn scroll(
+    &self,
+    controller: &str,
+    window: &str,
+    input: &Input,
+  ) -> impl Future<Output = Result<bool, Refusal>> + Send;
 
   /// Bring the window to the front, where the real mouse and keyboard reach it. It stays there until the
   /// controller leaves, and a halt leaves the front as it is.
@@ -376,6 +384,10 @@ impl Screen for Unsupported {
 impl Hands for Unsupported {
   async fn perform(&self, _: &str, _: &str, _: &Input) -> Result<Sent, Unperformed> {
     Err(Unperformed::Refused(unsupported()))
+  }
+
+  async fn scroll(&self, _: &str, _: &str, _: &Input) -> Result<bool, Refusal> {
+    Err(unsupported())
   }
 
   async fn front(&self, _: &str, _: &str) -> Result<(), Refusal> {

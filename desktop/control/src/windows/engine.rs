@@ -26,11 +26,12 @@ use windows_sys::Win32::UI::HiDpi::{
   DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
-use crate::input::Failure;
+use super::wheel;
+use crate::input::{Failure, turns};
 
 const ENGINE_ARG: &str = "--control-engine";
 /// The tools this app asks Cua for; the engine runs no other.
-const ALLOWED: [&str; 11] = [
+const ALLOWED: [&str; 10] = [
   "browser_cdp",
   "browser_prepare",
   "click",
@@ -39,10 +40,20 @@ const ALLOWED: [&str; 11] = [
   "get_window_state",
   "launch_app",
   "press_key",
-  "scroll",
   "set_value",
   "type_text",
 ];
+/// The engine's own order, no tool of Cua's: a wheel turned through UI Automation.
+const ROLL: &str = "uia_scroll";
+
+#[derive(Serialize, Deserialize)]
+struct Roll {
+  hwnd: u64,
+  at: [i32; 2],
+  dx: i32,
+  dy: i32,
+}
+
 /// The longest one tool call may take before its engine is given up.
 const CALL_MOST: Duration = Duration::from_secs(20);
 /// The browser waits for its person to allow a connection.
@@ -87,7 +98,9 @@ fn serve() -> std::io::Result<()> {
   let mut out = std::io::stdout();
   for line in std::io::stdin().lock().lines() {
     let order: Order = serde_json::from_str(&line?)?;
-    let reply = if ALLOWED.contains(&order.tool.as_str()) {
+    let reply = if order.tool == ROLL {
+      rolled(serde_json::from_value(order.args)?)
+    } else if ALLOWED.contains(&order.tool.as_str()) {
       // Places are pixels of the window itself, not of a screenshot the engine took.
       let result = runtime.block_on(registry.invoke_with_native_window_pixels(&order.tool, order.args));
       let text = result.content.iter().filter_map(|content| match content {
@@ -112,6 +125,30 @@ fn serve() -> std::io::Result<()> {
     out.flush()?;
   }
   Ok(())
+}
+
+// Scrolling may make a XAML or Chromium window put itself forward, which Cua's shield holds off.
+fn rolled(Roll { hwnd, at, dx, dy }: Roll) -> Reply {
+  let (turns, _) = turns(dx, dy);
+  let moved =
+    platform_windows::uia::fg_bypass::run_with_uwp_bypass(hwnd as isize, || wheel::roll(hwnd, at, &turns));
+  match moved {
+    Ok(moved) => Reply {
+      ok: true,
+      structured: json!({ "moved": moved }),
+      text: String::new(),
+    },
+    Err(error) => Reply {
+      ok: false,
+      structured: Value::Null,
+      text: format!("The window could not be scrolled: {error}."),
+    },
+  }
+}
+
+/// Whether the window is WPF's, which takes no posted wheel.
+pub fn wpf(hwnd: u64) -> bool {
+  platform_windows::input::delivery::is_wpf_target_window(hwnd)
 }
 
 // Every engine joins this job, so the system ends them with the app; what an engine starts stays outside it.
@@ -279,6 +316,19 @@ async fn exchange(
 }
 
 impl Engines {
+  /// Turn a wheel at `at` of the screen through UI Automation, in the controller's engine: whether it moved.
+  pub async fn roll(
+    &self,
+    controller: &str,
+    hwnd: u64,
+    at: [i32; 2],
+    [dx, dy]: [i32; 2],
+  ) -> Result<bool, Failure> {
+    let args = json!(Roll { hwnd, at, dx, dy });
+    let (_, answer) = self.call(controller, ROLL, args, None).await?;
+    Ok(answer["moved"] == true)
+  }
+
   /// Start the spare engine where none stands.
   pub fn prepare(&self) {
     self.spare.refill();
