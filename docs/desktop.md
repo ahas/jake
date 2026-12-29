@@ -523,11 +523,12 @@ implements and the rules every system shares; Windows is the one implemented, an
 - **The person's input is held for the one action that borrows,** not waited out. Their moves, wheel and presses
   go nowhere, a release of what was down before the hold passes, and input a program made always passes. Esc
   gives it back at once, and 10 seconds give it back in any case; either ends the action, answered
-  `person-active`. The end of the call, a cut or a lock give it back too. The hold begins once no button or key of theirs is down and is refused as
-  `person-active` after 5 seconds of that, or where it cannot be set. The notice is on screen first and says
-  that Esc takes the input back, and stays at least a second; nothing is borrowed where it cannot be shown, a full-screen program among the
-  reasons. The window is brought to the front, the input made and the cursor put back before the hold ends; one
-  that will not come to the front is refused as `covered`.
+  `person-active`. The end of the call, a cut or a lock give it back too. The hold begins once no button or key
+  of theirs is down and is refused as `person-active` after 5 seconds of that, or where it cannot be set. The
+  notice is on screen first and says that Esc takes the input back, and stays at least a second; nothing is
+  borrowed where it cannot be shown, a full-screen program among the reasons. The window is brought to the
+  front, the input made and the cursor put back before the hold ends; one that will not come to the front is
+  refused as `covered`.
 - **The window the person chose comes back in front** once a real input is done, after `open`, and after a
   window put itself forward. Their choice is the last window that came forward within a second of their press,
   or of their Alt or Windows key; one that rose while they typed or moved the mouse is not. A menu or popup the
