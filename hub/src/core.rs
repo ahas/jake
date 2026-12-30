@@ -1039,7 +1039,12 @@ impl Hub {
       return false;
     }
     agent.unanswered_pings += 1;
-    state.send(name, &Frame::Ping { ts: now_ms().into() });
+    state.send(
+      name,
+      &Frame::Ping {
+        ts: now_ms().into(),
+      },
+    );
     self.update_if_behind(&mut state, name);
     true
   }
