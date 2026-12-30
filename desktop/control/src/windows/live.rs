@@ -128,6 +128,10 @@ impl Windows {
       locked(&self.focus).remove(controller);
       locked(&self.pointed).remove(controller);
     }
+    // The window in front may have set a hook of its own since the hold began.
+    if !matches!(input, Input::Move { .. } | Input::Release) {
+      borrow::rehook().await?;
+    }
     if matches!(input, Input::Type { .. } | Input::Keys { .. }) {
       return self.keyboard(controller, input).await;
     }

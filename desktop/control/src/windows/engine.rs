@@ -26,7 +26,7 @@ use windows_sys::Win32::UI::HiDpi::{
   DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
-use super::{press, wheel};
+use super::{press, release, wheel};
 use crate::input::{Failure, Surface, button_name, turns};
 use crate::wire::{Button, Rect};
 
@@ -96,7 +96,12 @@ pub fn engine_process() -> Option<i32> {
   if let Some(code) = platform_windows::standard_user_launch::run_shell_launch_helper_if_requested() {
     return Some(code);
   }
-  if std::env::args_os().nth(1).is_none_or(|arg| arg != ENGINE_ARG) {
+  let argument = std::env::args_os().nth(1);
+  if argument.as_ref().is_some_and(|arg| arg == release::ARG) {
+    release::run();
+    return Some(0);
+  }
+  if argument.is_none_or(|arg| arg != ENGINE_ARG) {
     return None;
   }
   Some(if serve().is_ok() { 0 } else { 1 })

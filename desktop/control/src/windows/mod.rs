@@ -14,6 +14,7 @@ mod overlay;
 mod panel;
 pub mod pipe;
 mod press;
+mod release;
 mod resident;
 mod screen;
 pub(crate) mod session;
@@ -718,6 +719,10 @@ async fn restore(window: &str) -> Result<(), Refusal> {
 }
 
 impl Desktop for Windows {
+  fn fills(&self, window: &str) -> bool {
+    windows::parse(window).is_ok_and(|(hwnd, _)| windows::fills(hwnd))
+  }
+
   async fn reading(&self, window: &str) -> Option<Reading> {
     let (hwnd, _) = windows::parse(window).ok()?;
     let feed = self.streams.standing(window);
@@ -953,6 +958,8 @@ impl Hands for Windows {
   async fn borrow(&self, controller: &str, window: &str, input: &Input) -> Result<(), Refusal> {
     let open = input::target(window)?;
     self.drop_kept(window);
+    // A program can set a hook of its own as it comes to the front.
+    borrow::rehook().await?;
     // Dropped last, after the engine that types for it.
     let _lent = borrow::Lent::new(input).returning();
     let done = match input {

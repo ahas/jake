@@ -22,46 +22,127 @@ pub struct Chord {
   pub modifiers: Vec<&'static str>,
 }
 
-const NAMED: [&str; 27] = [
-  "enter",
-  "tab",
-  "escape",
-  "space",
-  "backspace",
-  "delete",
-  "insert",
-  "home",
-  "end",
-  "pageup",
-  "pagedown",
-  "up",
-  "down",
-  "left",
-  "right",
-  "f1",
-  "f2",
-  "f3",
-  "f4",
-  "f5",
-  "f6",
-  "f7",
-  "f8",
-  "f9",
-  "f10",
-  "f11",
-  "f12",
+/// A key as Windows knows it: its virtual key, whether it is an extended one and whether it stands on the number
+/// pad.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Key {
+  pub code: u16,
+  pub extended: bool,
+  pub numpad: bool,
+}
+
+const fn main(code: u16) -> Key {
+  Key {
+    code,
+    extended: false,
+    numpad: false,
+  }
+}
+
+const fn extended(code: u16) -> Key {
+  Key {
+    extended: true,
+    ..main(code)
+  }
+}
+
+const fn pad(code: u16) -> Key {
+  Key {
+    numpad: true,
+    ..main(code)
+  }
+}
+
+/// The keys that go by a name.
+const NAMED: [(&str, Key); 46] = [
+  ("ctrl", main(0x11)),
+  ("shift", main(0x10)),
+  ("alt", main(0x12)),
+  ("enter", main(0x0d)),
+  ("tab", main(0x09)),
+  ("escape", main(0x1b)),
+  ("space", main(0x20)),
+  ("backspace", main(0x08)),
+  ("delete", extended(0x2e)),
+  ("insert", extended(0x2d)),
+  ("home", extended(0x24)),
+  ("end", extended(0x23)),
+  ("pageup", extended(0x21)),
+  ("pagedown", extended(0x22)),
+  ("up", extended(0x26)),
+  ("down", extended(0x28)),
+  ("left", extended(0x25)),
+  ("right", extended(0x27)),
+  ("f1", main(0x70)),
+  ("f2", main(0x71)),
+  ("f3", main(0x72)),
+  ("f4", main(0x73)),
+  ("f5", main(0x74)),
+  ("f6", main(0x75)),
+  ("f7", main(0x76)),
+  ("f8", main(0x77)),
+  ("f9", main(0x78)),
+  ("f10", main(0x79)),
+  ("f11", main(0x7a)),
+  ("f12", main(0x7b)),
+  ("numpad0", pad(0x60)),
+  ("numpad1", pad(0x61)),
+  ("numpad2", pad(0x62)),
+  ("numpad3", pad(0x63)),
+  ("numpad4", pad(0x64)),
+  ("numpad5", pad(0x65)),
+  ("numpad6", pad(0x66)),
+  ("numpad7", pad(0x67)),
+  ("numpad8", pad(0x68)),
+  ("numpad9", pad(0x69)),
+  ("multiply", pad(0x6a)),
+  ("add", pad(0x6b)),
+  ("subtract", pad(0x6d)),
+  ("decimal", pad(0x6e)),
+  (
+    "divide",
+    Key {
+      extended: true,
+      ..pad(0x6f)
+    },
+  ),
+  (
+    "numpadenter",
+    Key {
+      extended: true,
+      ..pad(0x0d)
+    },
+  ),
 ];
 
 fn key_name(key: &str) -> &str {
   match key {
+    "control" => "ctrl",
     "return" => "enter",
     "esc" => "escape",
     "del" => "delete",
     "ins" => "insert",
     "pgup" => "pageup",
     "pgdn" => "pagedown",
+    "numpadmultiply" => "multiply",
+    "numpadadd" => "add",
+    "numpadsubtract" => "subtract",
+    "numpaddecimal" => "decimal",
+    "numpaddivide" => "divide",
     other => other,
   }
+}
+
+/// The key a lower-case name stands for: a named one, or a letter or a digit. Any other character's key depends
+/// on the keyboard's layout, and none is told.
+pub fn key(name: &str) -> Option<Key> {
+  let name = key_name(name);
+  if let [one] = name.as_bytes()
+    && one.is_ascii_alphanumeric()
+  {
+    return Some(main(u16::from(one.to_ascii_uppercase())));
+  }
+  NAMED.iter().find(|(named, _)| *named == name).map(|(_, key)| *key)
 }
 
 /// The shortcut `keys` names. Those that leave the window for the system's own, the start menu, the window
@@ -71,21 +152,22 @@ pub fn chord(keys: &[String]) -> Result<Chord, Refusal> {
   let mut pressed = Vec::new();
   for key in keys {
     let key = key.trim().to_lowercase();
-    match key.as_str() {
-      "ctrl" | "control" => modifiers.push("ctrl"),
+    match key_name(&key) {
+      "ctrl" => modifiers.push("ctrl"),
       "shift" => modifiers.push("shift"),
       "alt" => modifiers.push("alt"),
       "win" | "windows" | "meta" | "super" | "cmd" | "command" => {
         return Err(Refusal::plain("The Windows key and its shortcuts are not pressed."));
       }
-      _ => pressed.push(key_name(&key).to_owned()),
+      name => pressed.push(name.to_owned()),
     }
   }
   let [key] = pressed.as_slice() else {
     return Err(Refusal::plain("keys names one key, with any of ctrl, shift and alt held."));
   };
   // The engine takes the first letter of a name it does not know, so only known names go to it.
-  if key.chars().count() != 1 && !NAMED.contains(&key.as_str()) {
+  let named = NAMED.iter().any(|(name, _)| name == key);
+  if key.chars().count() != 1 && !named {
     return Err(Refusal::plain(format!("{key} is no key this app presses.")));
   }
   let held = |name| modifiers.contains(&name);
@@ -177,6 +259,27 @@ mod tests {
   }
 
   #[test]
+  fn the_number_pads_keys_are_their_own() {
+    let pressed = |name| {
+      let chord = keys(&[name]).unwrap();
+      let key = key(&chord.key).unwrap();
+      (key.code, key.numpad, key.extended)
+    };
+    assert_eq!(pressed("numpad0"), (0x60, true, false));
+    assert_eq!(pressed("NumPad9"), (0x69, true, false));
+    assert_eq!(pressed("multiply"), (0x6a, true, false));
+    assert_eq!(pressed("numpadmultiply"), pressed("multiply"));
+    assert_eq!(pressed("add"), (0x6b, true, false));
+    assert_eq!(pressed("subtract"), (0x6d, true, false));
+    assert_eq!(pressed("decimal"), (0x6e, true, false));
+    assert_eq!(pressed("divide"), (0x6f, true, true));
+    assert_eq!(pressed("numpadenter"), (0x0d, true, true));
+    assert_eq!(pressed("enter"), (0x0d, false, false));
+    assert_eq!(pressed("5"), (0x35, false, false));
+    assert_eq!(key("*"), None);
+  }
+
+  #[test]
   fn the_systems_own_shortcuts_and_unknown_names_are_refused() {
     for refused in [
       &["win", "r"][..],
@@ -185,6 +288,7 @@ mod tests {
       &["ctrl", "escape"],
       &["ctrl", "alt", "del"],
       &["f13"],
+      &["numpad10"],
       &["ctrl"],
       &["a", "b"],
     ] {

@@ -13,15 +13,47 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
   SM_YVIRTUALSCREEN,
 };
 
+use super::release::{self, Owed};
 use crate::input::{absolute, path};
+use crate::text::Key;
 use crate::wire::Button;
 
 // How far the pointer goes at once while a button is held, and how long the window is given for each place.
 const STRIDE: i32 = 8;
 const PACE: Duration = Duration::from_millis(8);
+// How long a key stays down: a program that reads the keys once a frame misses one let go at once.
+const KEY_HELD: Duration = Duration::from_millis(50);
+
+// Keys held down in the order pressed; dropped, however they were held, they come up, the last first.
+struct Keys(Vec<Owed>);
+
+impl Keys {
+  fn down(keys: &[Key]) -> Self {
+    let mut held = Self(Vec::new());
+    for key in keys {
+      let up = Owed::key(*key);
+      release::owe(up);
+      up.press();
+      held.0.push(up);
+    }
+    held
+  }
+}
+
+impl Drop for Keys {
+  fn drop(&mut self) {
+    self.0.iter().rev().for_each(|up| release::pay(*up));
+  }
+}
+
+/// Press the keys together, hold them a moment and let them go.
+pub async fn press(keys: &[Key]) {
+  let _held = Keys::down(keys);
+  sleep(KEY_HELD).await;
+}
 
 /// A button held down; dropped, however it was held, it comes up.
-pub struct Pressed(MOUSE_EVENT_FLAGS);
+pub struct Pressed(Owed);
 
 impl Pressed {
   pub fn new(button: Button) -> Self {
@@ -36,6 +68,8 @@ impl Pressed {
       Button::Right => right,
       Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
+    let up = Owed::Button(up);
+    release::owe(up);
     mouse([0, 0], down);
     Self(up)
   }
@@ -43,7 +77,7 @@ impl Pressed {
 
 impl Drop for Pressed {
   fn drop(&mut self) {
-    mouse([0, 0], self.0);
+    release::pay(self.0);
   }
 }
 

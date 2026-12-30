@@ -520,11 +520,22 @@ implements and the rules every system shares; Windows is the one implemented, an
   press or drag sent from behind showed nothing and the real mouse then took it for that controller, until it
   leaves or the window closes; a web page's right click marks no window. No caller asks for borrowing, and it is
   one controller's at a time.
+- **A window that fills its monitor** takes text, shortcuts, a click or drag at a point and a stroke from the real
+  mouse and keyboard from the first, where it reports no control and shows no web page, or does not read. It is one
+  whose frame covers the whole monitor, a maximized window with a title bar apart, whatever program it is of. A key
+  of a name, a letter or a digit is then held 50 ms, its scan code sent with it, and pressed only while the window
+  is in front; a character whose key depends on the keyboard's layout goes as the driver sends it.
+- **The number pad's keys** are `numpad0` to `numpad9`, `multiply`, `add`, `subtract`, `decimal`, `divide` (each
+  of the last five also with `numpad` before it) and `numpadenter`. In any window they go from the real keyboard,
+  since the driver knows no name for them.
 - **The person's input is held for the one action that borrows,** not waited out. Their moves, wheel and presses
   go nowhere, a release of what was down before the hold passes, and input a program made always passes. Esc
   gives it back at once, and 10 seconds give it back in any case; either ends the action, answered
   `person-active`. The end of the call, a cut or a lock give it back too. The hold begins once no button or key
   of theirs is down and is refused as `person-active` after 5 seconds of that, or where it cannot be set. The
+  hooks that hear them are set anew at each hold, and again once the window is in front, ahead of any a program
+  set since. A second process of the program lets go of the keys and buttons it holds down where it dies holding
+  them. The
   notice is on screen first and says that Esc takes the input back, and stays at least a second; nothing is
   borrowed where it cannot be shown, a full-screen program among the reasons. The window is brought to the
   front, the input made and the cursor put back before the hold ends; one that will not come to the front is

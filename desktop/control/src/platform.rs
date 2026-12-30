@@ -117,6 +117,9 @@ pub trait Desktop {
 
   fn windows(&self) -> impl Future<Output = Result<Vec<Window>, Refusal>> + Send;
 
+  /// Whether the window fills its monitor, as a program does full screen.
+  fn fills(&self, window: &str) -> bool;
+
   /// The open window or tab that already serves `target`, the one `last` used first; nothing is changed.
   fn find(
     &self,
@@ -354,6 +357,10 @@ impl Desktop for Unsupported {
 
   async fn windows(&self) -> Result<Vec<Window>, Refusal> {
     Err(unsupported())
+  }
+
+  fn fills(&self, _: &str) -> bool {
+    false
   }
 
   async fn find(&self, _: &str, _: &Target, _: Option<&Opened>) -> Result<Option<Opened>, Refusal> {

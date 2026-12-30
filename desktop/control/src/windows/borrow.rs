@@ -3,38 +3,41 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, sleep};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
   GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
   GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-  MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VK_BACK,
-  VK_CONTROL, VK_DELETE, VK_DOWN, VK_LBUTTON, VK_LEFT, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN,
-  VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP, VK_XBUTTON1,
+  MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VK_LBUTTON,
+  VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1,
 };
 use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow,
-  GetMessageW, GetSystemMetrics, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG,
-  MSLLHOOKSTRUCT, SM_SWAPBUTTON, SetCursorPos, SetForegroundWindow, SetWindowsHookExW, WH_KEYBOARD_LL,
-  WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+  GetMessageW, GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG,
+  MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SM_SWAPBUTTON, SetCursorPos,
+  SetForegroundWindow, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL,
+  WINEVENT_OUTOFCONTEXT, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
   WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
   WindowFromPoint,
 };
 
+use super::release;
 use super::{hand, input, windows};
 use crate::hold::{Event, Hold, Verdict};
 use crate::input::{Hand, persons_own};
 use crate::listed::{self, Choice, Debt};
 use crate::platform::Refusal;
+use crate::text::{Key, key};
 use crate::wire::{Button, Code, Input};
 
 // The extra word Windows puts on a mouse event it makes of a touch or a pen.
@@ -54,6 +57,12 @@ const GIVE_ASKS: u32 = 3;
 const WINDOWS_EVERY: u32 = 5;
 
 static HOOKED: AtomicBool = AtomicBool::new(false);
+// The hooks' thread, and who waits for it to have set them anew.
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+static REHOOKED: Mutex<Vec<oneshot::Sender<bool>>> = Mutex::new(Vec::new());
+const REHOOK: u32 = WM_APP;
+/// How long the hooks' thread is given to set them anew.
+const REHOOK_MOST: Duration = Duration::from_secs(1);
 static DRAGGING: AtomicBool = AtomicBool::new(false);
 static HOLD: Mutex<Hold> = Mutex::new(Hold::new());
 static CHOICE: Mutex<Choice> = Mutex::new(Choice::new());
@@ -119,13 +128,32 @@ fn listening() {
   });
 }
 
+// The keyboard's and the mouse's hooks, none where either could not be set.
+fn hooks() -> Option<[HHOOK; 2]> {
+  let keyboard = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), null_mut(), 0) };
+  let mouse = unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), null_mut(), 0) };
+  if keyboard.is_null() || mouse.is_null() {
+    unhook([keyboard, mouse]);
+    return None;
+  }
+  Some([keyboard, mouse])
+}
+
+fn unhook(hooks: [HHOOK; 2]) {
+  for hook in hooks.into_iter().filter(|hook| !hook.is_null()) {
+    unsafe { UnhookWindowsHookEx(hook) };
+  }
+}
+
 // Low-level hooks are called on the thread that set them, while it pumps messages.
 fn listen(ready: std::sync::mpsc::Sender<bool>) {
-  let set = unsafe {
-    let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), null_mut(), 0);
-    let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), null_mut(), 0);
-    // Without it a window the person switches to is known by their clicks and keys alone.
-    let flags = WINEVENT_OUTOFCONTEXT;
+  let mut message: MSG = unsafe { std::mem::zeroed() };
+  // The thread has its message queue before anybody can post to it.
+  unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_NOREMOVE) };
+  HOOK_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+  let mut set = hooks();
+  // Without it a window the person switches to is known by their clicks and keys alone.
+  unsafe {
     SetWinEventHook(
       EVENT_SYSTEM_FOREGROUND,
       EVENT_SYSTEM_FOREGROUND,
@@ -133,13 +161,41 @@ fn listen(ready: std::sync::mpsc::Sender<bool>) {
       Some(on_front),
       0,
       0,
-      flags,
+      WINEVENT_OUTOFCONTEXT,
     );
-    !keyboard.is_null() && !mouse.is_null()
-  };
-  let _ = ready.send(set);
-  let mut message: MSG = unsafe { std::mem::zeroed() };
-  while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {}
+  }
+  let _ = ready.send(set.is_some());
+  while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
+    if message.message != REHOOK {
+      continue;
+    }
+    // No hook is called while this thread is here, so no event falls between the old pair and the new.
+    let anew = hooks();
+    let done = anew.is_some();
+    if let Some(old) = anew.and_then(|anew| set.replace(anew)) {
+      unhook(old);
+    }
+    for waiting in REHOOKED.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
+      let _ = waiting.send(done);
+    }
+  }
+}
+
+/// Set the hooks anew, ahead of any a program set since: it would else be asked first and could keep Esc to
+/// itself, and Windows drops a hook that once answered late without a word. Refused where they cannot be.
+pub async fn rehook() -> Result<(), Refusal> {
+  listening();
+  let (done, set) = oneshot::channel();
+  REHOOKED.lock().unwrap_or_else(PoisonError::into_inner).push(done);
+  let posted = unsafe { PostThreadMessageW(HOOK_THREAD.load(Ordering::Acquire), REHOOK, 0, 0) } != 0;
+  if HOOKED.load(Ordering::Acquire)
+    && posted
+    && matches!(tokio::time::timeout(REHOOK_MOST, set).await, Ok(Ok(true)))
+  {
+    return Ok(());
+  }
+  let message = "The person's mouse and keyboard cannot be held here, so they are not borrowed.";
+  Err(Refusal::coded(Code::PersonActive, message))
 }
 
 fn choice() -> MutexGuard<'static, Choice> {
@@ -349,9 +405,10 @@ impl Drop for Held {
 /// Hold the person's own input once they hold nothing down.
 pub async fn hold() -> Result<Held, Refusal> {
   let refused = |message| Err(Refusal::coded(Code::PersonActive, message));
-  listening();
-  if !HOOKED.load(Ordering::Acquire) {
-    return refused("The person's mouse and keyboard cannot be held here, so they are not borrowed.");
+  rehook().await?;
+  if let Err(error) = release::guard() {
+    let message = format!("What would be held down could not be guarded, so nothing is borrowed: {error}.");
+    return Err(Refusal::plain(message));
   }
   let until = Instant::now() + LET_GO_MOST;
   loop {
@@ -463,25 +520,6 @@ fn button_up(flags: u32) {
 
 fn down(key: u16) -> bool {
   unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
-}
-
-// The virtual key of a chord's main key, as far as one can be left held.
-fn main_key(name: &str) -> Option<u16> {
-  match name {
-    "enter" | "return" => Some(VK_RETURN),
-    "tab" => Some(VK_TAB),
-    "space" => Some(VK_SPACE),
-    "backspace" => Some(VK_BACK),
-    "delete" | "del" => Some(VK_DELETE),
-    "left" => Some(VK_LEFT),
-    "up" => Some(VK_UP),
-    "right" => Some(VK_RIGHT),
-    "down" => Some(VK_DOWN),
-    one if one.len() == 1 && one.as_bytes()[0].is_ascii_alphanumeric() => {
-      Some(u16::from(one.as_bytes()[0].to_ascii_uppercase()))
-    }
-    _ => None,
-  }
 }
 
 /// Where the real pointer stands.
@@ -816,7 +854,7 @@ impl Fronts {
 
 /// One borrowing. Dropped, however it ended, it lets go of what the input may have left held.
 pub struct Lent {
-  keys: Vec<u16>,
+  keys: Vec<Key>,
   button: Option<(u16, u32)>,
   /// Where the cursor stood, where it goes back to.
   home: Option<[i32; 2]>,
@@ -837,24 +875,24 @@ impl Lent {
       _ => None,
     };
     let keys = match input {
-      Input::Keys { keys } => keys
-        .iter()
-        .filter_map(|key| match key.to_lowercase().as_str() {
-          "ctrl" | "control" => Some(VK_CONTROL),
-          "shift" => Some(VK_SHIFT),
-          "alt" => Some(VK_MENU),
-          other => main_key(other),
-        })
-        .collect(),
+      Input::Keys { keys } => keys.iter().filter_map(|name| key(&name.trim().to_lowercase())).collect(),
       _ => Vec::new(),
     };
     LENT.fetch_add(1, Ordering::AcqRel);
     LENDINGS.fetch_add(1, Ordering::AcqRel);
-    Self {
+    let lent = Self {
       keys,
       button,
       home: None,
-    }
+    };
+    // The engine presses these itself, and would leave them down if the program died under it.
+    lent.owed().for_each(release::owe);
+    lent
+  }
+
+  fn owed(&self) -> impl Iterator<Item = release::Owed> {
+    let keys = self.keys.iter().map(|key| release::Owed::key(*key));
+    keys.chain(self.button.map(|(_, up)| release::Owed::Button(up)))
   }
 
   /// Take the cursor back, once the borrowing ends, to where it stands now.
@@ -866,10 +904,15 @@ impl Lent {
 
 impl Drop for Lent {
   fn drop(&mut self) {
-    self.keys.iter().copied().filter(|key| down(*key)).for_each(key_up);
+    self
+      .keys
+      .iter()
+      .filter(|key| down(key.code))
+      .for_each(|key| release::Owed::key(*key).send());
     if let Some((_, up)) = self.button.filter(|(key, _)| down(*key)) {
       button_up(up);
     }
+    self.owed().for_each(release::forget);
     // Moved by made input once the button is up, which stays behind that release as `SetCursorPos` does not.
     if let Some(home) = self.home {
       hand::move_to(home);

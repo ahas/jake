@@ -83,6 +83,11 @@ enum Judged {
 }
 
 impl Judged {
+  /// Whether the window reports no control and shows no web page, or does not read at all.
+  fn blind(self) -> bool {
+    matches!(self, Self::Whole(sees) if sees.is_none_or(|sees| sees.bare && !sees.web))
+  }
+
   /// Whether a window that dropped `input` takes its later pointer inputs from the real mouse. A web page's
   /// dropped right click says nothing of its left clicks.
   fn marks(self, input: &Input) -> bool {
@@ -1106,8 +1111,12 @@ impl<P: Platform> Control<P> {
     }
     // A covering window takes a place pressed or dragged to from the real mouse alone, and so does a window
     // whose pointer input once did.
-    let real =
+    let pressed =
       placed(input) && (self.registry.lies_over(key, window) || self.registry.takes_real(key, window));
+    // A full-screen program that draws itself moves all over, so what it dropped from behind cannot be told and
+    // sending again might send twice: it takes the real mouse and keyboard from the first.
+    let keyed = matches!(input, Input::Type { .. } | Input::Keys { .. });
+    let real = pressed || (keyed || placed(input)) && judged.blind() && self.platform.fills(window);
     // Whether it went in from behind and showed nothing, which the window then does again.
     let mut dropped = false;
     if !real {

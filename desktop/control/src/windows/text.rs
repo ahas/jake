@@ -3,12 +3,13 @@
 
 use serde_json::{Value, json};
 
-use super::{JUDGE, Windows, locked, windows};
+use super::{JUDGE, Windows, hand, input, locked, windows};
 use crate::controls::empty_field;
 use crate::input::{Failure, unperformed};
 use crate::open::is_browser;
 use crate::platform::{Refusal, Unperformed};
-use crate::text::{chord, page_events, pieces};
+use crate::text::{chord, key, page_events, pieces};
+use crate::wire::Code;
 
 impl Windows {
   async fn call(
@@ -122,6 +123,10 @@ impl Windows {
     keys: &[String],
   ) -> Result<(), Unperformed> {
     let chord = chord(keys).map_err(Unperformed::Refused)?;
+    // The engine knows no name of the number pad's.
+    if key(&chord.key).is_some_and(|key| key.numpad) {
+      return Err(Unperformed::NeedsRealInput);
+    }
     if let Some(events) = page_events(&chord)
       && let Some(tab) = self.tab(controller, open).await.map_err(Unperformed::Refused)?
     {
@@ -158,6 +163,18 @@ impl Windows {
     keys: &[String],
   ) -> Result<(), Unperformed> {
     let chord = chord(keys).map_err(Unperformed::Refused)?;
+    // A character's key that the keyboard's layout settles is left to the engine.
+    if let Some(main) = key(&chord.key)
+      && (main.numpad || windows::fills(open.hwnd))
+    {
+      if !input::in_front(open.hwnd) {
+        let message = "The window is not in front, so no key was pressed.";
+        return Err(Unperformed::Refused(Refusal::coded(Code::Covered, message)));
+      }
+      let held = chord.modifiers.iter().filter_map(|name| key(name));
+      hand::press(&held.chain([main]).collect::<Vec<_>>()).await;
+      return Ok(());
+    }
     let args = json!({ "key": chord.key, "modifiers": chord.modifiers });
     self.call(controller, open, "press_key", "foreground", args).await.map_err(unperformed)
   }

@@ -9,6 +9,9 @@ use crate::level::Bar;
 /// The extended styles the rule reads, as Windows numbers them.
 const TOOL_WINDOW: u32 = 0x80;
 const CLICK_THROUGH: u32 = 0x20;
+/// The window styles of a maximized window and of one with a title bar.
+const MAXIMIZED: u32 = 0x0100_0000;
+const CAPTION: u32 = 0x00c0_0000;
 /// The classes of the desktop itself, which covers every screen and is nobody's window.
 const DESKTOP: [&str; 2] = ["Progman", "WorkerW"];
 const TASKBARS: [&str; 2] = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
@@ -117,10 +120,20 @@ pub fn listed(seen: Seen<'_>, monitor: [i32; 4]) -> Option<Listed> {
   if seen.titled && !tool {
     return Some(Listed::Window);
   }
-  let [left, top, right, bottom] = seen.bounds;
-  let covers = left <= monitor[0] && top <= monitor[1] && right >= monitor[2] && bottom >= monitor[3];
+  let covers = covers(seen.bounds, monitor);
   let taken = seen.style & CLICK_THROUGH == 0 && !DESKTOP.contains(&seen.class);
   (covers && taken).then_some(Listed::Overlay)
+}
+
+fn covers([left, top, right, bottom]: [i32; 4], monitor: [i32; 4]) -> bool {
+  left <= monitor[0] && top <= monitor[1] && right >= monitor[2] && bottom >= monitor[3]
+}
+
+/// Whether a window of this class, style and bounds fills `monitor`, as a program does full screen. A maximized
+/// window with a title bar is an ordinary one, though it covers a monitor that shows no taskbar.
+pub fn fills(class: &str, style: u32, bounds: [i32; 4], monitor: [i32; 4]) -> bool {
+  let ordinary = style & MAXIMIZED != 0 && style & CAPTION == CAPTION;
+  !ordinary && !desktop(class) && covers(bounds, monitor)
 }
 
 /// How long after the person's press, Alt or Win key a window coming forward is their choice.
@@ -353,6 +366,19 @@ mod tests {
     ] {
       assert_eq!(of(unlisted), None, "{unlisted:?}");
     }
+  }
+
+  #[test]
+  fn a_window_fills_its_monitor_unless_it_is_an_ordinary_maximized_one_or_smaller() {
+    let monitor = [0, 0, 2560, 1440];
+    let popup = 0x9000_0000;
+    let of = |style, bounds| fills("Program", style, bounds, monitor);
+    assert!(of(popup, monitor));
+    // A borderless window maximized is full screen too.
+    assert!(of(popup | MAXIMIZED, monitor));
+    assert!(!of(popup | MAXIMIZED | CAPTION, [-8, -8, 2568, 1448]));
+    assert!(!of(popup, [0, 0, 2560, 1400]));
+    assert!(!fills("Progman", popup, monitor, monitor));
   }
 
   const BUTTON: u16 = 0x01;

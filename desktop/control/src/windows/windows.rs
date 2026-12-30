@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Threading::{
   QueryFullProcessImageNameW, TerminateProcess,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  EnumChildWindows, EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GetClassNameW, GetClientRect,
+  EnumChildWindows, EnumWindows, GW_ENABLEDPOPUP, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
   GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
   GetWindowThreadProcessId, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible,
   SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
@@ -198,10 +198,8 @@ fn cloaked(window: HWND) -> bool {
   attribute::<u32>(window, DWMWA_CLOAKED).unwrap_or(0) != 0
 }
 
-// The monitor nearest the window, and how the window is listed on it.
-fn standing(hwnd: u64, title: &str) -> (HMONITOR, [i32; 4], Option<Listed>) {
-  let window = handle(hwnd);
-  let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+// Whether the monitor told its place, and that place.
+fn area(monitor: HMONITOR) -> (bool, [i32; 4]) {
   let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
   info.cbSize = size_of::<MONITORINFO>() as u32;
   let read = unsafe { GetMonitorInfoW(monitor, &mut info) } != 0;
@@ -211,7 +209,21 @@ fn standing(hwnd: u64, title: &str) -> (HMONITOR, [i32; 4], Option<Listed>) {
     right,
     bottom,
   } = info.rcMonitor;
-  let area = [left, top, right, bottom];
+  (read, [left, top, right, bottom])
+}
+
+/// Whether the window fills the monitor nearest it.
+pub fn fills(hwnd: u64) -> bool {
+  let (read, area) = area(monitor_of(hwnd));
+  let style = unsafe { GetWindowLongW(handle(hwnd), GWL_STYLE) } as u32;
+  read && crate::listed::fills(&class(hwnd), style, frame(hwnd), area)
+}
+
+// The monitor nearest the window, and how the window is listed on it.
+fn standing(hwnd: u64, title: &str) -> (HMONITOR, [i32; 4], Option<Listed>) {
+  let window = handle(hwnd);
+  let monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+  let (read, area) = area(monitor);
   let class = class(hwnd);
   let seen = Seen {
     visible: unsafe { IsWindowVisible(window) } != 0,

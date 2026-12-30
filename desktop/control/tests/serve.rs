@@ -54,6 +54,8 @@ struct Pc {
   paced: Arc<AtomicBool>,
   /// Whether the borrowing notice cannot be shown.
   blind: Arc<AtomicBool>,
+  /// Whether every window fills its monitor.
+  full: Arc<AtomicBool>,
   /// Whether no window comes to the front.
   stuck: Arc<AtomicBool>,
   /// Whether an input from behind works a control itself.
@@ -111,6 +113,10 @@ impl Pc {
 }
 
 impl Desktop for Pc {
+  fn fills(&self, _: &str) -> bool {
+    self.full.load(Ordering::Relaxed)
+  }
+
   async fn reading(&self, window: &str) -> Option<Reading> {
     self.reads.fetch_add(1, Ordering::Relaxed);
     if self.slow.load(Ordering::Relaxed) {
@@ -755,6 +761,33 @@ async fn an_input_that_shows_nothing_is_borrowed_for_where_sending_it_twice_does
   app.pc.covered.store(true, Ordering::Relaxed);
   let (_, did) = tried(&app, "cover", click).await;
   assert_eq!(did, ["a borrows", "returned"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_full_screen_program_without_controls_takes_the_real_mouse_and_keyboard_from_the_first() {
+  let app = app_on(kept("full"));
+  app.pc.full.store(true, Ordering::Relaxed);
+  // A picture that moves all over tells nothing of what was dropped.
+  app.pc.hidden.store(true, Ordering::Relaxed);
+  let inputs = [
+    json!({ "kind": "type", "text": "x" }),
+    json!({ "kind": "keys", "keys": ["end"] }),
+    json!({ "kind": "click", "x": 1, "y": 1 }),
+    json!({ "kind": "drag", "from": { "x": 1, "y": 1 }, "to": { "x": 9, "y": 9 } }),
+  ];
+  for window in ["game", "dead"] {
+    for input in &inputs {
+      let (answer, did) = tried(&app, window, input.clone()).await;
+      assert_eq!(answer["ok"], true, "{window} {answer}");
+      assert_eq!(did, ["a borrows", "returned"], "{window} {input}");
+    }
+    app.ask("a", json!([{ "kind": "done" }])).await;
+  }
+  // A window with controls, or a web page, is still reached from behind.
+  for window in ["one", "web"] {
+    assert_eq!(tried(&app, window, inputs[2].clone()).await.1, ["a clicks"], "{window}");
+    app.ask("a", json!([{ "kind": "done" }])).await;
+  }
 }
 
 #[tokio::test(start_paused = true)]
