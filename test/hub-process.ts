@@ -34,6 +34,9 @@ export interface HubSeams {
 /** The address a hub started here tells its agents to download a build from. */
 export const AGENT_DOWNLOAD_URL = "https://downloads.test/jake";
 
+/** How long a hub test waits for what another process settles: it ends a stuck case, and judges no machine's speed. */
+export const WAIT_MS = 30_000;
+
 /** A running hub process: its two ports, the lines it wrote to stderr, and its teardown. */
 export interface HubProcess {
   agentPort: number;
@@ -69,7 +72,8 @@ function freePorts(): [number, number] {
   return ports;
 }
 
-async function* lines(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+/** A process stream as its lines. */
+export async function* lines(stream: ReadableStream<Uint8Array>): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buffer = "";
   for await (const piece of stream) {
@@ -151,7 +155,7 @@ export async function startHubProcess(secret: string, controlToken: string, seam
     await child.exited;
   };
 
-  const timer = setTimeout(() => child.kill("SIGKILL"), 10_000);
+  const timer = setTimeout(() => child.kill("SIGKILL"), WAIT_MS);
   for await (const line of lines(child.stdout)) {
     if (line.startsWith("jake hub: agent server on")) {
       clearTimeout(timer);

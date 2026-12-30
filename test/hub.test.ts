@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -16,6 +16,8 @@ import {
   type Frame,
 } from "../src/protocol";
 import {
+  lines,
+  WAIT_MS,
   AGENT_DOWNLOAD_URL,
   ensureHubBuilt,
   startHubClient,
@@ -33,6 +35,8 @@ const CONTROL = "c0nsole";
 const OPTS = { maxPayloadBytes: DEFAULT_MAX_PAYLOAD_BYTES };
 
 // Everything a test starts, torn down after it so no server or socket outlives the case.
+setDefaultTimeout(60_000);
+
 const running: HubProcess[] = [];
 const agents: FakeAgent[] = [];
 const readers: SseReader[] = [];
@@ -123,10 +127,10 @@ class FakeAgent {
     return new Promise((resolve) => this.openWaiters.push(resolve));
   }
 
-  waitClose(timeoutMs = 2000): Promise<void> {
+  waitClose(): Promise<void> {
     if (this.closeCode !== null) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error("waitClose timed out")), timeoutMs);
+      const timer = setTimeout(() => reject(new Error("waitClose timed out")), WAIT_MS);
       this.closeWaiters.push(() => {
         clearTimeout(timer);
         resolve();
@@ -134,7 +138,7 @@ class FakeAgent {
     });
   }
 
-  waitFor(pred: (frame: Frame) => boolean, timeoutMs = 2000): Promise<Frame> {
+  waitFor(pred: (frame: Frame) => boolean): Promise<Frame> {
     for (const frame of this.received) {
       if (!this.matched.has(frame) && pred(frame)) {
         this.matched.add(frame);
@@ -145,7 +149,7 @@ class FakeAgent {
       const timer = setTimeout(() => {
         this.waiters.delete(waiter);
         reject(new Error("waitFor (agent) timed out"));
-      }, timeoutMs);
+      }, WAIT_MS);
       const waiter = (frame: Frame): boolean => {
         if (this.matched.has(frame) || !pred(frame)) return false;
         this.matched.add(frame);
@@ -238,7 +242,7 @@ class SseReader {
     for (const waiter of [...this.waiters]) waiter(parsed);
   }
 
-  waitFor(pred: (event: SseEvent) => boolean, timeoutMs = 2000): Promise<SseEvent> {
+  waitFor(pred: (event: SseEvent) => boolean): Promise<SseEvent> {
     for (const event of this.events) {
       if (!this.matched.has(event) && pred(event)) {
         this.matched.add(event);
@@ -249,7 +253,7 @@ class SseReader {
       const timer = setTimeout(() => {
         this.waiters.delete(waiter);
         reject(new Error("waitFor (sse) timed out"));
-      }, timeoutMs);
+      }, WAIT_MS);
       const waiter = (event: SseEvent): boolean => {
         if (this.matched.has(event) || !pred(event)) return false;
         this.matched.add(event);
@@ -290,12 +294,12 @@ async function control(hub: HubProcess, path: string, init: RequestInit = {}): P
 }
 
 /** Wait, bounded, for a condition another process settles. */
-async function until(pred: () => boolean | Promise<boolean>, tries = 400): Promise<void> {
-  for (let i = 0; i < tries; i += 1) {
-    if (await pred()) return;
-    await new Promise((resolve) => setTimeout(resolve, 5));
+async function until(pred: () => boolean | Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + WAIT_MS;
+  while (!(await pred())) {
+    if (Date.now() > deadline) throw new Error("condition was not met in time");
+    await Bun.sleep(5);
   }
-  throw new Error("condition was not met in time");
 }
 
 // --- A stream's caller: a WebSocket on the control API's /connect -------------------------------
@@ -521,7 +525,7 @@ describe("many agents", () => {
     const printed = await new Response(check.stdout).text();
     expect(await check.exited).toBe(0);
     expect(printed.split("\n").filter((line) => line !== "")).toEqual([`machine=${machine}`, "hub=answered", "held-by=hass"]);
-  }, 30_000);
+  });
 
   test("a named command goes to that agent only, and its output comes back from it", async () => {
     const hub = await launch();
@@ -1134,7 +1138,7 @@ describe("byte streams", () => {
     const content = randomBytes(3 * 1024 * 1024);
     connect.stdin.write(content);
     await connect.stdin.flush();
-    await until(() => echoedBytes === content.length, 4_000);
+    await until(() => echoedBytes === content.length);
     expect(checksum(Buffer.concat(echoed))).toBe(checksum(content));
 
     port.end();
@@ -1207,7 +1211,7 @@ describe("leave", () => {
     const status = await (await control(hub, "/status")).json();
     expect(status.agents).toEqual([]);
     expect(status.departed).toEqual([{ name: "node3", departedAt: expect.any(Number) }]);
-    expect(hub.stderr.some((line) => line.includes("agent node3 departed"))).toBe(true);
+    await until(() => hub.stderr.some((line) => line.includes("agent node3 departed")));
   });
 
   test("an agent's own leave, sent by its uninstaller, records it as departed until it says hello again", async () => {
@@ -1371,18 +1375,46 @@ describe("agent updates", () => {
     return agent;
   }
 
-  // Whether pwsh parses a script without an error, as Windows PowerShell would be handed it.
-  async function parsesAsPowerShell(script: string): Promise<string> {
-    const parse =
-      "$errors = $null; [void][System.Management.Automation.Language.Parser]::ParseInput([Console]::In.ReadToEnd(), [ref]$null, [ref]$errors); $errors | ForEach-Object { $_.ToString() }";
-    const proc = Bun.spawn(["pwsh", "-NoProfile", "-NonInteractive", "-Command", parse], {
-      stdin: new Blob([script]),
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [out, err] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    await proc.exited;
-    return (out + err).trim();
+  // One PowerShell held open as a parser, so what its start costs is paid before the case rather than inside it:
+  // a line of base64 script in, a line of base64 error texts out.
+  const PARSER = `[Console]::Out.WriteLine('ready')
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+  $errors = $null
+  $script = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
+  [void][System.Management.Automation.Language.Parser]::ParseInput($script, [ref]$null, [ref]$errors)
+  $said = ($errors | ForEach-Object { $_.ToString() }) -join [char]10
+  [Console]::Out.WriteLine([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($said)))
+}`;
+  const PARSER_START_MS = 300_000;
+  let parser: Bun.Subprocess<"pipe", "pipe", "pipe">;
+  let parserLines: AsyncGenerator<string>;
+  let parserStderr: Promise<string>;
+
+  async function parserLine(): Promise<string> {
+    const { value, done } = await parserLines.next();
+    if (done) throw new Error(`pwsh ended without answering: ${await parserStderr}`);
+    return value;
+  }
+
+  beforeAll(async () => {
+    parser = Bun.spawn(["pwsh", "-NoProfile", "-NonInteractive", "-Command", PARSER], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    parserLines = lines(parser.stdout);
+    parserStderr = new Response(parser.stderr).text();
+    const timer = setTimeout(() => parser.kill("SIGKILL"), PARSER_START_MS);
+    expect(await parserLine()).toBe("ready");
+    clearTimeout(timer);
+  }, PARSER_START_MS + WAIT_MS);
+
+  afterAll(async () => {
+    parser.kill("SIGKILL");
+    await parser.exited;
+  });
+
+  // What pwsh says against a script, nothing when it parses, as Windows PowerShell would be handed it.
+  async function parseErrors(script: string): Promise<string> {
+    parser.stdin.write(`${Buffer.from(script).toString("base64")}\n`);
+    await parser.stdin.flush();
+    return Buffer.from(await parserLine(), "base64").toString();
   }
 
   test("a Linux agent on another installed build is ordered to update through a unit of its own", async () => {
@@ -1410,7 +1442,6 @@ describe("agent updates", () => {
     expect(order.command).not.toContain("JakeUpdate");
   });
 
-  // It starts PowerShell twice, which takes seconds each on a loaded machine.
   test("a Windows agent is ordered through PowerShell with a script Windows PowerShell can parse", async () => {
     const hub = await launchWithBuild();
     const agent = await dial(hub, ["exec:powershell", "exec:wsl", "transfer"], "0.1.0+gold1234");
@@ -1418,11 +1449,13 @@ describe("agent updates", () => {
     if (order.type !== "exec") throw new Error("not an exec");
     expect(order.shell).toBe("powershell");
     expect(order.command).toContain("Start-ScheduledTask -TaskName 'JakeUpdate'");
-    expect(await parsesAsPowerShell(order.command)).toBe("");
+    expect(await parseErrors(order.command)).toBe("");
     const runner = order.command.split("@'\n")[1]?.split("\n'@")[0] ?? "";
     expect(runner).toContain(`$want = '${BUILD}'`);
-    expect(await parsesAsPowerShell(runner)).toBe("");
-  }, 30_000);
+    expect(await parseErrors(runner)).toBe("");
+    // A parser that reports nothing whatever it reads would pass both.
+    expect(await parseErrors("if (")).not.toBe("");
+  });
 
   test("an agent on the build, the desktop app's agent, or a hub with the orders off is not ordered", async () => {
     const withBuild = await launchWithBuild();
@@ -1494,7 +1527,7 @@ describe("the hub executable's exec", () => {
     const agent = await attach(hub.agentPort, [], "u4");
     const run = hubClient(hub, { JAKE_CONTROL_TOKEN: CONTROL }, ["exec", "-a", "u4", "--shell", "linux", "--env", "A=1", "--", "ls", "-la"]);
 
-    const exec = (await agent.waitFor((f) => f.type === "exec", 10_000)) as { id: string; shell: string; command: string; env: Record<string, string> };
+    const exec = (await agent.waitFor((f) => f.type === "exec")) as { id: string; shell: string; command: string; env: Record<string, string> };
     expect(exec).toMatchObject({ shell: "linux", command: "ls -la", env: { A: "1" } });
     agent.send({ type: "stdout", v: V, id: exec.id, seq: 0, chunk: chunkOf("out\n") });
     agent.send({ type: "stderr", v: V, id: exec.id, seq: 0, chunk: chunkOf("warn\n") });
@@ -1521,7 +1554,7 @@ describe("the hub executable's exec", () => {
     void (async () => {
       for await (const piece of run.stdout) printed += new TextDecoder().decode(piece);
     })();
-    const exec = (await own.waitFor((f) => f.type === "exec", 10_000)) as { id: string };
+    const exec = (await own.waitFor((f) => f.type === "exec")) as { id: string };
     own.send({ type: "stdout", v: V, id: exec.id, seq: 0, chunk: chunkOf("running\n") });
     await until(() => printed === "running\n");
 
@@ -1535,7 +1568,7 @@ describe("the hub executable's exec", () => {
     const hub = await launch();
     const agent = await attach(hub.agentPort, [], "u4");
     const run = hubClient(hub, { JAKE_CONTROL_TOKEN: CONTROL }, ["exec", "--shell", "linux", "sleep", "60"]);
-    await agent.waitFor((f) => f.type === "exec", 10_000);
+    await agent.waitFor((f) => f.type === "exec");
 
     agent.ws.close();
     expect(await run.exited).toBe(4);
@@ -1550,18 +1583,18 @@ describe("the hub executable's exec", () => {
     startRealAgent(`ws://127.0.0.1:${first.agentPort}`, SECRET);
     const attached = (hub: HubProcess) => async (): Promise<boolean> =>
       (await (await control(hub, "/status")).json()).agents.some((a: { name: string }) => a.name === "hass");
-    await until(attached(first), 2_000);
+    await until(attached(first));
     const scoped = { JAKE_CONTROL_CREDENTIAL: await mint(first, "ck", ["hass"]) };
 
     const cut = hubClient(first, scoped, ["exec", "--shell", "linux", "sleep", "60"]);
-    await until(async () => (await (await control(first, "/status")).json()).agents[0]?.inFlight.length === 1, 2_000);
+    await until(async () => (await (await control(first, "/status")).json()).agents[0]?.inFlight.length === 1);
     await first.crash();
     expect(await cut.exited).toBe(4);
     expect(await new Response(cut.stderr).text()).toContain("connection ended");
 
     // The credential holds no state of the hub's, so the hub started again on the same key takes it.
     const second = await launch({ controlKey: "ck", dataDir, ports });
-    await until(attached(second), 2_000);
+    await until(attached(second));
     const again = hubClient(second, scoped, ["exec", "--shell", "linux", "echo", "back"]);
     expect(await again.exited).toBe(0);
     expect(await new Response(again.stdout).text()).toBe("back\n");
@@ -1592,7 +1625,7 @@ describe("liveness", () => {
     agent.hello([], "hass-desktop");
     await agent.waitFor((f) => f.type === "welcome");
 
-    await agent.waitClose(2000);
+    await agent.waitClose();
     expect(agent.closeCode).toBe(4000);
     expect(agent.closeReason).toContain("liveness");
 
@@ -1604,12 +1637,15 @@ describe("liveness", () => {
   });
 
   test("an agent that answers pings stays attached", async () => {
-    // A window of five pings leaves room for a loaded machine to answer late without the agent being
-    // declared dead, and eight pings seen means more than a whole window has passed.
-    const hub = await launch({ pingIntervalMs: 20, missedPongLimit: 5 });
+    // The limit is out of reach: the hub's paused-clock tests hold that answering keeps an agent and silence drops it.
+    const hub = await launch({ pingIntervalMs: 20, missedPongLimit: 1_000_000 });
     const agent = await attach(hub.agentPort, []); // autoPong on by default
 
     await until(() => agent.received.filter((f) => f.type === "ping").length >= 8);
+
+    const lastPongAt = async (): Promise<number> => (await (await control(hub, "/status")).json()).agents[0].lastPongAt;
+    const seen = await lastPongAt();
+    await until(async () => (await lastPongAt()) > seen);
 
     const status = await (await control(hub, "/status")).json();
     expect(status.attached).toBe(true);
