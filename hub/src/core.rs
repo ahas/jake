@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
-use tokio::time::{Instant, interval_at};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::credential::{self, Reach};
 use crate::link::{Link, SendOutcome};
@@ -218,6 +218,8 @@ struct Agent {
   capabilities: Vec<String>,
   connected_at: i64,
   last_pong_at: i64,
+  // Pings sent since the last pong.
+  unanswered_pings: u32,
   probe: Option<JoinHandle<()>>,
   commands: IndexMap<String, Listener>,
   transfers: HashMap<String, Transfer>,
@@ -459,6 +461,7 @@ impl State {
       capabilities,
       connected_at: now,
       last_pong_at: now,
+      unanswered_pings: 0,
       probe: None,
       commands: IndexMap::new(),
       transfers: HashMap::new(),
@@ -546,7 +549,10 @@ impl State {
       return;
     };
     match frame {
-      Frame::Pong { .. } => agent.last_pong_at = now_ms(),
+      Frame::Pong { .. } => {
+        agent.last_pong_at = now_ms();
+        agent.unanswered_pings = 0;
+      }
       // An agent's own leave is its uninstaller saying it has been removed by hand.
       Frame::Leave => self.depart(name, "uninstalled on the machine"),
       Frame::Ping { ts } => {
@@ -1002,12 +1008,14 @@ impl Hub {
   }
 
   // The liveness probe of one connection: a ping each interval, and the connection declared dead
-  // once a run of intervals passes without a pong.
+  // once a run of pings goes unanswered. Time the hub itself stood still sends no ping, so it is
+  // never counted against the agent.
   fn probe(self: &Arc<Self>, name: String, socket_id: u64) -> JoinHandle<()> {
     let hub = Arc::downgrade(self);
     let period = self.options.ping_interval;
     tokio::spawn(async move {
       let mut ticks = interval_at(Instant::now() + period, period);
+      ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
       loop {
         ticks.tick().await;
         match hub.upgrade() {
@@ -1023,14 +1031,15 @@ impl Hub {
     if !state.attached_on(name, socket_id) {
       return false;
     }
-    let dead_after =
-      self.options.ping_interval.as_millis() as i64 * i64::from(self.options.missed_pong_limit);
-    let now = now_ms();
-    if state.agents.get(name).is_some_and(|agent| now - agent.last_pong_at > dead_after) {
+    let Some(agent) = state.agents.get_mut(name) else {
+      return false;
+    };
+    if agent.unanswered_pings >= self.options.missed_pong_limit {
       state.detach(name, "no pong within the liveness window", true);
       return false;
     }
-    state.send(name, &Frame::Ping { ts: now.into() });
+    agent.unanswered_pings += 1;
+    state.send(name, &Frame::Ping { ts: now_ms().into() });
     self.update_if_behind(&mut state, name);
     true
   }
@@ -1852,6 +1861,61 @@ mod tests {
       queued(&mut installed_queue).is_empty(),
       "an agent that does not offer release is told nothing"
     );
+  }
+
+  // Move the paused clock and let the probe act on it.
+  async fn pass(time: Duration) {
+    tokio::time::advance(time).await;
+    settle().await;
+  }
+
+  // A hub with `hass` attached and its probe's first interval started.
+  async fn probed() -> (Arc<Hub>, Link, mpsc::UnboundedReceiver<Outbound>) {
+    let hub = hub(CAP);
+    let (link, mut queue) = attach(&hub);
+    queued(&mut queue);
+    settle().await;
+    (hub, link, queue)
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn an_agent_that_answers_every_ping_stays_attached() {
+    let (hub, link, mut queue) = probed().await;
+    for _ in 0..hub.options.missed_pong_limit * 4 {
+      pass(hub.options.ping_interval).await;
+      assert_eq!(kinds(&queued(&mut queue)), ["ping"]);
+      hub.on_message(&link, r#"{"type":"pong","v":1,"ts":0}"#);
+    }
+    assert_eq!(attached_names(&hub), ["hass"]);
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn an_agent_that_leaves_the_limit_of_pings_unanswered_is_dropped() {
+    let (hub, _link, mut queue) = probed().await;
+    for _ in 0..hub.options.missed_pong_limit {
+      pass(hub.options.ping_interval).await;
+      assert_eq!(kinds(&queued(&mut queue)), ["ping"]);
+    }
+    assert_eq!(attached_names(&hub), ["hass"]);
+    pass(hub.options.ping_interval).await;
+    let Ok(Outbound::Close(code, reason)) = queue.try_recv() else {
+      panic!("the connection is closed in the next ping's place");
+    };
+    assert_eq!((code, reason.as_str()), (CLOSE_HUB_INITIATED, "no pong within the liveness window"));
+    assert!(attached_names(&hub).is_empty());
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn a_hub_that_stood_still_sends_one_ping_and_keeps_the_agent() {
+    let (hub, _link, mut queue) = probed().await;
+    let period = hub.options.ping_interval;
+    pass(period * 10).await;
+    assert_eq!(kinds(&queued(&mut queue)), ["ping"]);
+    assert_eq!(attached_names(&hub), ["hass"]);
+    pass(period / 2).await;
+    assert!(queued(&mut queue).is_empty());
+    pass(period / 2 + Duration::from_millis(1)).await;
+    assert_eq!(kinds(&queued(&mut queue)), ["ping"]);
   }
 
   fn hello_from(instance: Option<&str>) -> String {

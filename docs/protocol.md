@@ -170,7 +170,8 @@ Liveness:
 
 - **ping** / **pong** — either side: a probe carrying the sender's clock, and its echo. The hub
   probes on an interval and treats a run of missed answers as a dead connection rather than trusting
-  the socket's own liveness.
+  the socket's own liveness. It counts the pings it has sent since the last pong, so time the hub
+  itself stood still is never counted against the agent.
 
 Release notices:
 
