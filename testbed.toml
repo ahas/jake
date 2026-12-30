@@ -9,6 +9,8 @@ name = "jake"
 # project of its own by its `check` script.
 languages = ["cargo", "bun"]
 setup = ["export PATH=\"$HOME/.bun/bin:$PATH\" && bun install --frozen-lockfile"]
+# The tests run the Windows installer and scripts in pwsh, and make their certificates with openssl.
+programs = ["pwsh", "openssl"]
 
 [projects]
 discover = false
