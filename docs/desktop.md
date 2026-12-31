@@ -501,11 +501,12 @@ implements and the rules every system shares; Windows is the one implemented, an
   the person's own hand has the cursor, puts a cursor that an input moved back there and notes it; a window that
   did so takes a left click at a point as a window message, where it takes one, while the controller stays
   attached.
-- **A wheel never takes the real mouse.** It is posted to the innermost window under its place, one message a
-  notch and at most 100 notches an axis in one input, more being noted. Where the window shows nothing of it,
-  the smallest part there that UI Automation can scroll is scrolled instead, and that way is taken first where
-  the window drops a posted wheel: a WPF or XAML window, and a browser behind other windows. A wheel neither way
-  moves, as in a game that reads the real wheel alone, is answered `no-effect`.
+- **A wheel takes the real mouse only for a window that fills its monitor** (below). Elsewhere it is posted to
+  the innermost window under its place, one message a notch and at most 100 notches an axis in one input, more
+  being noted. Where the window shows nothing of it, the smallest part there that UI Automation can scroll is
+  scrolled instead, and that way is taken first where the window drops a posted wheel: a WPF or XAML window, and
+  a browser behind other windows. A wheel neither way moves, as in a windowed game that reads the real wheel
+  alone, is answered `no-effect`.
 - **Every input but a move is judged by what the window then shows:** within a second its picture changes, or
   its program's visible windows, menus among them, their titles or the list of windows do. What moves in the
   picture by itself is told apart by watching it before the input, for half a second at most and not at all where
@@ -521,10 +522,12 @@ implements and the rules every system shares; Windows is the one implemented, an
   leaves or the window closes; a web page's right click marks no window. No caller asks for borrowing, and it is
   one controller's at a time.
 - **A window that fills its monitor** takes text, shortcuts, a click or drag at a point and a stroke from the real
-  mouse and keyboard from the first, where it reports no control and shows no web page, or does not read. It is one
-  whose frame covers the whole monitor, a maximized window with a title bar apart, whatever program it is of. A key
-  of a name, a letter or a digit is then held 50 ms, its scan code sent with it, and pressed only while the window
-  is in front; a character whose key depends on the keyboard's layout goes as the driver sends it.
+  mouse and keyboard from the first, and a wheel with them, where it reports no control and shows no web page, or
+  does not read. It is one whose frame covers the whole monitor, a maximized window with a title bar apart,
+  whatever program it is of. A key of a name, a letter or a digit is then held 50 ms, its scan code sent with it,
+  and pressed only while the window is in front; a character whose key depends on the keyboard's layout goes as
+  the driver sends it. A click there waits 50 ms before and during each press, a drag as long before its press and
+  before it moves, and the wheel is turned a notch at a time.
 - **The number pad's keys** are `numpad0` to `numpad9`, `multiply`, `add`, `subtract`, `decimal`, `divide` (each
   of the last five also with `numpad` before it) and `numpadenter`. In any window they go from the real keyboard,
   since the driver knows no name for them.
@@ -559,7 +562,8 @@ implements and the rules every system shares; Windows is the one implemented, an
   PC: the chosen window's turn, a borrowing under the notice and the window in front come first, then pictures
   of the whole monitor, at most two unacknowledged, while the caller sends inputs, `front` and `back`, their
   places in the picture's pixels. Their mouse and keyboard are held only while an act moves the real ones or a
-  stroke holds its button, on the terms of a borrowed action, a wheel going from behind as everywhere. The
+  stroke holds its button, on the terms of a borrowed action. A wheel over a window that fills its monitor is
+  the real one, held for like the rest, and its clicks wait as above; any other wheel goes from behind. The
   window it watches stays in front until the call ends, and the person's own comes back then. 10 seconds of one
   hold let go of the button and the call goes on. It ends at Esc during a hold, a cut, a lock, `end`, the
   connection closing, a resident engine leaving for another, or no `seen` or `act` for 5 seconds after the first

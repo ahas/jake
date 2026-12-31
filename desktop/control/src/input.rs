@@ -249,6 +249,13 @@ pub struct Turn {
   pub notches: u32,
 }
 
+impl Turn {
+  /// The sign of one notch as Windows counts a wheel: turned down backward, turned right forward.
+  pub fn sign(self) -> i32 {
+    if self.horizontal == self.forward { 1 } else { -1 }
+  }
+}
+
 /// A wheel's turns, the vertical first, and whether it asked for more than one input turns.
 pub fn turns(dx: i32, dy: i32) -> (Vec<Turn>, bool) {
   let asked = [(dy, false), (dx, true)];

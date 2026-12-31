@@ -520,7 +520,7 @@ impl<P: Platform> Control<P> {
           Some(act) = acts.recv() => act,
         },
       };
-      if grip.is_none() && takes_hand(&act.action) {
+      if grip.is_none() && self.takes_hand(&act.action).await {
         let began = Instant::now();
         match self.platform.hold().await {
           Ok(held) => grip = Some((held, Instant::now() + HOLD_MOST)),
@@ -572,6 +572,24 @@ impl<P: Platform> Control<P> {
       if locked(&watched.down).is_none() {
         grip = None;
       }
+    }
+  }
+
+  // Whether the act moves or presses the real mouse, the keyboard or the front; a wheel does so only over a
+  // window that fills its monitor.
+  async fn takes_hand(&self, action: &Action) -> bool {
+    match action {
+      Action::Input(input @ Input::Wheel { .. }) => match input.spots().first() {
+        // A place nothing may press is refused as the act is admitted.
+        Some(&&Spot::Point { x, y }) => {
+          let under = self.platform.under([x, y]).await;
+          under.is_ok_and(|window| self.platform.fills(&window))
+        }
+        _ => false,
+      },
+      Action::Input(input) => !matches!(input, Input::Release),
+      Action::Front { .. } => true,
+      _ => false,
     }
   }
 
@@ -756,15 +774,6 @@ impl<P: Platform> Control<P> {
       }
     }
     Ok(())
-  }
-}
-
-// Whether the act moves or presses the real mouse, the keyboard or the front.
-fn takes_hand(action: &Action) -> bool {
-  match action {
-    Action::Input(input) => !matches!(input, Input::Release | Input::Wheel { .. }),
-    Action::Front { .. } => true,
-    _ => false,
   }
 }
 

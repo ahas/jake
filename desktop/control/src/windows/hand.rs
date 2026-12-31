@@ -4,25 +4,26 @@ use std::time::Duration;
 
 use tokio::time::sleep;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-  INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-  MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-  MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
+  INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+  MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+  MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+  SendInput,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN,
-  SM_YVIRTUALSCREEN,
+  SM_YVIRTUALSCREEN, WHEEL_DELTA,
 };
 
 use super::release::{self, Owed};
-use crate::input::{absolute, path};
+use crate::input::{Turn, absolute, path};
 use crate::text::Key;
 use crate::wire::Button;
 
 // How far the pointer goes at once while a button is held, and how long the window is given for each place.
 const STRIDE: i32 = 8;
 const PACE: Duration = Duration::from_millis(8);
-// How long a key stays down: a program that reads the keys once a frame misses one let go at once.
-const KEY_HELD: Duration = Duration::from_millis(50);
+// How long a key or button stays down: a program that reads them once a frame misses one let go at once.
+const HELD: Duration = Duration::from_millis(50);
 
 // Keys held down in the order pressed; dropped, however they were held, they come up, the last first.
 struct Keys(Vec<Owed>);
@@ -49,7 +50,7 @@ impl Drop for Keys {
 /// Press the keys together, hold them a moment and let them go.
 pub async fn press(keys: &[Key]) {
   let _held = Keys::down(keys);
-  sleep(KEY_HELD).await;
+  sleep(HELD).await;
 }
 
 /// A button held down; dropped, however it was held, it comes up.
@@ -70,7 +71,7 @@ impl Pressed {
     };
     let up = Owed::Button(up);
     release::owe(up);
-    mouse([0, 0], down);
+    mouse([0, 0], down, 0);
     Self(up)
   }
 }
@@ -81,14 +82,14 @@ impl Drop for Pressed {
   }
 }
 
-fn mouse([dx, dy]: [i32; 2], flags: MOUSE_EVENT_FLAGS) {
+fn mouse([dx, dy]: [i32; 2], flags: MOUSE_EVENT_FLAGS, turned: i32) {
   let input = INPUT {
     r#type: INPUT_MOUSE,
     Anonymous: INPUT_0 {
       mi: MOUSEINPUT {
         dx,
         dy,
-        mouseData: 0,
+        mouseData: turned as u32,
         dwFlags: flags,
         time: 0,
         dwExtraInfo: 0,
@@ -101,7 +102,8 @@ fn mouse([dx, dy]: [i32; 2], flags: MOUSE_EVENT_FLAGS) {
 pub fn move_to(at: [i32; 2]) {
   let desk = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN]
     .map(|metric| unsafe { GetSystemMetrics(metric) });
-  mouse(absolute(at, desk), MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+  let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+  mouse(absolute(at, desk), flags, 0);
 }
 
 /// Take the mouse along the lines between the points from the first, where it stands.
@@ -129,11 +131,37 @@ pub async fn stroke(points: &[[i32; 2]]) {
   trace(points).await;
 }
 
-/// Press and release where the mouse stands, `count` times.
-pub async fn click(button: Button, count: u8) {
+/// Drag along the points over a window that fills its monitor, the button down a while before it moves.
+pub async fn drag(points: &[[i32; 2]]) {
+  let Some(first) = points.first() else {
+    return;
+  };
+  move_to(*first);
+  sleep(HELD).await;
+  let _pressed = Pressed::new(Button::Left);
+  sleep(HELD).await;
+  trace(points).await;
+}
+
+/// Press and release where the mouse stands, `count` times; over a window that fills its monitor, each wait is
+/// long enough for it to read.
+pub async fn click(button: Button, count: u8, filling: bool) {
+  let wait = if filling { HELD } else { PACE };
   for _ in 0..count {
-    paced().await;
+    sleep(wait).await;
     let _pressed = Pressed::new(button);
-    paced().await;
+    sleep(wait).await;
   }
+}
+
+/// Turn the wheel where the mouse stands, a notch at a time.
+pub async fn wheel(turns: &[Turn]) {
+  for turn in turns {
+    let flags = if turn.horizontal { MOUSEEVENTF_HWHEEL } else { MOUSEEVENTF_WHEEL };
+    for _ in 0..turn.notches {
+      paced().await;
+      mouse([0, 0], flags, turn.sign() * WHEEL_DELTA as i32);
+    }
+  }
+  paced().await;
 }

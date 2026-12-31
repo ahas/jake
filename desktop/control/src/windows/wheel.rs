@@ -43,12 +43,8 @@ pub fn post(hwnd: u64, [x, y]: [i32; 2], turns: &[Turn]) -> Result<(), Refusal> 
   let window = hwnd as usize as windows_sys::Win32::Foundation::HWND;
   let place = (i32::from(y as i16) << 16 | i32::from(x as u16)) as isize;
   for turn in turns {
-    // A wheel turned down counts backward, one turned right forward.
-    let (message, sign) = match turn.horizontal {
-      true => (WM_MOUSEHWHEEL, 1),
-      false => (WM_MOUSEWHEEL, -1),
-    };
-    let delta = if turn.forward { sign } else { -sign } * WHEEL_DELTA as i32;
+    let message = if turn.horizontal { WM_MOUSEHWHEEL } else { WM_MOUSEWHEEL };
+    let delta = turn.sign() * WHEEL_DELTA as i32;
     let turned = usize::from(delta as i16 as u16) << 16;
     for _ in 0..turn.notches {
       if unsafe { PostMessageW(window, message, turned, place) } == 0 {

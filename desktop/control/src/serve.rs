@@ -1106,17 +1106,19 @@ impl<P: Platform> Control<P> {
   ) -> Result<(), Refusal> {
     let key = controller.key.as_str();
     told.road = Some(Road::Virtual);
-    if matches!(input, Input::Wheel { .. }) {
+    // A full-screen program that draws itself moves all over, so what it dropped from behind cannot be told and
+    // sending again might send twice: it takes the real mouse and keyboard from the first.
+    let wheeled = matches!(input, Input::Wheel { .. });
+    let keyed = matches!(input, Input::Type { .. } | Input::Keys { .. });
+    let filling = (wheeled || keyed || placed(input)) && judged.blind() && self.platform.fills(window);
+    if wheeled && !filling {
       return self.wheel(key, window, input, judged, sent, told).await;
     }
     // A covering window takes a place pressed or dragged to from the real mouse alone, and so does a window
     // whose pointer input once did.
     let pressed =
       placed(input) && (self.registry.lies_over(key, window) || self.registry.takes_real(key, window));
-    // A full-screen program that draws itself moves all over, so what it dropped from behind cannot be told and
-    // sending again might send twice: it takes the real mouse and keyboard from the first.
-    let keyed = matches!(input, Input::Type { .. } | Input::Keys { .. });
-    let real = pressed || (keyed || placed(input)) && judged.blind() && self.platform.fills(window);
+    let real = pressed || filling;
     // Whether it went in from behind and showed nothing, which the window then does again.
     let mut dropped = false;
     if !real {
@@ -1157,7 +1159,7 @@ impl<P: Platform> Control<P> {
     done
   }
 
-  // A wheel goes from behind or not at all: posted to the window, and where that shows nothing, or the window
+  // A wheel from behind, which never goes on to the real mouse: posted to the window, and where that shows nothing, or the window
   // takes no posted wheel, through the system's interface for programs.
   async fn wheel(
     &self,

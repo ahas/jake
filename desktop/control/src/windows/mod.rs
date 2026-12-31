@@ -345,7 +345,19 @@ impl Windows {
         done: None,
       });
     }
+    let filling = foreground && windows::fills(open.hwnd);
     let by = match (way, input) {
+      (_, Input::Click { button, count, .. }) if filling => {
+        input::uncover(open.hwnd, places[0].at).map_err(Unperformed::Refused)?;
+        hand::move_to(on_screen[0]);
+        hand::click(*button, *count, true).await;
+        Sent::Posted
+      }
+      (_, Input::Drag { .. }) if filling => {
+        input::uncover(open.hwnd, places[0].at).map_err(Unperformed::Refused)?;
+        hand::drag(&on_screen).await;
+        Sent::Posted
+      }
       (Way::Message, Input::Click { button, count, .. }) => {
         // A control may stand scrolled out of the window, where a message would press its edge.
         let size = [right - left, bottom - top];
@@ -444,6 +456,24 @@ impl Windows {
     input::uncover(open.hwnd, first.at).map_err(Unperformed::Refused)?;
     hand::stroke(&points).await;
     self.glide(controller, *last, false).await;
+    Ok(())
+  }
+
+  // The real wheel, turned over its place in the window.
+  async fn roll_real(
+    &self,
+    controller: &str,
+    open: &windows::Open,
+    input: &Input,
+  ) -> Result<(), Unperformed> {
+    let at = self.aim(controller, open, input).await.map_err(Unperformed::Refused)?;
+    let Input::Wheel { dx, dy, .. } = input else {
+      return Ok(());
+    };
+    let [left, top, ..] = windows::bounds(open.hwnd);
+    input::uncover(open.hwnd, [at[0] - left, at[1] - top]).map_err(Unperformed::Refused)?;
+    hand::move_to(at);
+    hand::wheel(&turns(*dx, *dy).0).await;
     Ok(())
   }
 
@@ -966,6 +996,7 @@ impl Hands for Windows {
       Input::Type { text } => self.type_real(controller, &open, text).await,
       Input::Keys { keys } => self.press_real(controller, &open, keys).await,
       Input::Stroke { .. } => self.stroke(controller, &open, input).await,
+      Input::Wheel { .. } => self.roll_real(controller, &open, input).await,
       _ => self.point(controller, &open, input, "foreground").await.map(drop),
     };
     if done.is_ok() {

@@ -336,9 +336,11 @@ impl Hands for Pc {
 
   async fn steer(&self, key: &str, input: &Input) -> Result<(), Refusal> {
     let held = self.held.load(Ordering::Relaxed);
-    let free = matches!(input, Input::Release | Input::Wheel { .. });
-    assert!(held || free, "steered without a hold");
-    assert!(!(held && matches!(input, Input::Wheel { .. })), "held for a wheel");
+    if matches!(input, Input::Wheel { .. }) {
+      assert_eq!(held, self.full.load(Ordering::Relaxed), "a wheel is held for where it is the real one");
+    } else {
+      assert!(held || *input == Input::Release, "steered without a hold");
+    }
     let at = |spot: &Spot| match spot {
       Spot::Point { x, y } => format!("{x},{y}"),
       other => format!("{other:?}"),
@@ -774,6 +776,7 @@ async fn a_full_screen_program_without_controls_takes_the_real_mouse_and_keyboar
     json!({ "kind": "keys", "keys": ["end"] }),
     json!({ "kind": "click", "x": 1, "y": 1 }),
     json!({ "kind": "drag", "from": { "x": 1, "y": 1 }, "to": { "x": 9, "y": 9 } }),
+    json!({ "kind": "wheel", "x": 1, "y": 1, "dy": 3 }),
   ];
   for window in ["game", "dead"] {
     for input in &inputs {
@@ -786,6 +789,7 @@ async fn a_full_screen_program_without_controls_takes_the_real_mouse_and_keyboar
   // A window with controls, or a web page, is still reached from behind.
   for window in ["one", "web"] {
     assert_eq!(tried(&app, window, inputs[2].clone()).await.1, ["a clicks"], "{window}");
+    assert_eq!(tried(&app, window, inputs[4].clone()).await.1, ["a turns"], "{window}");
     app.ask("a", json!([{ "kind": "done" }])).await;
   }
 }
@@ -872,7 +876,7 @@ async fn a_right_click_a_web_page_showed_nothing_of_borrows_and_leaves_its_left_
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_wheel_that_shows_nothing_is_scrolled_and_never_takes_the_real_mouse() {
+async fn a_wheel_from_behind_that_shows_nothing_is_scrolled_and_takes_no_real_mouse() {
   let app = app_on(kept("wheel"));
   let wheel = json!({ "kind": "wheel", "x": 1, "y": 1, "dy": 10 });
   assert_eq!(tried(&app, "one", wheel.clone()).await.1, ["a turns"]);
@@ -1409,9 +1413,18 @@ async fn a_hold_of_a_watching_lasts_an_act_or_a_held_button_and_ten_seconds_at_m
   act(&mut stream, 3, json!({ "kind": "click", "x": 10, "y": 20 })).await;
   assert!(did(&mut stream).await["code"].is_null());
   // A wheel goes from behind.
+  let wheel = json!({ "kind": "wheel", "x": 10, "y": 20, "dy": 3 });
   app.pc.pressing.store(true, Ordering::Relaxed);
-  act(&mut stream, 4, json!({ "kind": "wheel", "x": 10, "y": 20, "dy": 3 })).await;
+  act(&mut stream, 4, wheel.clone()).await;
   assert!(did(&mut stream).await["code"].is_null());
+  // Over a window that fills its monitor it is the real one, under a hold.
+  app.pc.full.store(true, Ordering::Relaxed);
+  act(&mut stream, 5, wheel.clone()).await;
+  assert_eq!(did(&mut stream).await["code"], "person-active");
+  app.pc.pressing.store(false, Ordering::Relaxed);
+  act(&mut stream, 6, wheel).await;
+  assert!(did(&mut stream).await["code"].is_null());
+  assert!(!held());
 }
 
 #[tokio::test(start_paused = true)]

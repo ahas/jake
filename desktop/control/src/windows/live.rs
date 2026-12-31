@@ -7,7 +7,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use super::{Windows, borrow, hand, input, locked, screen, windows};
 use crate::input::turns;
 use crate::listed::{Hit, Named, Reached, Unreached, desktop, reached};
-use crate::platform::{Monitor, Refusal, Unperformed};
+use crate::platform::{Desktop as _, Monitor, Refusal, Unperformed};
 use crate::wire::{Button, Code, Input, Spot, Window};
 
 /// What the taskbar and the desktop are taken as.
@@ -104,13 +104,26 @@ impl Windows {
     }
   }
 
-  // A watched screen's wheel goes from behind too, to the window at its place.
-  async fn watched_wheel(&self, controller: &str, at: [i32; 2], [dx, dy]: [i32; 2]) -> Result<(), Refusal> {
+  // Whether the window a press at the place reaches fills its monitor.
+  async fn filling(&self, at: [i32; 2]) -> bool {
+    self.pressed_at(at).await.is_ok_and(|window| self.fills(&window))
+  }
+
+  // A watched screen's wheel is the real one over a window that fills its monitor, and elsewhere goes from
+  // behind, to the window at its place.
+  async fn watched_wheel(&self, controller: &str, input: &Input, at: [i32; 2]) -> Result<(), Refusal> {
+    let Input::Wheel { dx, dy, .. } = *input else {
+      return Ok(());
+    };
     let none = || Refusal::plain("No window takes a wheel there.");
     let &hwnd = input::chain_at(at).first().ok_or_else(none)?;
     self.note_capped(controller, [dx, dy]);
     self.glide(controller, at, false).await;
-    if !self.posted(hwnd, at, &turns(dx, dy).0)? {
+    if self.filling(at).await {
+      let _lent = borrow::Lent::new(input);
+      hand::move_to(at);
+      hand::wheel(&turns(dx, dy).0).await;
+    } else if !self.posted(hwnd, at, &turns(dx, dy).0)? {
       self.engines.roll(controller, hwnd, at, [dx, dy]).await?;
     }
     Ok(())
@@ -148,8 +161,8 @@ impl Windows {
     let Some((&first, &last)) = at.first().zip(at.last()) else {
       return Ok(());
     };
-    if let Input::Wheel { dx, dy, .. } = input {
-      return self.watched_wheel(controller, first, [*dx, *dy]).await;
+    if matches!(input, Input::Wheel { .. }) {
+      return self.watched_wheel(controller, input, first).await;
     }
     // An input from behind meanwhile takes the mouse's moves for no stray cursor.
     let _lent = borrow::Lent::new(input);
@@ -160,8 +173,9 @@ impl Windows {
       }
       Input::Click { button, count, .. } => {
         self.glide(controller, first, true).await;
+        let filling = self.filling(first).await;
         hand::move_to(first);
-        hand::click(*button, *count).await;
+        hand::click(*button, *count, filling).await;
       }
       Input::Drag { .. } => {
         self.glide(controller, first, true).await;
