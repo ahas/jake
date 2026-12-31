@@ -9,11 +9,12 @@ name = "jake"
 # project of its own by its `check` script.
 languages = ["cargo", "bun"]
 setup = ["export PATH=\"$HOME/.bun/bin:$PATH\" && bun install --frozen-lockfile"]
-# The tests run the Windows installer and scripts in pwsh, and make their certificates with openssl.
-programs = ["pwsh", "openssl"]
+# The tests run the Windows installer and scripts in pwsh, and make their certificates with openssl. The desktop
+# project compiles its Windows programs' name and icon with windres, which preprocesses them with MinGW's gcc.
+programs = ["pwsh", "openssl", "x86_64-w64-mingw32-windres"]
 # The desktop project's check lints its Windows half and builds against WebKitGTK.
 rust_targets = ["x86_64-pc-windows-gnu"]
-packages = ["libwebkit2gtk-4.1-dev"]
+packages = ["libwebkit2gtk-4.1-dev", "gcc-mingw-w64-x86-64"]
 
 [[test.tool]]
 url = "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.23.4/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz"
