@@ -885,7 +885,18 @@ async fn nothing_is_pressed_where_the_notice_cannot_show_over_the_window_brought
     assert!(!app.pc.held.load(Ordering::Relaxed), "{action}");
   }
 
+  // One brought forward earlier stays where a later `front` is refused before it moved anything.
+  app.pc.blinds_at_front.store(false, Ordering::Relaxed);
   app.pc.blind.store(false, Ordering::Relaxed);
+  assert_eq!(app.ask("a", json!([{ "kind": "front", "id": "one" }])).await["ok"], true);
+  app.pc.fronts.lock().unwrap().clear();
+  app.pc.blind.store(true, Ordering::Relaxed);
+  let refused = app.ask("a", json!([{ "kind": "front", "id": "two" }])).await;
+  assert_eq!(refused["code"], "notice-not-shown", "{refused}");
+  assert!(!app.pc.fronts.lock().unwrap().contains(&"a releases".to_owned()));
+
+  app.pc.blind.store(false, Ordering::Relaxed);
+  app.pc.blinds_at_front.store(true, Ordering::Relaxed);
   let mut stream = watch(&app, "a").await;
   let ended = heard(&mut stream).await;
   assert_eq!(ended["code"], "notice-not-shown", "{ended}");

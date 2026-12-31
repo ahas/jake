@@ -917,15 +917,18 @@ impl<P: Platform> Control<P> {
 
   async fn brought_forward(&self, controller: &Controller, window: &str) -> Result<(), Refusal> {
     let key = controller.key.as_str();
+    let moved = AtomicBool::new(false);
     let brought = async {
       self.platform.unminimize(window).await?;
+      moved.store(true, Ordering::Relaxed);
       self.platform.front(key, window).await?;
       // The window may have come up over the notice.
       self.platform.borrowing(controller, false).await
     };
     let done = self.with_hand(controller, brought).await;
-    // Without the notice nothing stays brought forward.
-    if done.as_ref().is_err_and(|refusal| refusal.code == Some(Code::NoticeNotShown)) {
+    // Without the notice, what this brought forward does not stay there.
+    let unshown = done.as_ref().is_err_and(|refusal| refusal.code == Some(Code::NoticeNotShown));
+    if unshown && moved.load(Ordering::Relaxed) {
       self.platform.release_front(key).await;
     }
     done
