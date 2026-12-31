@@ -916,11 +916,29 @@ impl<P: Platform> Control<P> {
   }
 
   async fn brought_forward(&self, controller: &Controller, window: &str) -> Result<(), Refusal> {
+    let key = controller.key.as_str();
     let brought = async {
       self.platform.unminimize(window).await?;
-      self.platform.front(controller.key.as_str(), window).await
+      self.platform.front(key, window).await?;
+      // The window may have come up over the notice.
+      self.platform.borrowing(controller, false).await
     };
-    self.with_hand(controller, brought).await
+    let done = self.with_hand(controller, brought).await;
+    // Without the notice nothing stays brought forward.
+    if done.as_ref().is_err_and(|refusal| refusal.code == Some(Code::NoticeNotShown)) {
+      self.platform.release_front(key).await;
+    }
+    done
+  }
+
+  // Resolves only where the borrowing notice went out of sight and cannot be put where it is seen again.
+  pub(crate) async fn notice_lost(&self, controller: &Controller, watching: bool) -> Refusal {
+    loop {
+      self.platform.hidden().await;
+      if self.platform.borrowing(controller, watching).await.is_err() {
+        return Refusal::coded(Code::NoticeNotShown, NOTICE_LOST);
+      }
+    }
   }
 
   // One action under the notice with the person's mouse and keyboard held, until Esc or the hold's time ends it.
@@ -944,16 +962,17 @@ impl<P: Platform> Control<P> {
       tokio::pin!(action);
       let done = tokio::select! {
         biased;
-        () = &mut taken_back => Err(TAKEN_BACK),
-        () = sleep(HOLD_MOST) => Err(HELD_OUT),
+        () = &mut taken_back => Err(interrupted(TAKEN_BACK)),
+        refusal = self.notice_lost(controller, false) => Err(refusal),
+        () = sleep(HOLD_MOST) => Err(interrupted(HELD_OUT)),
         done = &mut action => Ok(done),
       };
       // Halted while what was lent still stands: it lets go of the keys only once its engine has ended.
       match done {
         Ok(done) => done,
-        Err(why) => {
+        Err(refusal) => {
           self.platform.halt(controller.key.as_str()).await;
-          Err(interrupted(why))
+          Err(refusal)
         }
       }
     };
@@ -1216,6 +1235,8 @@ impl<P: Platform> Control<P> {
     let key = controller.key.as_str();
     let lent = async {
       self.platform.lend_front(key, window).await?;
+      // The window may have come up over the notice.
+      self.platform.borrowing(controller, false).await?;
       let watch = self.watched(key, window, input, judged).await;
       sent.store(true, Ordering::Relaxed);
       told.road = Some(Road::Real);
@@ -1332,6 +1353,11 @@ async fn timed<T>(segment: impl Future<Output = T>) -> (T, u64) {
 
 pub(crate) const TAKEN_BACK: &str = "The person took the mouse and keyboard back with Esc";
 pub(crate) const HELD_OUT: &str = "The mouse and keyboard went back to the person after ten seconds";
+
+const NOTICE_LOST: &str = "The notice that the mouse and keyboard are borrowed went out of sight and cannot be \
+                           shown again, so the borrowing ended; part of the action may have been done. Ask the \
+                           PC's owner to set the program that holds the screen to a borderless window or window \
+                           mode, then send this again.";
 
 // An action their taking back cut short.
 pub(crate) fn interrupted(why: &str) -> Refusal {

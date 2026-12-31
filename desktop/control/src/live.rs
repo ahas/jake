@@ -319,6 +319,9 @@ impl<P: Platform> Control<P> {
       }
     };
     tokio::select! {
+      biased;
+      // Only from here on is the notice that is up this watching's own.
+      refusal = self.notice_lost(&request.controller, true) => End::Barred(refusal),
       refusal = screen => End::Done(Err(refusal)),
       refusal = self.hands(request, watched, acts) => End::Done(Err(refusal)),
     }
@@ -341,6 +344,8 @@ impl<P: Platform> Control<P> {
     let held = self.platform.hold().await?;
     self.platform.unminimize(&window).await?;
     self.platform.front(key, &window).await?;
+    // The window may have come up over the notice.
+    self.platform.borrowing(controller, true).await?;
     drop(held);
     self.frame(request, watched).await?;
     watched.started.notify_one();
@@ -560,8 +565,8 @@ impl<P: Platform> Control<P> {
         Some(Err(refusal)) => {
           let lifted = self.lift(key, watched).await;
           watched.did(id, began, Some(refusal.clone()));
-          // A check is the person's to answer, so the watching ends at it.
-          if refusal.code == Some(Code::HumanCheck) {
+          // A check is the person's to answer, and with no notice to show nothing is watched.
+          if matches!(refusal.code, Some(Code::HumanCheck | Code::NoticeNotShown)) {
             return refusal;
           }
           if let Err(refusal) = lifted {
@@ -619,6 +624,7 @@ impl<P: Platform> Control<P> {
         self.hold(controller, &id)?;
         self.platform.unminimize(&id).await?;
         self.platform.front(key, &id).await?;
+        self.platform.borrowing(controller, true).await?;
         self.choose(key, &id, covers);
         Ok(())
       }

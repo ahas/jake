@@ -260,7 +260,8 @@ pub fn monitor_place(monitor: HMONITOR) -> Result<(u32, [i32; 2]), Refusal> {
   Ok((number(&monitors(), monitor), [info.rcMonitor.left, info.rcMonitor.top]))
 }
 
-fn monitors() -> Vec<HMONITOR> {
+/// The monitors, in the system's order.
+pub fn monitors() -> Vec<HMONITOR> {
   let mut monitors: Vec<HMONITOR> = Vec::new();
   unsafe {
     let into = (&raw mut monitors) as LPARAM;
@@ -499,6 +500,23 @@ fn file_description(path: &str) -> Option<String> {
 
 pub fn overlap(a: [i32; 4], b: [i32; 4]) -> bool {
   a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// Whether a window standing before this one lies over some of it.
+pub fn covered(hwnd: u64) -> bool {
+  let mut handles: Vec<u64> = Vec::new();
+  // The system lists the windows from the front one back.
+  unsafe { EnumWindows(Some(collect_window), (&raw mut handles) as LPARAM) };
+  let above = handles.into_iter().take_while(|&window| window != hwnd).map(|window| Seen {
+    visible: unsafe { IsWindowVisible(handle(window)) } != 0,
+    titled: false,
+    ours: process_of(window) == std::process::id(),
+    style: unsafe { GetWindowLongW(handle(window), GWL_EXSTYLE) } as u32,
+    cloaked: cloaked(handle(window)),
+    class: "",
+    bounds: frame(window),
+  });
+  crate::listed::hidden(frame(hwnd), above)
 }
 
 /// What an input into the window may change beside its picture, and whether another window lies over it.

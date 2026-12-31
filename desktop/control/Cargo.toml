@@ -39,6 +39,7 @@ windows = { version = "0.61", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-sys = { version = "0.61", features = [
+  "Wdk_Graphics_Direct3D",
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",

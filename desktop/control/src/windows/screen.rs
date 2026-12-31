@@ -73,6 +73,10 @@ pub enum Command {
     shown: oneshot::Sender<bool>,
   },
   Returned,
+  /// Whether the borrowing notice, where one is up, is still where the person sees it.
+  Noticed {
+    seen: oneshot::Sender<bool>,
+  },
   /// Show that the controller sees the screen.
   Seeing {
     key: String,
@@ -250,6 +254,9 @@ fn run(
             let _ = shown.send(panel.borrowing(&label, watching));
           }
           Command::Returned => panel.returned(),
+          Command::Noticed { seen } => {
+            let _ = seen.send(panel.noticed_in_sight());
+          }
           Command::Seeing { key, label, shown } => {
             let _ = shown.send(panel.seeing(key, &label));
           }

@@ -13,13 +13,14 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-  GetCursorPos, IsWindowVisible, KillTimer, LLMHF_INJECTED, MONITORINFOF_PRIMARY, SetTimer, WS_EX_LAYERED,
-  WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
+  GetCursorPos, GetForegroundWindow, IsWindowVisible, KillTimer, LLMHF_INJECTED, MONITORINFOF_PRIMARY,
+  SetTimer, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+  WindowFromPoint,
 };
 
 use super::borrow::{self, Act};
 use super::screen::{self, Window, scaled};
-use super::shared_folder;
+use super::{exclusive, shared_folder, windows};
 use crate::draw::{self, Theme};
 use crate::input::persons_own;
 use crate::panel::{Layout, Order, Press, Rect, Standing, borrowing, layout, seeing};
@@ -335,7 +336,7 @@ impl Panel {
     }
   }
 
-  /// Put the notice up over the monitor the person's pointer is on; whether it is on the screen.
+  /// Put the notice up where the person sees it; whether that could be done.
   pub fn borrowing(&mut self, label: &str, watching: bool) -> bool {
     let (words, hint) = borrowing(label, watching);
     let shown = notice(&words, hint, 0);
@@ -363,6 +364,11 @@ impl Panel {
 
   pub fn unseeing(&mut self, key: &str) {
     self.seen.retain(|(by, ..)| by != key);
+  }
+
+  /// Whether the borrowing notice, where one is up, is still in the person's sight.
+  pub fn noticed_in_sight(&self) -> bool {
+    self.notice.as_ref().is_none_or(in_sight)
   }
 
   /// Take the notice down, once it has been up long enough to be read.
@@ -396,15 +402,43 @@ impl Panel {
   }
 }
 
-// A notice at the top of the monitor the person's pointer is on, below `over` others; none where it is not on the
-// screen.
-fn notice(words: &str, hint: &str, over: i32) -> Option<Window> {
-  let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-  let window = Window::new(style)?;
+// Whether the person sees the notice: no program holds its monitor, it is on the screen and no window lies over
+// it.
+fn in_sight(window: &Window) -> bool {
+  let hwnd = window.handle() as usize as u64;
+  let shown = unsafe { IsWindowVisible(window.handle()) } != 0;
+  shown && !exclusive::held(windows::monitor_of(hwnd)) && !windows::covered(hwnd)
+}
+
+// The monitors in the order a notice is tried on them: that of a full-screen window in front, the pointer's,
+// then the rest.
+fn seats() -> Vec<HMONITOR> {
+  let front = unsafe { GetForegroundWindow() } as usize as u64;
+  let full = (front != 0 && windows::fills(front)).then(|| windows::monitor_of(front));
   let mut pointer = POINT { x: 0, y: 0 };
   unsafe { GetCursorPos(&mut pointer) };
-  let scale = screen::scale_at([pointer.x, pointer.y]);
-  let area = monitor_area(pointer);
+  let pointed = unsafe { MonitorFromPoint(pointer, MONITOR_DEFAULTTONEAREST) };
+  let mut seats = Vec::new();
+  for monitor in full.into_iter().chain([pointed]).chain(windows::monitors()) {
+    if !seats.contains(&monitor) {
+      seats.push(monitor);
+    }
+  }
+  seats
+}
+
+// A notice at the top of a monitor, below `over` others, on the first one where the person sees it; none where
+// none shows it. A held monitor is not drawn on, which could take it from the program.
+fn notice(words: &str, hint: &str, over: i32) -> Option<Window> {
+  let free = seats().into_iter().filter(|&monitor| !exclusive::held(monitor));
+  free.into_iter().find_map(|monitor| notice_on(monitor, words, hint, over))
+}
+
+fn notice_on(monitor: HMONITOR, words: &str, hint: &str, over: i32) -> Option<Window> {
+  let style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+  let window = Window::new(style)?;
+  let scale = screen::scale_of(monitor);
+  let area = work_area(monitor);
   let picture = draw::notice(words, hint, scale, &screen::Gdi)?;
   let [width, height] = [picture.width() as i32, picture.height() as i32];
   let edge = scaled(EDGE, scale);
@@ -413,8 +447,8 @@ fn notice(words: &str, hint: &str, over: i32) -> Option<Window> {
     return None;
   }
   window.place([corner[0], corner[1], width, height]);
-  let shown = unsafe { DwmFlush() } == 0 && unsafe { IsWindowVisible(window.handle()) } != 0;
-  shown.then_some(window)
+  let drawn = unsafe { DwmFlush() } == 0;
+  (drawn && in_sight(&window)).then_some(window)
 }
 
 fn under([x, y]: [i32; 2]) -> HWND {
@@ -481,9 +515,13 @@ fn monitors() -> Vec<Monitor> {
 }
 
 fn monitor_area(at: POINT) -> [i32; 4] {
+  work_area(unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn work_area(monitor: HMONITOR) -> [i32; 4] {
   let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
   info.cbSize = size_of::<MONITORINFO>() as u32;
-  unsafe { GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mut info) };
+  unsafe { GetMonitorInfoW(monitor, &mut info) };
   let area = info.rcWork;
   [area.left, area.top, area.right, area.bottom]
 }

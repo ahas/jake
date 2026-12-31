@@ -5,6 +5,7 @@ mod borrow;
 mod browser;
 mod capture;
 mod engine;
+mod exclusive;
 mod folder;
 mod hand;
 mod host;
@@ -66,6 +67,8 @@ const DESK_POLL: Duration = Duration::from_millis(100);
 const RESTORE_MOST: Duration = Duration::from_secs(2);
 /// How long a cursor's move and the borrowing notice are waited for.
 const DRAWN_MOST: Duration = Duration::from_secs(1);
+/// How often the borrowing notice is looked at while it stands.
+const NOTICE_POLL: Duration = Duration::from_millis(200);
 /// The key of the engine that reads a window to judge it: the app's own, so no controller's controls are
 /// numbered anew. No controller's key holds a NUL.
 const JUDGE: &str = "\0judge";
@@ -1023,6 +1026,15 @@ impl Hands for Windows {
   }
 }
 
+// The refusal where no monitor can show the person the notice.
+fn unnoticed(notice: &str, undone: &str) -> Refusal {
+  let message = format!(
+    "A program holds the screen to itself or covers the notice {notice}, so it cannot be shown and {undone}. Ask \
+     the PC's owner to set that program to a borderless window or window mode, then send this again."
+  );
+  Refusal::coded(Code::NoticeNotShown, message)
+}
+
 impl Cursors for Windows {
   fn join(&self, controller: &Controller, window: &str) {
     let Ok((hwnd, _)) = windows::parse(window) else {
@@ -1070,7 +1082,6 @@ impl Cursors for Windows {
 
   // Nothing is borrowed before the person can see that it is.
   async fn borrowing(&self, controller: &Controller, watching: bool) -> Result<(), Refusal> {
-    borrow::refuse_on_full_screen("that the mouse and keyboard are borrowed")?;
     let (shown, on_screen) = oneshot::channel();
     let label = controller.label.clone();
     self.screen.send(screen::Command::Borrowing {
@@ -1083,8 +1094,19 @@ impl Cursors for Windows {
     }
     // One that comes up late is taken down again.
     self.screen.send(screen::Command::Returned);
-    let message = "The notice that the mouse and keyboard are borrowed could not be shown.";
-    Err(Refusal::coded(Code::NoticeNotShown, message))
+    Err(unnoticed("that the mouse and keyboard are borrowed", "nothing was pressed"))
+  }
+
+  async fn hidden(&self) {
+    loop {
+      sleep(NOTICE_POLL).await;
+      let (seen, answered) = oneshot::channel();
+      self.screen.send(screen::Command::Noticed { seen });
+      // A drawing thread that does not answer can show nothing either.
+      if !matches!(timeout(DRAWN_MOST, answered).await, Ok(Ok(true))) {
+        return;
+      }
+    }
   }
 
   fn returned(&self) {
@@ -1092,15 +1114,13 @@ impl Cursors for Windows {
   }
 
   async fn watching(&self, controller: &Controller) -> Result<(), Refusal> {
-    borrow::refuse_on_full_screen("that the screen is seen")?;
     let (shown, on_screen) = oneshot::channel();
     let (key, label) = (controller.key.clone(), controller.label.clone());
     self.screen.send(screen::Command::Seeing { key, label, shown });
     if matches!(timeout(DRAWN_MOST, on_screen).await, Ok(Ok(true))) {
       return Ok(());
     }
-    let message = "The notice that the screen is seen could not be shown.";
-    Err(Refusal::coded(Code::NoticeNotShown, message))
+    Err(unnoticed("that the screen is seen", "nothing of it was sent"))
   }
 
   fn unwatched(&self, controller: &str) {

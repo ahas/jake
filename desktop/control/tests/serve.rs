@@ -56,6 +56,10 @@ struct Pc {
   blind: Arc<AtomicBool>,
   /// Whether every window fills its monitor.
   full: Arc<AtomicBool>,
+  /// Told as the borrowing notice goes out of sight.
+  notice_gone: Arc<Notify>,
+  /// Whether the notice cannot be shown once a window came to the front.
+  blinds_at_front: Arc<AtomicBool>,
   /// Whether no window comes to the front.
   stuck: Arc<AtomicBool>,
   /// Whether an input from behind works a control itself.
@@ -308,6 +312,9 @@ impl Hands for Pc {
 
   async fn front(&self, key: &str, window: &str) -> Result<(), Refusal> {
     self.moved_windows.lock().unwrap().push(format!("{key} fronts {window}"));
+    if self.blinds_at_front.load(Ordering::Relaxed) {
+      self.blind.store(true, Ordering::Relaxed);
+    }
     match self.stuck.load(Ordering::Relaxed) {
       true => Err(Refusal::coded(Code::Covered, "stuck")),
       false => Ok(()),
@@ -399,6 +406,10 @@ impl Cursors for Pc {
 
   fn returned(&self) {
     self.note("returned".into());
+  }
+
+  fn hidden(&self) -> impl Future<Output = ()> + Send {
+    self.notice_gone.notified()
   }
 
   async fn watching(&self, controller: &Controller) -> Result<(), Refusal> {
@@ -852,6 +863,63 @@ async fn a_window_moves_neither_way_when_another_has_it_nor_goes_back_once_the_p
   let fronted = app.ask("a", json!([{ "kind": "front", "id": "one" }])).await;
   assert_eq!((&fronted["ok"], &fronted["window"]["id"]), (&json!(true), &json!("one")), "{fronted}");
   assert_eq!(*app.pc.moved_windows.lock().unwrap(), ["a lowers game", "a fronts one"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_is_pressed_where_the_notice_cannot_show_over_the_window_brought_forward() {
+  let app = app_on(kept("notice-front"));
+  app.pc.blinds_at_front.store(true, Ordering::Relaxed);
+  for (action, back) in [
+    (json!({ "kind": "type", "text": "real" }), "a settles held"),
+    (json!({ "kind": "front", "id": "one" }), "a releases"),
+  ] {
+    app.pc.blind.store(false, Ordering::Relaxed);
+    app.pc.fronts.lock().unwrap().clear();
+    let (answer, did) = tried(&app, "one", action.clone()).await;
+    assert_eq!(
+      (&answer["code"], did),
+      (&json!("notice-not-shown"), vec!["returned".to_owned()]),
+      "{action}"
+    );
+    assert!(app.pc.fronts.lock().unwrap().iter().any(|front| front == back), "{action}");
+    assert!(!app.pc.held.load(Ordering::Relaxed), "{action}");
+  }
+
+  app.pc.blind.store(false, Ordering::Relaxed);
+  let mut stream = watch(&app, "a").await;
+  let ended = heard(&mut stream).await;
+  assert_eq!(ended["code"], "notice-not-shown", "{ended}");
+  assert!(!app.pc.held.load(Ordering::Relaxed));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_borrowing_goes_on_while_its_notice_can_be_put_back_in_sight_and_ends_where_it_cannot() {
+  let app = app_on(kept("notice-lost"));
+  let second = Duration::from_secs(1);
+  let borrowing = app.send(request("a", typing("one", &["real-hang"]))).await;
+  app.pc.until("a borrows").await;
+  app.pc.notice_gone.notify_waiters();
+  tokio::time::sleep(second).await;
+  assert_eq!(app.pc.did(), ["a borrows"]);
+  assert!(app.pc.held.load(Ordering::Relaxed));
+  app.pc.blind.store(true, Ordering::Relaxed);
+  app.pc.notice_gone.notify_waiters();
+  assert_eq!(answer(borrowing).await["code"], "notice-not-shown");
+  assert_eq!(app.pc.did(), ["a borrows", "a halted", "returned"]);
+  assert!(!app.pc.held.load(Ordering::Relaxed));
+
+  app.pc.blind.store(false, Ordering::Relaxed);
+  app.ask("a", json!([{ "kind": "done" }])).await;
+  let mut stream = watch(&app, "b").await;
+  heard(&mut stream).await;
+  app.pc.notice_gone.notify_waiters();
+  act(&mut stream, 1, stroke(&[[10, 10], [20, 10]], true)).await;
+  assert!(did(&mut stream).await["code"].is_null());
+  app.pc.blind.store(true, Ordering::Relaxed);
+  app.pc.notice_gone.notify_waiters();
+  assert_eq!(last(&mut stream).await["code"], "notice-not-shown");
+  assert!(!app.pc.down.load(Ordering::Relaxed) && !app.pc.held.load(Ordering::Relaxed));
+  assert!(app.pc.fronts.lock().unwrap().contains(&"b releases".to_owned()));
 }
 
 #[tokio::test(start_paused = true)]

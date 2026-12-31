@@ -9,6 +9,8 @@ use crate::level::Bar;
 /// The extended styles the rule reads, as Windows numbers them.
 const TOOL_WINDOW: u32 = 0x80;
 const CLICK_THROUGH: u32 = 0x20;
+/// What asking who holds a monitor's picture answers besides success where no program holds it.
+const PRESENT_UNOCCLUDED: i32 = 0xc01e_000c_u32 as i32;
 /// The window styles of a maximized window and of one with a title bar.
 const MAXIMIZED: u32 = 0x0100_0000;
 const CAPTION: u32 = 0x00c0_0000;
@@ -127,6 +129,24 @@ pub fn listed(seen: Seen<'_>, monitor: [i32; 4]) -> Option<Listed> {
 
 fn covers([left, top, right, bottom]: [i32; 4], monitor: [i32; 4]) -> bool {
   left <= monitor[0] && top <= monitor[1] && right >= monitor[2] && bottom >= monitor[3]
+}
+
+/// Whether the answer to asking who holds a monitor's picture says a program holds it to itself; any answer but
+/// the two that say it is free counts as held.
+pub fn exclusive(status: i32) -> bool {
+  status != 0 && status != PRESENT_UNOCCLUDED
+}
+
+/// Whether any of the windows standing `above` a notice hides some of its `place`. This program's own, one not
+/// shown and one the mouse goes through hide nothing.
+pub fn hidden<'a>(place: [i32; 4], above: impl IntoIterator<Item = Seen<'a>>) -> bool {
+  let [left, top, right, bottom] = place;
+  above.into_iter().any(|window| {
+    let [from, high, to, low] = window.bounds;
+    let shown = window.visible && !window.cloaked && !window.ours;
+    let solid = window.style & CLICK_THROUGH == 0;
+    shown && solid && from < right && left < to && high < bottom && top < low
+  })
 }
 
 /// Whether a window of this class, style and bounds fills `monitor`, as a program does full screen. A maximized
@@ -272,6 +292,56 @@ pub fn stays(popup: bool, stood: Duration, pressed: bool) -> bool {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn a_monitor_is_held_unless_the_system_answers_that_it_is_free() {
+    for (status, held) in [
+      (0, false),
+      (PRESENT_UNOCCLUDED, false),
+      // Occluded, and an error of any other kind.
+      (0xc01e_0006_u32 as i32, true),
+      (0xc000_000d_u32 as i32, true),
+    ] {
+      assert_eq!(exclusive(status), held, "{status:#x}");
+    }
+  }
+
+  #[test]
+  fn a_notice_is_hidden_by_a_window_over_it_and_not_by_one_beside_it_or_that_the_mouse_goes_through() {
+    let notice = [800, 8, 1120, 68];
+    let over = Seen {
+      visible: true,
+      titled: false,
+      ours: false,
+      style: 0,
+      cloaked: false,
+      class: "Game",
+      bounds: [0, 0, 1920, 1080],
+    };
+    let hides = |window| hidden(notice, [window]);
+    assert!(hides(over));
+    for window in [
+      Seen {
+        bounds: [0, 68, 1920, 1080],
+        ..over
+      },
+      Seen {
+        style: CLICK_THROUGH,
+        ..over
+      },
+      Seen {
+        visible: false,
+        ..over
+      },
+      Seen {
+        cloaked: true,
+        ..over
+      },
+      Seen { ours: true, ..over },
+    ] {
+      assert!(!hides(window), "{window:?}");
+    }
+  }
 
   #[test]
   fn a_press_reaches_the_owning_window_and_never_ours_or_an_elevated_one() {

@@ -20,7 +20,6 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
   MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput, VK_LBUTTON,
   VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1,
 };
-use windows_sys::Win32::UI::Shell::{QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
   CallNextHookEx, EVENT_SYSTEM_FOREGROUND, GA_ROOT, GetAncestor, GetCursorPos, GetForegroundWindow,
   GetMessageW, GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_UP, LLMHF_INJECTED, MSG,
@@ -441,18 +440,6 @@ pub fn chose_last(hwnd: u64) -> bool {
 /// Resolves where Esc takes a hold back, listening from this call on.
 pub fn taken_back() -> impl Future<Output = ()> + Send {
   TAKEN_BACK.notified()
-}
-
-/// A full-screen game draws over everything, a notice included, so nothing is borrowed or seen under it; `notice`
-/// says what would be hidden.
-pub fn refuse_on_full_screen(notice: &str) -> Result<(), Refusal> {
-  let mut state = 0;
-  let asked = unsafe { SHQueryUserNotificationState(&mut state) };
-  if asked == 0 && state != QUNS_RUNNING_D3D_FULL_SCREEN {
-    return Ok(());
-  }
-  let message = format!("A full-screen program would hide the notice {notice}.");
-  Err(Refusal::coded(Code::NoticeNotShown, message))
 }
 
 fn send(input: INPUT) {

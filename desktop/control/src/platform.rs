@@ -268,7 +268,7 @@ pub trait Cursors {
   fn leave(&self, controller: &str);
 
   /// Show that the real mouse and keyboard are borrowed, and where `watching` that the screen is seen too;
-  /// answers once the notice is on the screen.
+  /// answers once the notice is where the person sees it. Asked again, it is put there anew.
   fn borrowing(
     &self,
     controller: &Controller,
@@ -277,6 +277,9 @@ pub trait Cursors {
 
   /// Take the borrowing notice down.
   fn returned(&self);
+
+  /// Resolves once the borrowing notice that is up is out of the person's sight; never while none is up.
+  fn hidden(&self) -> impl Future<Output = ()> + Send;
 
   /// Show that the controller sees the screen while nothing is borrowed; answers once the notice is on the
   /// screen, where it stands beside any other until `unwatched`.
@@ -460,6 +463,10 @@ impl Cursors for Unsupported {
   }
 
   fn returned(&self) {}
+
+  async fn hidden(&self) {
+    std::future::pending().await
+  }
 
   async fn watching(&self, _: &Controller) -> Result<(), Refusal> {
     Err(unsupported())

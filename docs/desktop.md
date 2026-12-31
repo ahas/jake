@@ -539,10 +539,15 @@ implements and the rules every system shares; Windows is the one implemented, an
   hooks that hear them are set anew at each hold, and again once the window is in front, ahead of any a program
   set since. A second process of the program lets go of the keys and buttons it holds down where it dies holding
   them. The
-  notice is on screen first and says that Esc takes the input back, and stays at least a second; nothing is
-  borrowed where it cannot be shown, a full-screen program among the reasons. The window is brought to the
-  front, the input made and the cursor put back before the hold ends; one that will not come to the front is
-  refused as `covered`.
+  notice is on screen first and says that Esc takes the input back, and stays at least a second. The window is
+  brought to the front, the input made and the cursor put back before the hold ends; one that will not come to
+  the front is refused as `covered`.
+- **The notice stands where the person sees it,** else nothing is borrowed or seen, answered `notice-not-shown`
+  with what to ask of the PC's owner. It goes to the monitor of a full-screen window in front, else the
+  pointer's, else another, and never to one a program holds to itself, which the system is asked of each. It is
+  seen where no window other than this program's lies over it, one the mouse goes through apart. A borrowing's
+  notice is asked for again once the window is in front, and is looked at every 200 ms while it stands: out of
+  sight, it is put up again, and the action or the live call ends where that cannot be done.
 - **The window the person chose comes back in front** once a real input is done, before the hold ends, after
   `open`, and after a window of the program a controller opened or worked put itself forward; one that comes
   forward late is given back as the next call starts. It is the window they had before, or the one they chose
