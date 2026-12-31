@@ -11,6 +11,19 @@ languages = ["cargo", "bun"]
 setup = ["export PATH=\"$HOME/.bun/bin:$PATH\" && bun install --frozen-lockfile"]
 # The tests run the Windows installer and scripts in pwsh, and make their certificates with openssl.
 programs = ["pwsh", "openssl"]
+# The desktop project's check lints its Windows half and builds against WebKitGTK.
+rust_targets = ["x86_64-pc-windows-gnu"]
+packages = ["libwebkit2gtk-4.1-dev"]
+
+[[test.tool]]
+url = "https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.23.4/cargo-zigbuild-x86_64-unknown-linux-gnu.tar.xz"
+sha256 = "6b69963040818ca1ef573d8135a95aa902e17cf7f873c32c6426642dadfe7f59"
+programs = { cargo-zigbuild = "cargo-zigbuild-x86_64-unknown-linux-gnu/cargo-zigbuild" }
+
+[[test.tool]]
+url = "https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz"
+sha256 = "70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00"
+programs = { zig = "zig-x86_64-linux-0.16.0/zig" }
 
 [projects]
 discover = false
