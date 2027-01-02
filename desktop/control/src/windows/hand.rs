@@ -207,7 +207,9 @@ fn shortcut_keys(chord: &Chord, layout: usize) -> Result<Vec<Owed>, Refusal> {
   }
   let unknown = || Refusal::plain(format!("No key of the window's keyboard makes {}.", chord.key));
   let one = chord.key.chars().next().ok_or_else(unknown)?;
-  match stroke_on(one, layout) {
+  // A dead key is pressed as the key it is: only text has to get its character from it.
+  let scan = |unit| unsafe { VkKeyScanExW(unit, layout as HKL) };
+  match stroke_of(one, scan, |_, _| false) {
     Stroke::Key { held: more, key } => {
       for one in more {
         if !held.contains(&one) {

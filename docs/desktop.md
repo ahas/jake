@@ -531,7 +531,8 @@ implements and the rules every system shares; Windows is the one implemented, an
   itself never takes them from its message queue. Each character is the keys the window's keyboard layout makes it
   of, sent by scan code (the number pad's by virtual key), held 50 ms and let go as long, with nothing waited for
   to have read it; a line break is Enter and a tab is Tab. A character the layout makes with no such keys goes as
-  a Unicode packet, which a program reading keys alone does not get. Caps Lock and the input method's own script
+  a Unicode packet, which a program reading keys alone does not get; a shortcut presses a dead key as the key it
+  is. Caps Lock and the input method's own script
   are off while text is typed and restored after. Typing stops where the window leaves the front. A long text goes
   in parts of 50 characters, each one borrowing, and a refusal part way says how much went in; a live call's text
   is not parted. In every other window the driver types, and a shortcut the driver answers as inserted but not
