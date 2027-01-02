@@ -337,8 +337,10 @@ mod tests {
     assert_eq!(of('\t'), key(&[], 0x09));
     assert_eq!(of('^'), Stroke::Units(vec![0x5e]));
     assert_eq!(of('~'), Stroke::Units(vec![0x7e]));
-    assert_eq!(of('\u{d55c}'), Stroke::Units(vec![0xd55c]));
-    assert_eq!(of('\u{1f600}'), Stroke::Units(vec![0xd83d, 0xde00]));
+    // A Hangul syllable and a character beyond the first plane, named by their code points.
+    let point = |point| char::from_u32(point).unwrap();
+    assert_eq!(of(point(0xd55c)), Stroke::Units(vec![0xd55c]));
+    assert_eq!(of(point(0x1f600)), Stroke::Units(vec![0xd83d, 0xde00]));
   }
 
   #[test]
