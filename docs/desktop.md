@@ -524,10 +524,18 @@ implements and the rules every system shares; Windows is the one implemented, an
 - **A window that fills its monitor** takes text, shortcuts, a click or drag at a point and a stroke from the real
   mouse and keyboard from the first, and a wheel with them, where it reports no control and shows no web page, or
   does not read. It is one whose frame covers the whole monitor, a maximized window with a title bar apart,
-  whatever program it is of. A key of a name, a letter or a digit is then held 50 ms, its scan code sent with it,
-  and pressed only while the window is in front; a character whose key depends on the keyboard's layout goes as
-  the driver sends it. A click there waits 50 ms before and during each press, a drag as long before its press and
-  before it moves, and the wheel is turned a notch at a time.
+  whatever program it is of. A click there waits 50 ms before and during each press, a drag as long before its
+  press and before it moves, and the wheel is turned a notch at a time.
+- **Text and shortcuts are typed key by key** where the real keyboard goes to a window that reports no control and
+  shows no web page, or does not read, and to one that fills its monitor, since a program that reads the keyboard
+  itself never takes them from its message queue. Each character is the keys the window's keyboard layout makes it
+  of, sent by scan code (the number pad's by virtual key), held 50 ms and let go as long, with nothing waited for
+  to have read it; a line break is Enter and a tab is Tab. A character the layout makes with no such keys goes as
+  a Unicode packet, which a program reading keys alone does not get. Caps Lock and the input method's own script
+  are off while text is typed and restored after. Typing stops where the window leaves the front. A long text goes
+  in parts of 50 characters, each one borrowing, and a refusal part way says how much went in; a live call's text
+  is not parted. In every other window the driver types, and a shortcut the driver answers as inserted but not
+  confirmed read is taken as sent.
 - **The number pad's keys** are `numpad0` to `numpad9`, `multiply`, `add`, `subtract`, `decimal`, `divide` (each
   of the last five also with `numpad` before it) and `numpadenter`. In any window they go from the real keyboard,
   since the driver knows no name for them.

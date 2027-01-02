@@ -135,6 +135,12 @@ pub fn unperformed(failure: Failure) -> Unperformed {
   }
 }
 
+/// Whether the engine's word on a pressed key is that it went in whole and only its reading went unconfirmed,
+/// as with a program that reads the keyboard itself.
+pub fn already_in(failure: &Failure) -> bool {
+  failure.code() == Some("input_delivery_stalled")
+}
+
 /// How the engine says an input went: the paths of the system's interfaces for programs work a control, and
 /// every other one, or none named, posts the input to the window.
 pub fn sent(path: Option<&str>) -> Sent {
@@ -494,6 +500,20 @@ mod tests {
       message: "UIPI: run the daemon as administrator".into(),
     });
     assert_eq!((refusal.code, refusal.message.as_str()), (Some(Code::Elevated), level::BLOCKED));
+  }
+
+  #[test]
+  fn only_a_key_that_went_in_whole_is_not_taken_for_a_failure() {
+    let said = |code: &str| {
+      already_in(&Failure {
+        structured: json!({ "code": code }),
+        message: String::new(),
+      })
+    };
+    assert!(said("input_delivery_stalled"));
+    for code in ["text_delivery_stalled", "foreground_unavailable", "foreground_changed"] {
+      assert!(!said(code), "{code}");
+    }
   }
 
   #[test]

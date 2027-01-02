@@ -56,6 +56,9 @@ struct Pc {
   blind: Arc<AtomicBool>,
   /// Whether every window fills its monitor.
   full: Arc<AtomicBool>,
+  /// The texts borrowed for, each with how it was typed, and the borrowing of them the person takes back.
+  typed: Arc<Mutex<Vec<(&'static str, String)>>>,
+  takes_back_at: Arc<AtomicUsize>,
   /// Told as the borrowing notice goes out of sight.
   notice_gone: Arc<Notify>,
   /// Whether the notice cannot be shown once a window came to the front.
@@ -330,8 +333,16 @@ impl Hands for Pc {
     Ok(())
   }
 
-  async fn borrow(&self, key: &str, _: &str, input: &Input) -> Result<(), Refusal> {
+  async fn borrow(&self, key: &str, _: &str, input: &Input, direct: bool) -> Result<(), Refusal> {
     assert!(self.held.load(Ordering::Relaxed), "borrowed without a hold");
+    if let Input::Type { text } = input {
+      let how = if direct { "keys" } else { "engine" };
+      self.typed.lock().unwrap().push((how, text.clone()));
+      if self.takes_back_at.load(Ordering::Relaxed) == self.typed.lock().unwrap().len() {
+        self.person.notify_one();
+        std::future::pending::<()>().await;
+      }
+    }
     self.note(format!("{key} borrows"));
     let held = matches!(input, Input::Stroke { .. });
     if held || matches!(input, Input::Type { text } if text == "real-hang") {
@@ -803,6 +814,44 @@ async fn a_full_screen_program_without_controls_takes_the_real_mouse_and_keyboar
     assert_eq!(tried(&app, window, inputs[4].clone()).await.1, ["a turns"], "{window}");
     app.ask("a", json!([{ "kind": "done" }])).await;
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_a_window_that_may_read_the_keyboard_itself_is_typed_to_key_by_key() {
+  let app = app_on(kept("keyed"));
+  app.pc.deaf.store(true, Ordering::Relaxed);
+  app.ask("a", typing("game", &["unseen"])).await;
+  app.ask("a", json!([{ "kind": "done" }])).await;
+  app.ask("a", typing("one", &["real"])).await;
+  let how: Vec<_> = app.pc.typed.lock().unwrap().iter().map(|(how, _)| *how).collect();
+  assert_eq!(how, ["keys", "engine"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_text_typed_key_by_key_goes_in_parts_each_given_back() {
+  let app = app_on(kept("parts"));
+  app.pc.full.store(true, Ordering::Relaxed);
+  let long: String = ('a'..='z').cycle().take(120).collect();
+  let typed = || app.pc.typed.lock().unwrap().iter().map(|(_, text)| text.clone()).collect::<Vec<_>>();
+  let (answer, did) = tried(&app, "game", json!({ "kind": "type", "text": long })).await;
+  assert_eq!(answer["ok"], true, "{answer}");
+  assert_eq!(typed().iter().map(String::len).collect::<Vec<_>>(), [50, 50, 20]);
+  assert_eq!(typed().concat(), long);
+  assert_eq!(did, ["a borrows", "returned"].repeat(3));
+
+  // Esc in the second part stops the rest, and the answer says how much is in.
+  app.pc.typed.lock().unwrap().clear();
+  app.pc.takes_back_at.store(2, Ordering::Relaxed);
+  let (answer, _) = tried(&app, "game", json!({ "kind": "type", "text": long })).await;
+  assert_eq!(answer["code"], "person-active", "{answer}");
+  assert!(answer.to_string().contains("first 50 characters"), "{answer}");
+  assert_eq!(typed().len(), 2);
+
+  // What is refused before any typing claims nothing went in.
+  app.pc.stuck.store(true, Ordering::Relaxed);
+  let (answer, _) = tried(&app, "game", json!({ "kind": "type", "text": long })).await;
+  assert_eq!(answer["code"], "covered", "{answer}");
+  assert!(!answer.to_string().contains("gone in"), "{answer}");
 }
 
 #[tokio::test(start_paused = true)]

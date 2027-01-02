@@ -988,7 +988,13 @@ impl Hands for Windows {
     Ok(())
   }
 
-  async fn borrow(&self, controller: &str, window: &str, input: &Input) -> Result<(), Refusal> {
+  async fn borrow(
+    &self,
+    controller: &str,
+    window: &str,
+    input: &Input,
+    direct: bool,
+  ) -> Result<(), Refusal> {
     let open = input::target(window)?;
     self.drop_kept(window);
     // A program can set a hook of its own as it comes to the front.
@@ -996,8 +1002,8 @@ impl Hands for Windows {
     // Dropped last, after the engine that types for it.
     let _lent = borrow::Lent::new(input).returning();
     let done = match input {
-      Input::Type { text } => self.type_real(controller, &open, text).await,
-      Input::Keys { keys } => self.press_real(controller, &open, keys).await,
+      Input::Type { text } => self.type_real(controller, &open, text, direct).await,
+      Input::Keys { keys } => self.press_real(controller, &open, keys, direct).await,
       Input::Stroke { .. } => self.stroke(controller, &open, input).await,
       Input::Wheel { .. } => self.roll_real(controller, &open, input).await,
       _ => self.point(controller, &open, input, "foreground").await.map(drop),

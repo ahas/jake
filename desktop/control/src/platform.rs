@@ -227,12 +227,14 @@ pub trait Hands {
   /// Send the window behind the others, without giving it the keyboard.
   fn back(&self, controller: &str, window: &str) -> impl Future<Output = Result<(), Refusal>> + Send;
 
-  /// Carry `input` out with the real mouse and keyboard.
+  /// Carry `input` out with the real mouse and keyboard. With `direct`, text and shortcuts go in as keys nothing
+  /// waits for the window to read, for a program that reads the keyboard itself.
   fn borrow(
     &self,
     controller: &str,
     window: &str,
     input: &Input,
+    direct: bool,
   ) -> impl Future<Output = Result<(), Refusal>> + Send;
 
   /// Carry `input` out with the real mouse and keyboard at its points of the desktop, whatever window is there,
@@ -436,7 +438,7 @@ impl Hands for Unsupported {
     Err(unsupported())
   }
 
-  async fn borrow(&self, _: &str, _: &str, _: &Input) -> Result<(), Refusal> {
+  async fn borrow(&self, _: &str, _: &str, _: &Input, _: bool) -> Result<(), Refusal> {
     Err(unsupported())
   }
 

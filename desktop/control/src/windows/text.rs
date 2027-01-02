@@ -3,13 +3,12 @@
 
 use serde_json::{Value, json};
 
-use super::{JUDGE, Windows, hand, input, locked, windows};
+use super::{JUDGE, Windows, hand, locked, windows};
 use crate::controls::empty_field;
-use crate::input::{Failure, unperformed};
+use crate::input::{Failure, already_in, unperformed};
 use crate::open::is_browser;
 use crate::platform::{Refusal, Unperformed};
 use crate::text::{chord, key, page_events, pieces};
-use crate::wire::Code;
 
 impl Windows {
   async fn call(
@@ -140,12 +139,17 @@ impl Windows {
     self.call(controller, open, "press_key", "background", args).await.map_err(unperformed)
   }
 
+  // With `direct` the keys go from here, else the engine types and waits for the window to read them.
   pub(super) async fn type_real(
     &self,
     controller: &str,
     open: &windows::Open,
     text: &str,
+    direct: bool,
   ) -> Result<(), Unperformed> {
+    if direct {
+      return hand::type_text(open.hwnd, text).await.map_err(Unperformed::Refused);
+    }
     for piece in pieces(text) {
       let args = json!({ "text": piece, "literal": true });
       self
@@ -161,21 +165,17 @@ impl Windows {
     controller: &str,
     open: &windows::Open,
     keys: &[String],
+    direct: bool,
   ) -> Result<(), Unperformed> {
     let chord = chord(keys).map_err(Unperformed::Refused)?;
-    // A character's key that the keyboard's layout settles is left to the engine.
-    if let Some(main) = key(&chord.key)
-      && (main.numpad || windows::fills(open.hwnd))
-    {
-      if !input::in_front(open.hwnd) {
-        let message = "The window is not in front, so no key was pressed.";
-        return Err(Unperformed::Refused(Refusal::coded(Code::Covered, message)));
-      }
-      let held = chord.modifiers.iter().filter_map(|name| key(name));
-      hand::press(&held.chain([main]).collect::<Vec<_>>()).await;
-      return Ok(());
+    // The engine knows no name of the number pad's.
+    if direct || key(&chord.key).is_some_and(|key| key.numpad) {
+      return hand::shortcut(open.hwnd, &chord).await.map_err(Unperformed::Refused);
     }
     let args = json!({ "key": chord.key, "modifiers": chord.modifiers });
-    self.call(controller, open, "press_key", "foreground", args).await.map_err(unperformed)
+    match self.call(controller, open, "press_key", "foreground", args).await {
+      Err(failure) if !already_in(&failure) => Err(unperformed(failure)),
+      _ => Ok(()),
+    }
   }
 }

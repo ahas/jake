@@ -8,11 +8,65 @@ use crate::platform::Refusal;
 /// The characters typed in one go: a cut takes hold between two pieces.
 const PIECE: usize = 100;
 
-/// The text in composed characters, so Korean goes in as syllables and no input method is touched, cut into
-/// pieces.
+/// The text in composed characters, so Korean goes in as syllables, with one kind of line break.
+pub fn composed(text: &str) -> String {
+  text.replace("\r\n", "\n").nfc().collect()
+}
+
+/// The composed text cut into pieces of at most `most` characters.
+pub fn pieces_of(text: &str, most: usize) -> Vec<String> {
+  let composed: Vec<char> = composed(text).chars().collect();
+  composed.chunks(most).map(|piece| piece.iter().collect()).collect()
+}
+
+/// The pieces a window takes whole.
 pub fn pieces(text: &str) -> Vec<String> {
-  let composed: Vec<char> = text.replace("\r\n", "\n").nfc().collect();
-  composed.chunks(PIECE).map(|piece| piece.iter().collect()).collect()
+  pieces_of(text, PIECE)
+}
+
+const SHIFT: u8 = 1;
+const CTRL: u8 = 2;
+const ALT: u8 = 4;
+
+/// One character as the real keyboard makes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stroke {
+  /// A key pressed with the keys in `held` down.
+  Key { held: Vec<Key>, key: Key },
+  /// A character no key of the layout makes, as its UTF-16 units.
+  Units(Vec<u16>),
+}
+
+/// The keys that type `one` on a layout: `scan` answers as `VkKeyScanExW` does, the virtual key in the low byte
+/// and the held modifiers in the high one, -1 where no key makes the character; `dead` tells whether that key
+/// so held only waits for the next one.
+pub fn stroke_of(one: char, scan: impl Fn(u16) -> i16, dead: impl Fn(u16, u8) -> bool) -> Stroke {
+  let pressed = |code| Stroke::Key {
+    held: Vec::new(),
+    key: main(code),
+  };
+  let mut units = [0; 2];
+  let units = one.encode_utf16(&mut units);
+  match one {
+    // Asked of the layout, a line break is Ctrl+Enter and another control character a shortcut.
+    '\n' | '\r' => return pressed(0x0d),
+    '\t' => return pressed(0x09),
+    _ if one.is_control() => return Stroke::Units(units.to_vec()),
+    _ => {}
+  }
+  let found = match *units {
+    [unit] => scan(unit),
+    _ => -1,
+  };
+  let [code, state] = found.to_le_bytes();
+  if found == -1 || state & !(SHIFT | CTRL | ALT) != 0 || dead(u16::from(code), state) {
+    return Stroke::Units(units.to_vec());
+  }
+  let held = [(SHIFT, 0x10), (CTRL, 0x11), (ALT, 0x12)];
+  Stroke::Key {
+    held: held.iter().filter(|(bit, _)| state & bit != 0).map(|(_, code)| main(*code)).collect(),
+    key: main(u16::from(code)),
+  }
 }
 
 /// A key pressed with the modifiers held, under the names the engine reads.
@@ -256,6 +310,35 @@ mod tests {
     assert_eq!(pieces(&of(&[0x1112, 0x1161])), [of(&[0xd558])]);
     let long = "a".repeat(PIECE + 1);
     assert_eq!(pieces(&long).iter().map(String::len).collect::<Vec<_>>(), [PIECE, 1]);
+  }
+
+  #[test]
+  fn a_character_is_typed_by_the_keys_of_the_layout_or_as_itself() {
+    // A layout with a shifted letter and sign, a sign behind AltGr, a dead key and a key behind a fourth state.
+    let scan = |unit: u16| match u8::try_from(unit).map(char::from) {
+      Ok('a') => 0x0041,
+      Ok('A') => 0x0141,
+      Ok('!') => 0x0131,
+      Ok('@') => 0x0632,
+      Ok('^') => 0x0136,
+      Ok('~') => 0x0830,
+      _ => -1,
+    };
+    let of = |one| stroke_of(one, scan, |code, state| code == 0x36 && state == SHIFT);
+    let key = |held: &[u16], code| Stroke::Key {
+      held: held.iter().map(|code| main(*code)).collect(),
+      key: main(code),
+    };
+    assert_eq!(of('a'), key(&[], 0x41));
+    assert_eq!(of('A'), key(&[0x10], 0x41));
+    assert_eq!(of('!'), key(&[0x10], 0x31));
+    assert_eq!(of('@'), key(&[0x11, 0x12], 0x32));
+    assert_eq!(of('\n'), key(&[], 0x0d));
+    assert_eq!(of('\t'), key(&[], 0x09));
+    assert_eq!(of('^'), Stroke::Units(vec![0x5e]));
+    assert_eq!(of('~'), Stroke::Units(vec![0x7e]));
+    assert_eq!(of('\u{d55c}'), Stroke::Units(vec![0xd55c]));
+    assert_eq!(of('\u{1f600}'), Stroke::Units(vec![0xd83d, 0xde00]));
   }
 
   #[test]

@@ -20,6 +20,7 @@ use crate::input;
 use crate::panel::{Order, Standing};
 use crate::platform::{Effect, Opened, Platform, Reading, Refusal, Sent, Unperformed};
 use crate::registry::{PRESENCE, Registry};
+use crate::text::pieces_of;
 use crate::wire::{
   Acted, Action, Answer, Button, Code, Controller, Input, Opening, Rect, Request, Road, Role, Spot, Took,
   yields,
@@ -71,6 +72,13 @@ impl From<&Reading> for Sees {
       web: reading.web,
     }
   }
+}
+
+/// How an input borrowed for is judged, and whether it is typed key by key.
+#[derive(Clone, Copy)]
+struct Aim {
+  judged: Judged,
+  direct: bool,
 }
 
 /// How an input the engine reports as sent is judged.
@@ -1132,6 +1140,8 @@ impl<P: Platform> Control<P> {
     // sending again might send twice: it takes the real mouse and keyboard from the first.
     let wheeled = matches!(input, Input::Wheel { .. });
     let keyed = matches!(input, Input::Type { .. } | Input::Keys { .. });
+    // A program that may read the keyboard itself is typed to key by key.
+    let direct = keyed && (judged.blind() || self.platform.fills(window));
     let filling = (wheeled || keyed || placed(input)) && judged.blind() && self.platform.fills(window);
     if wheeled && !filling {
       return self.wheel(key, window, input, judged, sent, told).await;
@@ -1172,7 +1182,10 @@ impl<P: Platform> Control<P> {
     if !self.registry.borrow(key) {
       return Err(lent_elsewhere());
     }
-    let done = self.borrowed(controller, window, input, judged, sent, told).await;
+    let done = match input {
+      Input::Type { text } if direct => self.typed(controller, window, text, judged, sent, told).await,
+      _ => self.borrowed(controller, window, input, Aim { judged, direct }, sent, told).await,
+    };
     let worked = done.is_ok() && told.effect != Some(Effect::Nothing);
     if worked && dropped && placed(input) && judged.marks(input) {
       self.registry.needs_real(key, window);
@@ -1226,15 +1239,59 @@ impl<P: Platform> Control<P> {
     self.platform.watch(key, window, over).await
   }
 
+  // Text typed key by key, in parts that each end within one hold of the person's mouse and keyboard.
+  async fn typed(
+    &self,
+    controller: &Controller,
+    window: &str,
+    text: &str,
+    judged: Judged,
+    sent: &AtomicBool,
+    told: &mut Told,
+  ) -> Result<(), Refusal> {
+    let mut parts = pieces_of(text, PART);
+    // Nothing to type is still one borrowing.
+    if parts.is_empty() {
+      parts.push(String::new());
+    }
+    let several = parts.len() > 1;
+    let (mut typed, mut shown, mut unknown) = (0, false, false);
+    for text in parts {
+      let count = text.chars().count();
+      told.effect = None;
+      let part = Input::Type { text };
+      // Each part's own, so a refusal ahead of its typing claims nothing of it.
+      let reached = AtomicBool::new(false);
+      let aim = Aim {
+        judged,
+        direct: true,
+      };
+      let done = self.borrowed(controller, window, &part, aim, &reached, told).await;
+      let reached = reached.load(Ordering::Relaxed);
+      sent.fetch_or(reached, Ordering::Relaxed);
+      done.map_err(|refusal| if several { cut_short(refusal, typed, reached) } else { refusal })?;
+      typed += count;
+      shown |= told.effect == Some(Effect::Shown);
+      unknown |= !matches!(told.effect, Some(Effect::Shown | Effect::Nothing));
+    }
+    told.effect = Some(match (shown, unknown) {
+      (true, _) => Effect::Shown,
+      (false, true) => Effect::Unknown,
+      (false, false) => Effect::Nothing,
+    });
+    Ok(())
+  }
+
   async fn borrowed(
     &self,
     controller: &Controller,
     window: &str,
     input: &Input,
-    judged: Judged,
+    aim: Aim,
     sent: &AtomicBool,
     told: &mut Told,
   ) -> Result<(), Refusal> {
+    let Aim { judged, direct } = aim;
     let key = controller.key.as_str();
     let lent = async {
       self.platform.lend_front(key, window).await?;
@@ -1243,7 +1300,7 @@ impl<P: Platform> Control<P> {
       let watch = self.watched(key, window, input, judged).await;
       sent.store(true, Ordering::Relaxed);
       told.road = Some(Road::Real);
-      self.platform.borrow(key, window, input).await?;
+      self.platform.borrow(key, window, input, direct).await?;
       // Judged while the window still stands where the input reached it.
       if !matches!(input, Input::Move { .. }) {
         told.effect = Some(match watch {
@@ -1337,6 +1394,22 @@ impl<P: Platform> Control<P> {
   }
 }
 
+// A refusal part way through a long text, which says how much of it is in.
+fn cut_short(refusal: Refusal, typed: usize, reached: bool) -> Refusal {
+  let went = match (typed, reached) {
+    (0, false) => return refusal,
+    (0, true) => "Part of the text may have gone in.".to_owned(),
+    (_, false) => format!("The first {typed} characters went in and nothing after them."),
+    (_, true) => {
+      format!("The first {typed} characters went in, and some of what follows them may have too.")
+    }
+  };
+  Refusal {
+    message: format!("{went} {}", refusal.message),
+    ..refusal
+  }
+}
+
 // The actions of these numbers, as a message names them.
 fn numbered(actions: &[usize]) -> String {
   let numbers: Vec<String> = actions.iter().map(ToString::to_string).collect();
@@ -1356,6 +1429,10 @@ async fn timed<T>(segment: impl Future<Output = T>) -> (T, u64) {
 
 pub(crate) const TAKEN_BACK: &str = "The person took the mouse and keyboard back with Esc";
 pub(crate) const HELD_OUT: &str = "The mouse and keyboard went back to the person after ten seconds";
+
+/// The characters typed key by key under one hold: at ten a second, with what surrounds the typing, well within
+/// `HOLD_MOST`.
+const PART: usize = 50;
 
 const NOTICE_LOST: &str = "The notice that the mouse and keyboard are borrowed went out of sight and cannot be \
                            shown again, so the borrowing ended; part of the action may have been done. Ask the \

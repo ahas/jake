@@ -229,9 +229,10 @@ impl Windows {
     let open = input::target(&front()?.ok_or_else(none)?.id)?;
     // Dropped last, after the engine that types for it.
     let _lent = borrow::Lent::new(keyed);
+    let direct = windows::fills(open.hwnd);
     let done = match keyed {
-      Input::Type { text } => self.type_real(controller, &open, text).await,
-      Input::Keys { keys } => self.press_real(controller, &open, keys).await,
+      Input::Type { text } => self.type_real(controller, &open, text, direct).await,
+      Input::Keys { keys } => self.press_real(controller, &open, keys, direct).await,
       _ => Ok(()),
     };
     done.map_err(|not| match not {

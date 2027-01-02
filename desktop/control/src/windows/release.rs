@@ -8,8 +8,9 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-  INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-  MAPVK_VK_TO_VSC, MOUSEINPUT, MapVirtualKeyW, SendInput,
+  HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+  KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MOUSEINPUT, MapVirtualKeyExW, MapVirtualKeyW,
+  SendInput,
 };
 
 use crate::text::Key;
@@ -20,7 +21,15 @@ pub const ARG: &str = "--control-release";
 /// A release owed: of a key, or of a button by its made-input flag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Owed {
-  Key { code: u16, scan: u16, extended: bool },
+  Key {
+    code: u16,
+    scan: u16,
+    extended: bool,
+    /// Whether the scan code alone is sent, for a program that reads the keyboard itself.
+    by_scan: bool,
+  },
+  /// A UTF-16 unit sent as itself.
+  Unit(u16),
   Button(u32),
 }
 
@@ -31,29 +40,48 @@ impl Owed {
       code: key.code,
       scan,
       extended: key.extended,
+      by_scan: false,
+    }
+  }
+
+  /// The key as a keyboard of `layout` sends it: by its scan code, but for the number pad's, whose scan codes
+  /// mean another key while NumLock is off.
+  pub fn scanned(key: Key, layout: HKL) -> Self {
+    let scan = unsafe { MapVirtualKeyExW(u32::from(key.code), MAPVK_VK_TO_VSC, layout) } as u16;
+    Self::Key {
+      code: key.code,
+      scan,
+      extended: key.extended,
+      by_scan: scan != 0 && !key.numpad,
     }
   }
 
   /// Put the key down; a button's press is the hand's own.
   pub fn press(self) {
-    if let Self::Key {
-      code,
-      scan,
-      extended,
-    } = self
-    {
-      keyboard(code, scan, extended, 0);
+    if !matches!(self, Self::Button(_)) {
+      self.made(0);
     }
   }
 
   /// Let go.
   pub fn send(self) {
+    self.made(KEYEVENTF_KEYUP);
+  }
+
+  fn made(self, up: u32) {
     match self {
       Self::Key {
         code,
         scan,
         extended,
-      } => keyboard(code, scan, extended, KEYEVENTF_KEYUP),
+        by_scan,
+      } => {
+        let extended = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+        // The scan code goes with the virtual key, for a program that reads the one or the other.
+        let (code, by_scan) = if by_scan { (0, KEYEVENTF_SCANCODE) } else { (code, 0) };
+        keyboard(code, scan, extended | by_scan | up);
+      }
+      Self::Unit(unit) => keyboard(0, unit, KEYEVENTF_UNICODE | up),
       Self::Button(flags) => send(INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -71,23 +99,20 @@ impl Owed {
   }
 }
 
-// The scan code goes with the virtual key, for a program that reads the one or the other.
-fn keyboard(code: u16, scan: u16, extended: bool, up: u32) {
-  let extended = if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+fn keyboard(code: u16, scan: u16, flags: u32) {
   send(INPUT {
     r#type: INPUT_KEYBOARD,
     Anonymous: INPUT_0 {
       ki: KEYBDINPUT {
         wVk: code,
         wScan: scan,
-        dwFlags: extended | up,
+        dwFlags: flags,
         time: 0,
         dwExtraInfo: 0,
       },
     },
   });
 }
-
 fn send(input: INPUT) {
   unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
 }
