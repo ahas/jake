@@ -534,7 +534,7 @@ implements and the rules every system shares; Windows is the one implemented, an
   a Unicode packet, which a program reading keys alone does not get; a shortcut presses a dead key as the key it
   is. Caps Lock and the input method's own script
   are off while text is typed and restored after. Typing stops where the window leaves the front. A long text goes
-  in parts of 50 characters, each one borrowing, and a refusal part way says how much went in; a live call's text
+  in parts of 60 characters, each one borrowing, and a refusal part way says how much went in; a live call's text
   is not parted. In every other window the driver types, and a shortcut the driver answers as inserted but not
   confirmed read is taken as sent.
 - **The number pad's keys** are `numpad0` to `numpad9`, `multiply`, `add`, `subtract`, `decimal`, `divide` (each

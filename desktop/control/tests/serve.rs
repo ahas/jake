@@ -831,11 +831,11 @@ async fn only_a_window_that_may_read_the_keyboard_itself_is_typed_to_key_by_key(
 async fn a_long_text_typed_key_by_key_goes_in_parts_each_given_back() {
   let app = app_on(kept("parts"));
   app.pc.full.store(true, Ordering::Relaxed);
-  let long: String = ('a'..='z').cycle().take(120).collect();
+  let long: String = ('a'..='z').cycle().take(140).collect();
   let typed = || app.pc.typed.lock().unwrap().iter().map(|(_, text)| text.clone()).collect::<Vec<_>>();
   let (answer, did) = tried(&app, "game", json!({ "kind": "type", "text": long })).await;
   assert_eq!(answer["ok"], true, "{answer}");
-  assert_eq!(typed().iter().map(String::len).collect::<Vec<_>>(), [50, 50, 20]);
+  assert_eq!(typed().iter().map(String::len).collect::<Vec<_>>(), [60, 60, 20]);
   assert_eq!(typed().concat(), long);
   assert_eq!(did, ["a borrows", "returned"].repeat(3));
 
@@ -844,7 +844,7 @@ async fn a_long_text_typed_key_by_key_goes_in_parts_each_given_back() {
   app.pc.takes_back_at.store(2, Ordering::Relaxed);
   let (answer, _) = tried(&app, "game", json!({ "kind": "type", "text": long })).await;
   assert_eq!(answer["code"], "person-active", "{answer}");
-  assert!(answer.to_string().contains("first 50 characters"), "{answer}");
+  assert!(answer.to_string().contains("first 60 characters"), "{answer}");
   assert_eq!(typed().len(), 2);
 
   // What is refused before any typing claims nothing went in.

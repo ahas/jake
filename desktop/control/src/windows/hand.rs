@@ -3,7 +3,7 @@
 use std::ptr::null_mut;
 use std::time::Duration;
 
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::time::sleep;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::Ime::{IMC_SETCONVERSIONMODE, IME_CMODE_NATIVE, ImmGetDefaultIMEWnd};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -31,8 +31,6 @@ const PACE: Duration = Duration::from_millis(8);
 // How long a key or button stays down: a program that reads them once a frame misses one let go at once.
 const HELD: Duration = Duration::from_millis(50);
 
-// The least a key typed stays down or up where the system woke late.
-const LEAST: Duration = Duration::from_millis(35);
 // How long a window's input method is waited for.
 const IME_MOST_MS: u32 = 100;
 // The request `windows-sys` does not name.
@@ -160,18 +158,12 @@ impl Drop for Latched {
   }
 }
 
-// Waits to the next beat, counted from the last one so that a late wake is not added up.
-async fn beat(due: &mut Instant) {
-  *due = (*due + HELD).max(Instant::now() + LEAST);
-  sleep_until(*due).await;
-}
-
-async fn tap(keys: &[Owed], due: &mut Instant) {
+async fn tap(keys: &[Owed]) {
   {
     let _held = Keys::down(keys);
-    beat(due).await;
+    sleep(HELD).await;
   }
-  beat(due).await;
+  sleep(HELD).await;
 }
 
 /// Type the text into the window in front a key at a time, as a program that reads the keyboard itself takes it;
@@ -179,7 +171,6 @@ async fn tap(keys: &[Owed], due: &mut Instant) {
 pub async fn type_text(hwnd: u64, text: &str) -> Result<(), Refusal> {
   let layout = layout_of(hwnd);
   let _latched = Latched::off(hwnd, layout);
-  let mut due = Instant::now();
   for (typed, one) in composed(text).chars().enumerate() {
     if !input::in_front(hwnd) {
       let message =
@@ -189,10 +180,10 @@ pub async fn type_text(hwnd: u64, text: &str) -> Result<(), Refusal> {
     match stroke_on(one, layout) {
       Stroke::Key { mut held, key } => {
         held.push(key);
-        tap(&scanned(&held, layout), &mut due).await;
+        tap(&scanned(&held, layout)).await;
       }
       // Both units of a character beyond the first plane go in one beat.
-      Stroke::Units(units) => tap(&units.into_iter().map(Owed::Unit).collect::<Vec<_>>(), &mut due).await,
+      Stroke::Units(units) => tap(&units.into_iter().map(Owed::Unit).collect::<Vec<_>>()).await,
     }
   }
   Ok(())

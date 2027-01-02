@@ -1430,9 +1430,9 @@ async fn timed<T>(segment: impl Future<Output = T>) -> (T, u64) {
 pub(crate) const TAKEN_BACK: &str = "The person took the mouse and keyboard back with Esc";
 pub(crate) const HELD_OUT: &str = "The mouse and keyboard went back to the person after ten seconds";
 
-/// The characters typed key by key under one hold: at ten a second, with what surrounds the typing, well within
-/// `HOLD_MOST`.
-const PART: usize = 50;
+/// The characters typed key by key under one hold: at eight a second where timers run late, they and what
+/// surrounds the typing end within `HOLD_MOST`.
+const PART: usize = 60;
 
 const NOTICE_LOST: &str = "The notice that the mouse and keyboard are borrowed went out of sight and cannot be \
                            shown again, so the borrowing ended; part of the action may have been done. Ask the \
